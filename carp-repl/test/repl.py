@@ -1178,7 +1178,7 @@ counter
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("must-not-run", result.stdout)
         self.assertIn("infer:", result.stderr)
-        self.assertIn("unknown binding leaked-mixed", result.stderr)
+        self.assertIn("unknown binding `leaked-mixed`", result.stderr)
         self.assertTrue(result.stdout.endswith("7\n"), result.stdout)
 
     def test_mixed_macro_uses_one_expansion_for_generated_names(self):
@@ -1201,7 +1201,7 @@ counter
             terminal.send(b"\x03")
             terminal.next_prompt()
             terminal.send(b"(checked-answer)\r")
-            terminal.until(b"unknown binding checked-answer")
+            terminal.until(b"unknown binding `checked-answer`")
             terminal.until("λ> ".encode())
             terminal.result(b"(Int.+ 20 22)", b"42")
 
@@ -1263,7 +1263,7 @@ counter
 ''')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.count("export-effect\n"), 2, result.stdout)
-            self.assertIn("unknown binding history-answer", result.stderr)
+            self.assertIn("unknown binding `history-answer`", result.stderr)
             exported = active.read_text()
             self.assertIn("\n  (history-bundle 43)\n", exported)
             self.assertNotIn("(history-bundle 42)", exported)
