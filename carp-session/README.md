@@ -91,4 +91,3 @@ upserts, successful and failed cell checks, editor queries, C emission, derived
 types, interface dispatch, and reset. With `--log-memory`, every measured cycle
 returns exactly to that baseline; this guards against per-edit leaks while
 allowing one-time lazy compiler caches to remain resident.
-See [`docs/carp-session.md`](../docs/carp-session.md) for the complete API plan.

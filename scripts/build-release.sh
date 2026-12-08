@@ -3,12 +3,14 @@
 #
 #   build-release.sh [version]
 #
-# Generation 1 is built the way run-assurance.sh builds it (from a seed,
-# CARP_SEED_COMPILER, falling back to the reference), then the fixed-point
-# check builds generation 2 and requires it to reproduce its own C. The
-# archive ships that generation-2 binary, the Carp core it was built against
-# (so `-c core` works out of the box), and the provenance file the check
-# writes. With a version argument, the binary's --version must match it.
+# The archive ships the compiler of bootstrap.carp, which has the C backend
+# only and so runs without libLLVM. It is built the way run-assurance.sh builds
+# the bootstrap stage (from a seed, CARP_SEED_COMPILER, falling back to the
+# reference), then the fixed-point check builds its generation 2 and requires
+# it to reproduce its own C. The archive holds that generation-2 binary, the
+# Carp core it was built against (so `-c core` works out of the box), and the
+# provenance file the check writes. With a version argument, the binary's
+# --version must match it.
 #
 # The archive lands in CARP_RELEASE_OUT (default out/release) as
 # carp-compiler-<version>-<os>-<arch>.tar.gz.
@@ -40,9 +42,12 @@ work_dir=$(mktemp -d "${TMPDIR:-/tmp}/carp-release.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT
 
 cd "$repo_root"
-"$script_dir/run-assurance.sh" bootstrap
-CARP_FIXED_POINT_OUT="$work_dir/fixed-point" "$script_dir/check-fixed-point.sh"
-compiler="$work_dir/fixed-point/carp-compiler-gen2"
+"$script_dir/run-assurance.sh" stage
+CARP_COMPILER="$repo_root/out/metacarp-bootstrap" \
+  CARP_FIXED_POINT_ENTRY=bootstrap.carp \
+  CARP_FIXED_POINT_NAME=metacarp-bootstrap \
+  CARP_FIXED_POINT_OUT="$work_dir/fixed-point" "$script_dir/check-fixed-point.sh"
+compiler="$work_dir/fixed-point/metacarp-bootstrap-gen2"
 
 version=$("$compiler" --version | awk '{ print $2 }')
 if [[ -n "$expected_version" && "$version" != "$expected_version" ]]; then

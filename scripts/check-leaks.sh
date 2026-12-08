@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Require the self-built compiler to free what it allocates.
 #
-# The generation-2 compiler is the one we ship, so it is the one measured: a
-# codegen bug that drops a delete shows up here and nowhere else, because the
-# generation-1 binary is built by the reference compiler and inherits the
+# The generation-2 compiler is this compiler built by itself, so it is the one
+# measured: a codegen bug that drops a delete shows up here and nowhere else,
+# because a generation 1 that came through the reference inherits the
 # reference's cleanup. Process-lifetime globals are never freed, so the gate
 # is a byte budget rather than a demand for zero.
 #
@@ -12,7 +12,7 @@ set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
-compiler=${CARP_COMPILER:-"$repo_root/out/carp-compiler"}
+compiler=${CARP_COMPILER:-"$repo_root/out/metacarp"}
 carp_root=${CARP_ROOT:-${CARP_DIR:-"$repo_root/../../carp"}}
 core_dir=${CARP_CORE_DIR:-"$carp_root/core"}
 fixture=${CARP_LEAK_FIXTURE:-"$carp_root/test/map.carp"}
@@ -55,15 +55,14 @@ trap cleanup_work_dir EXIT
 
 # check-fixed-point.sh leaves its generation-2 binary here when both scripts
 # share a work directory; building it again would double the slowest step.
-gen2_compiler="$work_dir/carp-compiler-gen2"
+gen2_compiler="$work_dir/metacarp-gen2"
 if [[ ! -x "$gen2_compiler" ]]; then
   if [[ ! -x "$compiler" ]]; then
     printf 'compiler not executable: %s\n' "$compiler" >&2
     exit 2
   fi
-  "$compiler" -c "$core_dir" -o "$work_dir/gen2.c" "$repo_root/main.carp"
-  clang -O2 -I "$repo_root" -I "$core_dir" -Wl,-stack_size,0x20000000 \
-    -o "$gen2_compiler" "$work_dir/gen2.c" -lm
+  (cd "$repo_root" && CARP_EXTRA_CFLAGS="-O2 ${CARP_EXTRA_CFLAGS:-}" \
+    "$compiler" -c "$core_dir" -b -o "$gen2_compiler" main.carp)
 fi
 
 report="$work_dir/leaks.txt"

@@ -73,7 +73,7 @@ emit_task() {
 phase_tasks() {
   # Start the four heaviest tasks first so the worker pool does not finish
   # small module tests and leave one long session test as a serial tail.
-  emit_task . test/carp-compiler.carp normal
+  emit_task . test/metacarp.carp normal
   emit_task . test/concrete-plans.carp normal
   emit_task . test/emission-context.carp normal
   emit_task . carp-session/test/carp-session.carp normal

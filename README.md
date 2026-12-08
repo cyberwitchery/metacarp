@@ -1,47 +1,64 @@
 # Metacarp
 
 Metacarp is a self-hosting compiler for
-[Carp](https://github.com/carp-lang/Carp), written in Carp. It reads Carp source
-and emits a C translation unit, driving the whole
-pipeline — module loading, macro expansion, name resolution, type inference,
-interface specialization, ownership and borrow checking, and C code generation —
-in Carp itself.
+[Carp](https://github.com/carp-lang/Carp), written in Carp, with a terminal
+REPL. It reads Carp source and emits C or LLVM IR, driving the whole pipeline
+(module loading, macro expansion, name resolution, type inference, interface
+specialization, ownership and borrow checking, and code generation) in Carp
+itself.
 
 > **Status: self-hosting.** The compiler compiles itself, and the result
 > compiles the compiler again to byte-identical C — a fixed point. Both
-> generations pass the reference compiler's test suite (154 entries: examples,
+> generations pass the reference compiler's test suite (165 entries: examples,
 > output tests, error-rejection tests, benches). It is still not a drop-in
 > replacement for the reference compiler (see [Limitations](#limitations)).
 
 ## Build
 
-Requires the reference [Carp](https://github.com/carp-lang/Carp) compiler and a
-C compiler (`clang`). Building bootstraps the roughly 42,000 lines of compiler
-source through reference Carp:
+Building needs the reference [Carp](https://github.com/carp-lang/Carp)
+compiler, a C compiler (`clang`), LLVM 21 or later with development headers and
+a linkable `libLLVM`, and libedit (part of macOS; `libedit-dev` on Debian and
+Ubuntu). The session JIT also needs Clang from the same LLVM installation.
+Linux CI uses LLVM and Clang 22. The LLVM bindings use `brew --prefix llvm` on
+macOS and `llvm-config --prefix` elsewhere. Embedders can pass an explicit
+installation prefix to `LLVM.setup`.
+
+`CARP_DIR` points at a checkout of the reference Carp repository. Its `core/`
+is the standard library and the runtime headers.
+
+A fresh checkout builds in two steps. The reference compiler cannot build the
+LLVM backend, so it builds `bootstrap.carp`, the compiler with the C backend
+only, and that builds Metacarp from `main.carp`:
 
 ```sh
-carp -b --optimize main.carp
+carp -b --optimize bootstrap.carp
+./out/metacarp-bootstrap -c "$CARP_DIR/core" --optimize -b -o out/metacarp main.carp
 ```
 
-This produces `./out/carp-compiler`.
-
-`metacarp` is the same compiler plus the LLVM backend and the terminal REPL.
-It requires LLVM 21 or later with development headers and a linkable
-`libLLVM`. The session JIT also needs Clang from the same installation. Linux
-CI uses LLVM and Clang 22. Build it with the compiler above:
+This produces `./out/metacarp`. From then on Metacarp rebuilds itself from the
+current source, and the reference is no longer involved:
 
 ```sh
-./out/carp-compiler -c "$CARP_DIR/core" --optimize -b -o out/metacarp main-metacarp.carp
+./scripts/run-assurance.sh bootstrap
 ```
 
-The LLVM bindings use
-`brew --prefix llvm` on macOS and `llvm-config --prefix` elsewhere. Embedders
-can pass an explicit installation prefix to `LLVM.setup`.
+The repository has three entry files:
+
+- `metacarp.carp` is the compiler as a library. It is the file a git load of
+  this repository reads.
+- `main.carp` is the command-line program `metacarp`: the compiler with both
+  backends, and the terminal REPL.
+- `bootstrap.carp` is the bootstrap stage above. It is `main.carp` without the
+  LLVM backend and the REPL.
+
+`driver.carp`, `driver-load.carp` and `driver-llvm.carp` hold the command
+line's own code. `gt.carp` is the entry a Glamorous Toolkit session loads: the
+compiler, the session layer and the views over both.
 
 ## Usage
 
 ```
-carp-compiler [options] <source.carp>
+metacarp [options] <source.carp>
 
   -b, --build           compile to an executable instead of C (needs Core)
   -x, --execute         compile to an executable and run it (needs Core)
@@ -68,6 +85,12 @@ carp-compiler [options] <source.carp>
                         CARP_PACKAGE_OVERRIDES supplies newline-separated defaults
   -h, --help            show this help and exit
   -v, --version         show version and exit
+
+REPL:
+  metacarp              open the terminal REPL
+  metacarp repl [options]
+                        --core <dir>, --history <file>, --no-history
+  metacarp repl --help   show REPL commands and key bindings
 ```
 
 With no `-b`/`-x`, the C translation unit is written to standard output (or
@@ -112,13 +135,10 @@ first use:
 (load "git@github.com:carpentry-org/strbuf@0.3.0")
 ```
 
-The examples below assume `CARP_DIR` points at a checkout of the reference
-Carp repository (its `core/` is the standard library and runtime headers).
-
 Compile a standalone program (no standard library) to C:
 
 ```sh
-./out/carp-compiler --no-core examples/hello.carp \
+./out/metacarp --no-core examples/hello.carp \
   | clang -x c -I "$CARP_DIR/core" -o /tmp/carp-hello -
 /tmp/carp-hello        # prints: OK
 ```
@@ -126,13 +146,13 @@ Compile a standalone program (no standard library) to C:
 Compile and run a program that uses the standard library:
 
 ```sh
-./out/carp-compiler -x -c "$CARP_DIR/core" examples/squares.carp
+./out/metacarp -x -c "$CARP_DIR/core" examples/squares.carp
 # sum of squares of the even numbers in 1..10 = 220
 ```
 
 ### LLVM backend
 
-`metacarp --emit llvm` shares the complete compiler front end with the C driver.
+`metacarp --emit llvm` shares the complete compiler front end with the C backend.
 It writes LLVM IR by default, or emits and links a native object under `-b` and
 `-x`:
 
@@ -148,27 +168,24 @@ native linking, the persistent ORC session JIT, and its test commands.
 
 ### Terminal REPL
 
-`metacarp` combines the compiler and terminal REPL in one executable. With no
-arguments it opens the REPL; `metacarp repl` accepts REPL options. File arguments
-use the C compiler, for example `metacarp -x program.carp`. `metacarp --help`
-describes both modes, and `metacarp repl --help` lists REPL commands and keys.
+With no arguments `metacarp` opens the REPL; `metacarp repl` accepts REPL
+options. File arguments compile, for example `metacarp -x program.carp`.
+`metacarp --help` describes both modes, and `metacarp repl --help` lists REPL
+commands and keys.
 
 The [terminal REPL](carp-repl/README.md) uses the warm session and LLVM JIT on
 macOS and Linux. It provides persistent definitions and typed results, mixed-input
 transactions, editable source history, completion, docs, highlighting,
-ownership and generated-code queries, and array/record inspection. Build
-`metacarp` as under [Build](#build). The reader editing API is included in the
-pinned `carp-reader@0.5.0` dependency:
+ownership and generated-code queries, and array/record inspection. The reader
+editing API is included in the pinned `carp-reader@0.5.0` dependency:
 
 ```sh
 ./out/metacarp
 # or: ./out/metacarp repl --core "$CARP_DIR/core" --no-history
 ```
 
-The REPL also needs libedit (part of macOS; `libedit-dev` on Debian and Ubuntu).
-
-The [umbrella RFC](docs/metacarp-repl.md) records the editor, introspection,
-editable-history, and inspection milestones. The Carp editor uses system libedit
+[`carp-repl/README.md`](carp-repl/README.md) describes the editor, the queries
+and the commands. The Carp editor uses system libedit
 for editing and persistent recall, with bounded language feedback. Unrelated
 runtime additions preserve globals; replacements and compile-time declarations
 release results and reset native state.
@@ -178,15 +195,20 @@ release results and reset native state.
 The bootstrap chain, from the repository root:
 
 ```sh
-carp -b --optimize main.carp                                    # gen 1
-./out/carp-compiler -c "$CARP_DIR/core" -o self.c main.carp     # gen 1 emits itself
-clang -O3 -D NDEBUG -o self-cc self.c -I "$CARP_DIR/core"      # link gen 2
-./self-cc -c "$CARP_DIR/core" -o self2.c main.carp              # gen 2 emits itself
-cmp self.c self2.c                                              # fixed point
+carp -b --optimize bootstrap.carp                             # the bootstrap stage
+./out/metacarp-bootstrap -c "$CARP_DIR/core" --optimize -b \
+  -o out/metacarp main.carp                                   # gen 1
+./out/metacarp -c "$CARP_DIR/core" -o self.c main.carp        # gen 1 emits itself
+./out/metacarp -c "$CARP_DIR/core" -b -o self-cc main.carp    # gen 1 builds gen 2
+./self-cc -c "$CARP_DIR/core" -o self2.c main.carp            # gen 2 emits itself
+cmp self.c self2.c                                            # fixed point
 ```
 
+`scripts/check-fixed-point.sh` runs the last four steps.
+
 The canonical generation benchmark compares reference Carp, gen 1, and gen 2
-on the same workload (generating C for `main.carp`):
+on the same workload. That workload is generating C for `bootstrap.carp`,
+because it is the entry the reference can build:
 
 ```sh
 CARP_BENCH_RUNS=3 ./bench/compiler-generations.sh
@@ -204,12 +226,15 @@ noise-sensitive CI timing threshold.
 
 The assurance harness keeps the self-host honest. It builds everything with
 this compiler: gen 1 comes from a seed, a compiler an earlier build of this
-repository produced (`CARP_SEED_COMPILER`, else the `out/carp-compiler`
-already there), and only without a usable seed is gen 1 built through the
-reference, once. The reference otherwise runs only where it is the thing
-compared against: the expansion diff and the generation benchmark.
+repository produced (`CARP_SEED_COMPILER`, else the `out/metacarp` already
+there), and only without a usable seed does the reference come in, once, to
+build the bootstrap stage that builds gen 1. The reference otherwise runs only
+where it is the thing compared against: the expansion diff and the generation
+benchmark.
 
 - `scripts/run-assurance.sh bootstrap` only builds gen 1.
+- `scripts/run-assurance.sh stage` only builds the bootstrap stage, which
+  needs no `libLLVM`. The release archives ship its generation 2.
 - `scripts/run-assurance.sh phase` runs lint and formatting, then every
   phase/session suite through gen 2. Set `CARP_SKIP_STYLE=1` when the two
   style tools are unavailable. Set `CARP_PHASE_JOBS` (1 to 4) to run
@@ -226,8 +251,8 @@ compared against: the expansion diff and the generation benchmark.
   this way.
 - `scripts/run-assurance.sh sanitize` runs the reference suite again with
   every generated program built under AddressSanitizer.
-- `scripts/run-assurance.sh llvm` builds the LLVM driver, runs its backend's
-  tests, and requires each memory fixture to balance under both drivers.
+- `scripts/run-assurance.sh llvm` runs the LLVM backend's tests and requires
+  each memory fixture to balance under both backends.
 - `scripts/run-assurance.sh all` runs phase and self and is the default. CI
   calls the same groups rather than maintaining its own command list. The
   self-host group executes generated programs on both x86-64 Linux and ARM64
@@ -331,8 +356,8 @@ cell-relative typed reports, ownership queries, completion, and incremental
 code generation. The design deliberately leaves transport and value hosting to
 clients such as Lepiter and GT. `carp-llvm-backend/carp-session-jit.carp` adds a
 persistent ORC JIT whose modules reuse that semantic session. Failed cells do
-not replace the last published implementation. [`docs/carp-session.md`](docs/carp-session.md)
-records the original design and implementation history.
+not replace the last published implementation.
+[`carp-session/README.md`](carp-session/README.md) describes the API.
 
 ## Limitations
 
@@ -348,26 +373,19 @@ records the original design and implementation history.
 
 ## Dependencies
 
-The default compiler uses two pinned Carpentry packages, loaded as git
-references — `carp-reader` by `carp-surface`, `strbuf` by `carp-backend` and
-`carp-c-abi`:
+Metacarp uses four pinned Carpentry packages, loaded as git references:
+`carp-reader` (by `carp-surface`), `strbuf` (by `carp-backend`, `carp-c-abi`
+and `carp-repl`), `rc` (by `carp-session`, for the shared expansion snapshot)
+and `llvm` (by `carp-llvm-backend`):
 
 ```clojure
 (load "git@github.com:carpentry-org/carp-reader@0.5.0")
 (load "git@github.com:carpentry-org/strbuf@0.3.0")
-```
-
-`carp-session` adds one, for the shared expansion snapshot:
-
-```clojure
 (load "git@github.com:carpentry-org/rc@0.3.0")
-```
-
-The optional LLVM backend additionally loads:
-
-```clojure
 (load "git@github.com:carpentry-org/llvm@0.1.0")
 ```
+
+`metacarp.carp` and `bootstrap.carp` load only the first two.
 
 ## License
 

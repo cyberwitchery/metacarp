@@ -29,7 +29,7 @@ set -u
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 
-compiler=${CARP_COMPILER:-"$repo_root/out/carp-compiler"}
+compiler=${CARP_COMPILER:-"$repo_root/out/metacarp"}
 # extra arguments for every compile, split on spaces (e.g. "--emit llvm")
 compiler_flags=${CARP_COMPILER_FLAGS:-}
 carp_root=${CARP_ROOT:-${CARP_DIR:-"$repo_root/../../carp"}}
