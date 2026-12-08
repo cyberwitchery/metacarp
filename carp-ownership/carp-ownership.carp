@@ -74,8 +74,31 @@ its site. Actions of generated code have no span.")
 (deftype SpannedOwnershipAction [action OwnershipAction
                                  span (Maybe SourceSpan)])
 
-(doc OwnershipError "is an ownership error. `message` describes it.")
-(deftype OwnershipError [message String])
+(doc OwnershipError "is an ownership error. `message` describes it. `node` is
+the expression it was found at, if any.")
+(deftype OwnershipError [message String
+                         node (Maybe Int)])
+
+(doc OwnershipViolationKind "is what the borrow check found. `Escape` is a
+returned borrow into a local or a by-value parameter. `BorrowAfterMove` and
+`BorrowAfterScope` are a borrow used after its owner was moved or went out of
+scope. `CaptureMove` is a lambda moving a captured value out. `MoveAfterMove` is
+an owned value used after it was moved, by a move or a `set!`. `NotAFunction`
+is a call through a value that is not a function.")
+(deftype OwnershipViolationKind
+  (Escape [])
+  (BorrowAfterMove [])
+  (BorrowAfterScope [])
+  (CaptureMove [])
+  (MoveAfterMove [])
+  (NotAFunction []))
+
+(doc OwnershipViolation "is one finding of the borrow check. `kind` says what
+was found. `owner` names the binding it is about, and is empty for a temporary
+or when there is none. `node` is the expression it was found at.")
+(deftype OwnershipViolation [kind OwnershipViolationKind
+                             owner String
+                             node Int])
 
 (doc BorrowOrigin "is where a reference borrows from. `Static` is a global or a
 literal. `External` is a reference parameter, which outlives the body. `Local`
@@ -92,10 +115,12 @@ borrow.")
 
 (doc BorrowState "is the borrow check state at one point. `moved` holds the
 owners moved so far, including binders whose scope has ended and owned
-parameters. `origins` holds the origin of every let binder in scope, which
-`set!` can change.")
+parameters. `ended` holds those of them that went out of scope without being
+moved. `origins` holds the origin of every let binder in scope, which `set!`
+can change.")
 (deftype BorrowState
   [moved (Array CoreRef)
+   ended (Array CoreRef)
    origins (Array (Pair CoreRef BorrowOrigin))])
 
 (doc OwnershipClass "is how a concrete type holds memory. `Owned` values must be
@@ -473,7 +498,8 @@ sites from `provenance`. Actions without a span are kept.")
           @": "
           (Int.str id)
           @" "
-          (String.copy reason)])))
+          (String.copy reason)])
+      (Maybe.Nothing)))
 
   (defn mark-id! [seen context id]
     (if (Int.< id 0)
@@ -1097,6 +1123,29 @@ an empty `Local`, so returning the borrow escapes.")
   (defn state-origin [state binder]
     (origins-lookup (BorrowState.origins state) binder))
 
+  (private refs-without)
+  (hidden refs-without)
+  (defn refs-without [refs binder]
+    (let-do [result (the (Array CoreRef) [])
+             n (Array.length refs)]
+      (for [i 0 n]
+        (unless (CoreIR.same-ref? (Array.unsafe-nth refs i) binder)
+          (set! result (Array.push-back result @(Array.unsafe-nth refs i)))))
+      result))
+
+  (doc reflift? "checks whether `binder` is a temporary that RefLift made. A
+borrow of it outlives every mention, so its delete stays at scope exit.")
+  (private reflift?)
+  (hidden reflift?)
+  (defn reflift? [binder] (String.starts-with? (CoreRef.name binder) "_reflift"))
+
+  (private owner-name)
+  (hidden owner-name)
+  (doc owner-name "returns the name to report `binder` by. A RefLift temporary
+holds the value of an expression rather than a name the programmer wrote, so it
+has none.")
+  (defn owner-name [binder] (if (reflift? binder) @"" @(CoreRef.name binder)))
+
   (private state-set-origin)
   (hidden state-set-origin)
   (private state-unmove)
@@ -1104,13 +1153,10 @@ an empty `Local`, so returning the borrow escapes.")
   ;; a `set!` stores a fresh value in the binding, so a previous move out of it
   ;; no longer poisons later uses: the binding is re-initialized.
   (defn state-unmove [state binder]
-    (let-do [moved (the (Array CoreRef) [])
-             old (BorrowState.moved state)
-             n (Array.length old)]
-      (for [i 0 n]
-        (unless (CoreIR.same-ref? (Array.unsafe-nth old i) binder)
-          (set! moved (Array.push-back moved @(Array.unsafe-nth old i)))))
-      (BorrowState.init moved @(BorrowState.origins state))))
+    (BorrowState.init
+      (refs-without (BorrowState.moved state) binder)
+      (refs-without (BorrowState.ended state) binder)
+      @(BorrowState.origins state)))
 
   (defn state-set-origin [state binder origin]
     (let-do [origins (the (Array (Pair CoreRef BorrowOrigin)) [])
@@ -1121,7 +1167,9 @@ an empty `Local`, so returning the borrow escapes.")
           (set! origins (Array.push-back origins @(Array.unsafe-nth old i)))))
       (set! origins
             (Array.push-back origins (Pair.init (CoreRef.copy binder) origin)))
-      (BorrowState.init @(BorrowState.moved state) origins)))
+      (BorrowState.init @(BorrowState.moved state)
+                        @(BorrowState.ended state)
+                        origins)))
 
   ;; a match branch re-binds its pattern bindings from the scrutinee on every
   ;; entry, so like a loop-re-entered let binder they must not inherit a
@@ -1142,6 +1190,20 @@ an empty `Local`, so returning the borrow escapes.")
       @state
       (BorrowState.init
         (Array.push-back @(BorrowState.moved state) (CoreRef.copy local))
+        @(BorrowState.ended state)
+        @(BorrowState.origins state))))
+
+  (private state-mark-ended)
+  (hidden state-mark-ended)
+  (doc state-mark-ended
+    "marks `local` as gone at the end of its scope. Unless it
+was moved before, it counts as having gone out of scope.")
+  (defn state-mark-ended [state local]
+    (if (contains-ref? (BorrowState.moved state) local)
+      @state
+      (BorrowState.init
+        (Array.push-back @(BorrowState.moved state) (CoreRef.copy local))
+        (Array.push-back @(BorrowState.ended state) (CoreRef.copy local))
         @(BorrowState.origins state))))
 
   (private state-mark-moved-checked)
@@ -1151,17 +1213,22 @@ an empty `Local`, so returning the borrow escapes.")
   ;; pass's moved set, so a loop-carried second move lands here too. The
   ;; `Let` scope-death mark stays on the unchecked variant -- dying after
   ;; being consumed is the normal case, not an error.
-  (defn state-mark-moved-checked [state local flags]
+  (defn state-mark-moved-checked [state local node flags]
     (do
       (when-do (contains-ref? (BorrowState.moved state) local)
         (match (IO.getenv "CARP_DEBUG_OWNERSHIP")
           (Maybe.Just _)
             (IO.errorln
-              &(fmt "  move-after-move: owner %s (id %d)"
-                    (CoreRef.name local)
-                    @(CoreRef.id local)))
+              &(fmt
+                "  move-after-move: owner %s (id %d) at node %d"
+                (CoreRef.name local)
+                @(CoreRef.id local)
+                node))
           (Maybe.Nothing) ())
-        (Array.aset! flags 3 true))
+        (Array.push-back! flags
+                          (OwnershipViolation.init (OwnershipViolationKind.MoveAfterMove)
+                                                   (owner-name local)
+                                                   node)))
       (state-mark-moved state local)))
 
   (private join-origins)
@@ -1185,12 +1252,30 @@ an empty `Local`, so returning the borrow escapes.")
             (set! result (Array.push-back result @(Array.unsafe-nth right i))))))
       result))
 
+  (private state-consumed?)
+  (hidden state-consumed?)
+  (doc state-consumed? "checks whether `state` has `x` moved, not just out of
+scope.")
+  (defn state-consumed? [state x]
+    (and
+      (contains-ref? (BorrowState.moved state) x)
+      (not (contains-ref? (BorrowState.ended state) x))))
+
   (private state-join)
   (hidden state-join)
+  ;; an owner moved on either side counts as moved, not as out of scope
   (defn state-join [left right]
-    (BorrowState.init
-      (union-refs (BorrowState.moved left) (BorrowState.moved right))
-      (join-origins (BorrowState.origins left) (BorrowState.origins right))))
+    (let-do [ended (the (Array CoreRef) [])
+             candidates (union-refs (BorrowState.ended left)
+                                    (BorrowState.ended right))]
+      (for [i 0 (Array.length &candidates)]
+        (let [x (Array.unsafe-nth &candidates i)]
+          (unless (or (state-consumed? left x) (state-consumed? right x))
+            (Array.push-back! &ended @x))))
+      (BorrowState.init
+        (union-refs (BorrowState.moved left) (BorrowState.moved right))
+        ended
+        (join-origins (BorrowState.origins left) (BorrowState.origins right)))))
 
   (private refs-subset?)
   (hidden refs-subset?)
@@ -1243,8 +1328,12 @@ and the same origin for every binder.")
     (and
       (refs-same? (BorrowState.moved left) (BorrowState.moved right))
       (and
-        (origins-within? (BorrowState.origins left) (BorrowState.origins right))
-        (origins-within? (BorrowState.origins right) (BorrowState.origins left)))))
+        (refs-same? (BorrowState.ended left) (BorrowState.ended right))
+        (and
+          (origins-within? (BorrowState.origins left)
+                           (BorrowState.origins right))
+          (origins-within? (BorrowState.origins right)
+                           (BorrowState.origins left))))))
 
   (private is-ref-call?)
   (hidden is-ref-call?)
@@ -1260,16 +1349,23 @@ and the same origin for every binder.")
   ;; borrow of a named local. A by-value parameter lives in the same frame and
   ;; is deleted on return, so borrowing it escapes too (the reference accepts
   ;; this and reads freed memory).
-  (defn check-escape! [origin flags]
+  (defn check-escape! [origin node flags]
     (when (match-ref origin
         (BorrowOrigin.Local _) true
         (BorrowOrigin.Param _) true
         _ false)
-      (Array.aset! flags 0 true)))
+      (let [owners (origin-owners origin)
+            owner (if (Array.empty? &owners)
+              @""
+              (owner-name (Array.unsafe-nth &owners 0)))]
+        (Array.push-back! flags
+                          (OwnershipViolation.init (OwnershipViolationKind.Escape)
+                                                   owner
+                                                   node)))))
 
   (private check-use-after-move!)
   (hidden check-use-after-move!)
-  (defn check-use-after-move! [origin state flags]
+  (defn check-use-after-move! [origin state node flags]
     (let-do [owners (origin-owners origin)
              n (Array.length &owners)]
       (for [i 0 n]
@@ -1278,11 +1374,21 @@ and the same origin for every binder.")
           (match (IO.getenv "CARP_DEBUG_OWNERSHIP")
             (Maybe.Just _)
               (IO.errorln
-                &(fmt "  borrow-after-move: owner %s (id %d)"
-                      (CoreRef.name (Array.unsafe-nth &owners i))
-                      @(CoreRef.id (Array.unsafe-nth &owners i))))
+                &(fmt
+                  "  borrow-after-move: owner %s (id %d) at node %d"
+                  (CoreRef.name (Array.unsafe-nth &owners i))
+                  @(CoreRef.id (Array.unsafe-nth &owners i))
+                  node))
             (Maybe.Nothing) ())
-          (Array.aset! flags 1 true)))))
+          (let [owner (Array.unsafe-nth &owners i)]
+            (Array.push-back! flags
+                              (OwnershipViolation.init
+                                (if (contains-ref? (BorrowState.ended state)
+                                                   owner)
+                                  (OwnershipViolationKind.BorrowAfterScope)
+                                  (OwnershipViolationKind.BorrowAfterMove))
+                                (owner-name owner)
+                                node)))))))
 
   (sig origin-of
        (Fn
@@ -1301,7 +1407,7 @@ and the same origin for every binder.")
           (Ref BorrowState)
           (Ref (Array CoreRef))
           (Ref OwnershipTypeFacts)
-          (Ref (Array Bool))
+          (Ref (Array OwnershipViolation))
           Bool]
          BorrowState))
   (sig analyze-call-args
@@ -1311,7 +1417,7 @@ and the same origin for every binder.")
           (Ref BorrowState)
           (Ref (Array CoreRef))
           (Ref OwnershipTypeFacts)
-          (Ref (Array Bool))]
+          (Ref (Array OwnershipViolation))]
          BorrowState))
 
   (sig lambda-captured-origin
@@ -1322,7 +1428,8 @@ and the same origin for every binder.")
           (Ref BorrowState)
           (Ref (Array CoreRef))
           (Ref OwnershipTypeFacts)
-          (Ref (Array Bool))]
+          Int
+          (Ref (Array OwnershipViolation))]
          ()))
 
   (private origin-of)
@@ -1511,6 +1618,7 @@ through any references.")
       (MonoType.Function arg-types _)
         (let-do [current @state
                  pending (the (Array CoreRef) [])
+                 pending-nodes (the (Array Int) [])
                  n (Array.length args)]
           (for [i 0 n]
             (do
@@ -1526,14 +1634,17 @@ through any references.")
                          (ref-type? (Box.peek (Array.unsafe-nth arg-types i))))
                   (check-use-after-move! &(origin-of arg &current parameters)
                                          &current
+                                         (Specialize.expression-id arg)
                                          flags)
                   (match-ref arg
                     ;; owned params are consumed exactly like owned locals: a
                     ;; by-value pass moves them, and later borrows must notice.
                     (SpecializedExpr.Reference _ node-type x)
-                    (when (and (owned-type? (Box.peek node-type) facts)
-                               (not @(CoreRef.global x)))
-                      (Array.push-back! &pending (CoreRef.copy x)))
+                    (when-do (and (owned-type? (Box.peek node-type) facts)
+                                  (not @(CoreRef.global x)))
+                      (Array.push-back! &pending (CoreRef.copy x))
+                      (Array.push-back! &pending-nodes
+                                        (Specialize.expression-id arg)))
                     _
                     ())))))
           ;; a by-value argument is consumed by the CALL itself, which happens
@@ -1543,6 +1654,7 @@ through any references.")
             (set! current
                   (state-mark-moved-checked &current
                                             (Array.unsafe-nth &pending i)
+                                            @(Array.unsafe-nth &pending-nodes i)
                                             flags)))
           current)
       _ @state))
@@ -1570,7 +1682,7 @@ through any references.")
                                   tail?)]
           ;; the binding dies at scope exit: any borrow into it still held by
           ;; an outer binding is dangling from here on.
-          (state-mark-moved &after-body binder))
+          (state-mark-ended &after-body binder))
       (SpecializedExpr.Do _ _ es)
         (let-do [current @state
                  n (Array.length es)]
@@ -1606,7 +1718,11 @@ through any references.")
             (SpecializedExpr.Reference _ node-type sbinder)
               (when-do (and (owned-type? (Box.peek node-type) facts)
                             (not @(CoreRef.global sbinder)))
-                (set! after-s (state-mark-moved-checked &after-s sbinder flags))
+                (set! after-s
+                      (state-mark-moved-checked &after-s
+                                                sbinder
+                                                (Specialize.expression-id (Box.peek scrutinee))
+                                                flags))
                 (set! joined @&after-s))
             _ ())
           (for [i 0 n]
@@ -1663,7 +1779,10 @@ through any references.")
           ;; the reference. A self-rebind consumes the old value inside
           ;; `value`, after this check.
           (when (contains-ref? (BorrowState.moved state) binder)
-            (Array.aset! flags 3 true))
+            (Array.push-back! flags
+                              (OwnershipViolation.init (OwnershipViolationKind.MoveAfterMove)
+                                                       (owner-name binder)
+                                                       (Specialize.expression-id expr))))
           (state-set-origin &reinitialized binder vo))
       (SpecializedExpr.GlobalCall _ _ callee signature _ args)
         (if (is-ref-call? callee args)
@@ -1675,9 +1794,12 @@ through any references.")
                                     false)]
             (check-use-after-move! &(origin-of expr &current parameters)
                                    &current
+                                   (Specialize.expression-id expr)
                                    flags)
             (when tail?
-              (check-escape! &(origin-of expr &current parameters) flags))
+              (check-escape! &(origin-of expr &current parameters)
+                             (Specialize.expression-id expr)
+                             flags))
             current)
           (let-do [current (analyze-call-args signature
                                               args
@@ -1686,7 +1808,9 @@ through any references.")
                                               facts
                                               flags)]
             (when tail?
-              (check-escape! &(origin-of expr &current parameters) flags))
+              (check-escape! &(origin-of expr &current parameters)
+                             (Specialize.expression-id expr)
+                             flags))
             current))
       (SpecializedExpr.Call _ _ callee args)
         (let-do [current (analyze (Box.peek callee)
@@ -1703,6 +1827,7 @@ through any references.")
           (check-use-after-move!
             &(origin-of (Box.peek callee) &current parameters)
             &current
+            (Specialize.expression-id expr)
             flags)
           ;; its arguments are passed like a named call's: by value moves.
           ;; a callee without a function type would leave them unchecked, so
@@ -1710,10 +1835,19 @@ through any references.")
           (match-ref (Box.peek &signature)
             (MonoType.Function _ _)
               (analyze-call-args &signature args &current parameters facts flags)
-            _ (do (Array.aset! flags 4 true) current)))
+            _
+              (do
+                (Array.push-back! flags
+                                  (OwnershipViolation.init (OwnershipViolationKind.NotAFunction)
+                                                           @""
+                                                           (Specialize.expression-id expr)))
+                current)))
       (SpecializedExpr.Reference _ _ _)
         (do
-          (when tail? (check-escape! &(origin-of expr state parameters) flags))
+          (when tail?
+            (check-escape! &(origin-of expr state parameters)
+                           (Specialize.expression-id expr)
+                           flags))
           @state)
       (SpecializedExpr.Annotation _ _ inner _)
         (analyze (Box.peek inner) state parameters facts flags tail?)
@@ -1746,7 +1880,12 @@ through any references.")
           ;; a capture lives in the closure environment; a consuming use inside
           ;; the body would move it out of that environment, which must be
           ;; rejected because the closure can run more than once.
-          (check-capture-moves! (Box.peek body) state parameters facts flags)
+          (check-capture-moves! (Box.peek body)
+                                state
+                                parameters
+                                facts
+                                (Specialize.expression-id expr)
+                                flags)
           ;; the body runs when the closure is called, not here, so its state
           ;; stays inside it. Returning it would leak the body's own bindings
           ;; into the enclosing frame: a `let` borrow in the body would look
@@ -1758,28 +1897,94 @@ through any references.")
 
   (private check-capture-moves!)
   (hidden check-capture-moves!)
-  (defn check-capture-moves! [body state parameters facts flags]
+  (defn check-capture-moves! [body state parameters facts node flags]
     (let-do [origins (BorrowState.origins state)
              n (Array.length origins)]
       (for [i 0 n]
         (let [binder (Pair.a (Array.unsafe-nth origins i))]
           (when (and (consumed? binder body)
                      (owned-reference-in? body binder facts))
-            (Array.aset! flags 2 true))))
+            (Array.push-back! flags
+                              (OwnershipViolation.init (OwnershipViolationKind.CaptureMove)
+                                                       (owner-name binder)
+                                                       node)))))
       (for [i 0 (Array.length parameters)]
         (let [p (Array.unsafe-nth parameters i)]
           (when (and (consumed? p body) (owned-reference-in? body p facts))
-            (Array.aset! flags 2 true))))))
+            (Array.push-back! flags
+                              (OwnershipViolation.init (OwnershipViolationKind.CaptureMove)
+                                                       (owner-name p)
+                                                       node)))))))
+
+  (private violation-rank)
+  (hidden violation-rank)
+  (doc violation-rank "returns how early a violation of `kind` is reported: an
+escape first, a call through a value that is not a function last.")
+  (defn violation-rank [kind]
+    (match-ref kind
+      (OwnershipViolationKind.Escape) 0
+      (OwnershipViolationKind.BorrowAfterMove) 1
+      (OwnershipViolationKind.BorrowAfterScope) 1
+      (OwnershipViolationKind.CaptureMove) 2
+      (OwnershipViolationKind.MoveAfterMove) 3
+      (OwnershipViolationKind.NotAFunction) 4))
+
+  (doc first-violation "returns the violation of `violations` to report: the
+first one of the lowest rank.")
+  (defn first-violation [violations]
+    (let-do [found -1]
+      (for [i 0 (Array.length violations)]
+        (when (or (Int.< found 0)
+                  (Int.<
+                    (violation-rank
+                      (OwnershipViolation.kind (Array.unsafe-nth violations i)))
+                    (violation-rank
+                      (OwnershipViolation.kind (Array.unsafe-nth violations
+                                                                 found)))))
+          (set! found i)))
+      (if (Int.< found 0)
+        (the (Maybe OwnershipViolation) (Maybe.Nothing))
+        (Maybe.Just @(Array.unsafe-nth violations found)))))
+
+  (doc violation-message "describes `violation`, found in `place`: a quoted
+definition name or a phrase such as `top-level code`.")
+  (defn violation-message [violation place]
+    (let [temporary? (String.empty? (OwnershipViolation.owner violation))
+          owner (fmt "`%s`" (OwnershipViolation.owner violation))
+          borrowed (if temporary? @"a temporary value" @&owner)
+          gone (if temporary? @"the value" @&owner)]
+      (String.concat
+        &[@"in "
+          (String.copy place)
+          @": "
+          (match-ref (OwnershipViolation.kind violation)
+            (OwnershipViolationKind.Escape)
+              (fmt
+                "a reference to %s is returned, but %s dies on return"
+                &borrowed
+                &gone)
+            (OwnershipViolationKind.BorrowAfterMove)
+              (fmt "a borrow of %s is used after %s is moved" &borrowed &gone)
+            (OwnershipViolationKind.BorrowAfterScope)
+              (fmt
+                "a borrow of %s is used after %s goes out of scope"
+                &borrowed
+                &gone)
+            (OwnershipViolationKind.CaptureMove)
+              (fmt
+                "a lambda moves its captured value %s out, but a lambda may run more than once"
+                &owner)
+            (OwnershipViolationKind.MoveAfterMove)
+              (fmt "%s is used after it was moved" &owner)
+            (OwnershipViolationKind.NotAFunction)
+              @"a call goes through a value that is not a function")])))
 
   (doc check-borrows "checks the borrows of one definition `body` with
-`parameters`. It returns five flags: 0 if a borrow into a local or by-value
-parameter escapes, 1 if a borrow is used after its owner moved, 2 if a lambda
-moves a captured value out, 3 if an owned value is moved again or `set!` on a
-moved binder, and 4 if a call goes through a callee that is not a function. Loop
-bodies are checked twice.")
+`parameters`. It returns the violations it finds, in the order found. Loop
+bodies are checked more than once, so a violation can repeat.")
   (defn check-borrows [body parameters facts]
-    (let-do [flags [false false false false false]
-             state (BorrowState.init [] [])]
+    (let-do [flags (the (Array OwnershipViolation) [])
+             state (BorrowState.init [] [] [])]
       (ignore (analyze body &state parameters facts &flags true))
       flags))
 
@@ -1874,12 +2079,6 @@ it contains a reference, or it is a function, whose environment can hold one.")
               (set! found true)))
           found)
       _ false))
-
-  (doc reflift? "checks whether `binder` is a temporary that RefLift made. A
-borrow of it outlives every mention, so its delete stays at scope exit.")
-  (private reflift?)
-  (hidden reflift?)
-  (defn reflift? [binder] (String.starts-with? (CoreRef.name binder) "_reflift"))
 
   (doc live-past-here? "checks whether `binder` occurs anywhere in the rest of
 the scope, borrowed or not.")
@@ -2280,76 +2479,40 @@ borrows, and plans moves and deletes. Types are classified with `facts`.")
                   (let [flags (check-borrows (Box.peek (SpecializedBody.body body))
                                              (SpecializedBody.parameters body)
                                              facts)]
-                    (cond
-                      @(Array.unsafe-nth &flags 0)
+                    (match (first-violation &flags)
+                      (Maybe.Just violation)
                         (set! result
                               (Result.Error
                                 (OwnershipError.init
-                                  (String.concat
-                                    &[@"a reference to a local value escapes `"
-                                      (String.copy
-                                        (CoreRef.name (Specialization.reference instance)))
-                                      @"`"]))))
-                      @(Array.unsafe-nth &flags 1)
-                        (set! result
-                              (Result.Error
-                                (OwnershipError.init
-                                  (String.concat
-                                    &[@"a borrow is used after its owner is moved in `"
-                                      (String.copy
-                                        (CoreRef.name (Specialization.reference instance)))
-                                      @"`"]))))
-                      @(Array.unsafe-nth &flags 2)
-                        (set! result
-                              (Result.Error
-                                (OwnershipError.init
-                                  (String.concat
-                                    &[@"a captured value is moved out of a lambda in `"
-                                      (String.copy
-                                        (CoreRef.name (Specialization.reference instance)))
-                                      @"`"]))))
-                      @(Array.unsafe-nth &flags 3)
-                        (set! result
-                              (Result.Error
-                                (OwnershipError.init
-                                  (String.concat
-                                    &[@"an owned value is used after it was moved in `"
-                                      (String.copy
-                                        (CoreRef.name (Specialization.reference instance)))
-                                      @"`"]))))
-                      @(Array.unsafe-nth &flags 4)
-                        (set! result
-                              (Result.Error
-                                (OwnershipError.init
-                                  (String.concat
-                                    &[@"a call goes through a value that is not a function in `"
-                                      (String.copy
-                                        (CoreRef.name (Specialization.reference instance)))
-                                      @"`"]))))
-                      (do
-                        (set! contexts
-                              (Array.push-back contexts
-                                               (OwnershipContext.Definition
-                                                 (CoreRef.copy (Specialization.reference instance))
-                                                 (Box.init
-                                                   (MonoType.copy
-                                                     (Box.peek (Specialization.signature instance))))
-                                                 (String.copy (Specialization.symbol instance))
-                                                 (Array.length &seen))))
-                        (set! actions
-                              (append-actions
-                                (append-actions actions
-                                                (collect-context-deletes (Box.peek (SpecializedBody.body body))
-                                                                         facts
-                                                                         i
-                                                                         (SpecializationModule.constructors specialized)))
-                                (collect-param-deletes (SpecializedBody.parameters body)
-                                                       (Box.peek (Specialization.signature instance))
-                                                       (Box.peek (SpecializedBody.body body))
-                                                       facts
-                                                       i
-                                                       (deleter-function? facts
-                                                                          (Specialization.reference instance))))))))
+                                  (violation-message &violation
+                                                     &(fmt "`%s`"
+                                                           (CoreRef.name (Specialization.reference instance))))
+                                  (Maybe.Just @(OwnershipViolation.node &violation)))))
+                      (Maybe.Nothing)
+                        (do
+                          (set! contexts
+                                (Array.push-back contexts
+                                                 (OwnershipContext.Definition
+                                                   (CoreRef.copy (Specialization.reference instance))
+                                                   (Box.init
+                                                     (MonoType.copy
+                                                       (Box.peek (Specialization.signature instance))))
+                                                   (String.copy (Specialization.symbol instance))
+                                                   (Array.length &seen))))
+                          (set! actions
+                                (append-actions
+                                  (append-actions actions
+                                                  (collect-context-deletes (Box.peek (SpecializedBody.body body))
+                                                                           facts
+                                                                           i
+                                                                           (SpecializationModule.constructors specialized)))
+                                  (collect-param-deletes (SpecializedBody.parameters body)
+                                                         (Box.peek (Specialization.signature instance))
+                                                         (Box.peek (SpecializedBody.body body))
+                                                         facts
+                                                         i
+                                                         (deleter-function? facts
+                                                                            (Specialization.reference instance))))))))
                 (Result.Error error) (set! result (Result.Error error))))
           (Result.Error _) ()))
       (match-ref &result
@@ -2386,21 +2549,18 @@ borrows, and plans moves and deletes. Types are classified with `facts`.")
   (hidden check-root-borrows)
   (defn check-root-borrows [roots facts]
     (let-do [answer (Result.Success ())
-             parameters (the (Array CoreRef) [])
-             messages [@"a reference to a local value escapes"
-                       @"a borrow is used after its owner is moved in"
-                       @"a captured value is moved out of a lambda in"
-                       @"an owned value is used after it was moved in"
-                       @"a call goes through a value that is not a function in"]]
+             parameters (the (Array CoreRef) [])]
       (for [i 0 (Array.length roots)]
         (when (Result.success? &answer)
           (let [flags (check-borrows (Box.peek (Array.unsafe-nth roots i))
                                      &parameters
                                      facts)]
-            (for [j 0 (Array.length &flags)]
-              (when (and (Result.success? &answer) @(Array.unsafe-nth &flags j))
+            (match (first-violation &flags)
+              (Maybe.Just violation)
                 (set! answer
                       (Result.Error
                         (OwnershipError.init
-                          (String.append (Array.unsafe-nth &messages j) " roots")))))))))
+                          (violation-message &violation "top-level code")
+                          (Maybe.Just @(OwnershipViolation.node &violation)))))
+              (Maybe.Nothing) ()))))
       answer)))

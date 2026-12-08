@@ -931,7 +931,7 @@ counter
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ownership:", result.stderr)
-        self.assertIn("borrow is used after its owner is moved", result.stderr)
+        self.assertIn("a borrow of `owned` is used after `owned` is moved", result.stderr)
         self.assertIn("expand:", result.stderr)
         self.assertIn("intentional expansion failure", result.stderr)
         self.assertEqual(result.stdout.count("42\n"), 2)

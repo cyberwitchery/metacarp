@@ -15,7 +15,9 @@ recorded one.")
 
 (def *source-map* (CoreProvenance.init [] [] []))
 
-(doc *source-map-files* "are the names of the files a source map refers to.")
+(doc *source-map-files* "are the names of the files the last compilation read.
+A span is a byte offset, and only the text of its file turns it into a line, for
+a source map or an error.")
 
 (def *source-map-files* (the (Array String) []))
 
@@ -30,18 +32,108 @@ recorded.")
 (def *source-map-allocator* (IdAllocator.init [0]))
 
 (doc CompileError "is an error from a compiler phase. `phase` names the phase
-that rejected the input. `message` describes the error.")
+that rejected the input. `message` describes the error. `span` is where it
+points, if the phase could tell.")
 
 (deftype CompileError [phase String
-                       message String])
+                       message String
+                       span (Maybe SourceSpan)])
 
 (defmodule CompileError
-  (doc render "returns the error as `phase: message`.")
+  (doc text-of "returns the text of `file`, if the last compilation read it.")
+  (defn text-of [file]
+    (let-do [found (the (Maybe String) (Maybe.Nothing))
+             n (Array.length &*source-map-files*)]
+      (for [i 0 n]
+        (when (String.= (Array.unsafe-nth &*source-map-files* i) file)
+          (set! found
+                (Maybe.Just
+                  (String.copy (Array.unsafe-nth &*source-map-texts* i))))))
+      found))
+
+  (doc location "returns `span` as `file:line:column`, or as `file` when the
+last compilation did not read the file.")
+  (defn location [span]
+    (let [file (SourceSpan.source-id span)]
+      (match (text-of file)
+        (Maybe.Just text)
+          (let [starts (SourceLines.line-starts &text)
+                offset @(SourceSpan.start span)]
+            (fmt "%s:%d:%d"
+                 file
+                 (SourceLines.line-at &starts offset)
+                 (SourceLines.column-at &starts offset)))
+        (Maybe.Nothing) (String.copy file))))
+
+  (doc node-span "returns the span of node `id`, if `id` is one and this
+compilation records a source map.")
+  (defn node-span [id]
+    (match-ref id
+      (Maybe.Just node)
+        (if *want-source-map*
+          (CoreProvenance.node-span &*source-map* @node)
+          (the (Maybe SourceSpan) (Maybe.Nothing)))
+      (Maybe.Nothing) (Maybe.Nothing)))
+
+  (doc definition-span "returns the span of the definition `reference`, if this
+compilation records a source map.")
+  (defn definition-span [reference]
+    (if *want-source-map*
+      (CoreProvenance.definition-span &*source-map* reference)
+      (the (Maybe SourceSpan) (Maybe.Nothing))))
+
+  (doc infer-span "returns where the last inference failed: its innermost
+failing node, or else its failing definition.")
+  (defn infer-span []
+    (match (node-span &*infer-failure-node*)
+      (Maybe.Just span) (Maybe.Just span)
+      (Maybe.Nothing)
+        (match-ref &*infer-failure-definition*
+          (Maybe.Just reference) (definition-span reference)
+          (Maybe.Nothing) (Maybe.Nothing))))
+
+  (doc surface-span "returns `span` as a `SourceSpan`, if it is in a file.")
+  (defn surface-span [span]
+    (let [file (source-name @(SurfaceSpan.source span))]
+      (if (String.empty? &file)
+        (the (Maybe SourceSpan) (Maybe.Nothing))
+        (Maybe.Just (SurfaceSpan.in-source span &file)))))
+
+  (doc located "runs `compile`. If it fails with an error that has no span, it
+runs it again recording a source map, which lets later phases point at the
+source, and gives the error the span from that run. A build that succeeds pays
+nothing for this.")
+  (defn located [compile]
+    (match (~compile)
+      (Result.Success value) (Result.Success value)
+      (Result.Error error)
+        (Result.Error
+          (if (or *want-source-map* (Maybe.just? (CompileError.span &error)))
+            error
+            (let-do [_ignored-on (set! *want-source-map* true)
+                     again (~compile)]
+              (set! *want-source-map* false)
+              (match again
+                (Result.Error found)
+                  (if (and
+                      (String.= (CompileError.phase &found)
+                                (CompileError.phase &error))
+                      (String.= (CompileError.message &found)
+                                (CompileError.message &error)))
+                    found
+                    error)
+                (Result.Success _) error))))))
+
+  (doc render "returns the error as `phase: message`, after its location if it
+has one.")
   (defn render [error]
-    (String.concat
-      &[(String.copy (CompileError.phase error))
-        @": "
-        (String.copy (CompileError.message error))])))
+    (let [described (String.concat
+            &[(String.copy (CompileError.phase error))
+              @": "
+              (String.copy (CompileError.message error))])]
+      (match-ref (CompileError.span error)
+        (Maybe.Just span) (String.concat &[(location span) @": " described])
+        (Maybe.Nothing) described))))
 
 (doc AnnotatedModule "is a module after type inference. `core` is the
 module with its derived definitions. `inferred` holds its types.")
@@ -150,7 +242,16 @@ CARP_DEBUG_PHASES is set.")
                                                                                                                        typed)))))
                                             finish)
         (Result.Error message)
-          (Result.Error (CompileError.init @"derive" message)))))
+          (Result.Error (CompileError.init @"derive" message (Maybe.Nothing))))))
+
+  (private validate-error)
+  (hidden validate-error)
+  (doc validate-error "returns `error` as a compile error, at its constructor's
+declaration.")
+  (defn validate-error [error]
+    (CompileError.init @"validate"
+                       @(ValidateError.message error)
+                       (CompileError.definition-span (ValidateError.constructor error))))
 
   (private derive-for-inference)
   (hidden derive-for-inference)
@@ -161,8 +262,7 @@ CARP_DEBUG_PHASES is set.")
 
   (defn derive-for-inference [core preserve-ids known-recursive]
     (match (Validate.type-declarations-knowing core known-recursive)
-      (Maybe.Just message)
-        (Result.Error (CompileError.init (String.copy "validate") message))
+      (Maybe.Just error) (Result.Error (validate-error &error))
       (Maybe.Nothing)
         (derive-core-using (CoreModule.copy core)
                            preserve-ids
@@ -238,7 +338,8 @@ session module extends.")
           (CompileError.init @"validate"
                              (fmt
                                "duplicate global reference id %d after derivation"
-                               bad)))
+                               bad)
+                             (Maybe.Nothing)))
       (Maybe.Nothing)
         (do
           (phase-mark! "phase: resolved+derived")
@@ -259,7 +360,9 @@ session module extends.")
                 (Result.Success (AnnotatedModule.init core inferred)))
             (Result.Error error)
               (Result.Error
-                (CompileError.init @"infer" @(InferError.message &error)))))))
+                (CompileError.init @"infer"
+                                   @(InferError.message &error)
+                                   (CompileError.infer-span)))))))
 
   (private source-mapped-owned)
   (hidden source-mapped-owned)
@@ -291,8 +394,7 @@ failed.")
             (do
               (dump-resolved &resolved)
               (match (Validate.type-declarations &resolved)
-                (Maybe.Just message)
-                  (Result.Error (CompileError.init @"validate" message))
+                (Maybe.Just error) (Result.Error (validate-error &error))
                 (Maybe.Nothing)
                   (derive-core-using resolved
                                      *want-source-map*
@@ -300,11 +402,10 @@ failed.")
           (Result.Error error)
             (Result.Error
               (CompileError.init @"resolve"
-                                 (fmt "%s (line %d, column %d)"
-                                      (ResolveError.message &error)
-                                      @(Info.line
-                                        (SurfaceSpan.start (ResolveError.span &error)))
-                                      @(Info.col
-                                        (SurfaceSpan.start (ResolveError.span &error)))))))
+                                 @(ResolveError.message &error)
+                                 (CompileError.surface-span (ResolveError.span &error)))))
       (Result.Error error)
-        (Result.Error (CompileError.init @"expand" @(CtError.message &error))))))
+        (Result.Error
+          (CompileError.init @"expand"
+                             @(CtError.message &error)
+                             (CompileError.surface-span (CtError.span &error)))))))
