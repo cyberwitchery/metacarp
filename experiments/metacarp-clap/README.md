@@ -39,7 +39,7 @@ headers. Cocoa is the only platform UI implemented in this slice.
 ## Build
 
 Requirements are macOS, Carp on `PATH`, Clang, Git, and Homebrew LLVM at
-`/opt/homebrew/opt/llvm`. From the `carp-compiler` repository:
+`/opt/homebrew/opt/llvm`. From the repository root:
 
 ```sh
 ./experiments/metacarp-clap/build.sh

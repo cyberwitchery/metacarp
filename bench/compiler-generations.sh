@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Compare the reference compiler and two self-hosted generations on the same
-# workload: generating C for this compiler. Linking generations is setup work
-# and is deliberately excluded from the measurements.
+# workload: generating C for bootstrap.carp, this compiler with the C backend
+# only, which is the part the reference can build. Linking generations is setup
+# work and is deliberately excluded from the measurements.
 set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -67,20 +68,20 @@ printf 'output: %s\n' "$out_dir"
 
 # The last run's generated C becomes the input used to link the next compiler.
 for run in $(seq 1 "$runs"); do
-  measure reference "$run" "$reference" -b --generate-only --optimize main.carp
+  measure reference "$run" "$reference" -b --generate-only --optimize bootstrap.carp
   cp out/main.c "$out_dir/gen1.c"
 done
-build_compiler "$out_dir/gen1.c" "$out_dir/carp-compiler-gen1"
+build_compiler "$out_dir/gen1.c" "$out_dir/metacarp-bootstrap-gen1"
 
 for run in $(seq 1 "$runs"); do
-  measure gen1 "$run" "$out_dir/carp-compiler-gen1" \
-    -c "$core_dir" -o "$out_dir/gen2.c" main.carp
+  measure gen1 "$run" "$out_dir/metacarp-bootstrap-gen1" \
+    -c "$core_dir" -o "$out_dir/gen2.c" bootstrap.carp
 done
-build_compiler "$out_dir/gen2.c" "$out_dir/carp-compiler-gen2"
+build_compiler "$out_dir/gen2.c" "$out_dir/metacarp-bootstrap-gen2"
 
 for run in $(seq 1 "$runs"); do
-  measure gen2 "$run" "$out_dir/carp-compiler-gen2" \
-    -c "$core_dir" -o "$out_dir/gen3.c" main.carp
+  measure gen2 "$run" "$out_dir/metacarp-bootstrap-gen2" \
+    -c "$core_dir" -o "$out_dir/gen3.c" bootstrap.carp
 done
 
 cmp "$out_dir/gen2.c" "$out_dir/gen3.c"

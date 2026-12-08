@@ -19,7 +19,7 @@ run_limited() {
   fi
 }
 
-compiler=${CARP_COMPILER:-"$repo_root/out/carp-compiler"}
+compiler=${CARP_COMPILER:-"$repo_root/out/metacarp"}
 reference=${CARP_REFERENCE:-"$(command -v carp || echo "$HOME/.local/bin/carp")"}
 carp_root=${CARP_ROOT:-${CARP_DIR:-"$repo_root/../../carp"}}
 core_dir=${CARP_CORE_DIR:-"$carp_root/core"}

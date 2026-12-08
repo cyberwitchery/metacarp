@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The canonical local and CI assurance entry point.
 #
-#   run-assurance.sh bootstrap  only build generation 1 (out/carp-compiler)
+#   run-assurance.sh bootstrap  only build generation 1 (out/metacarp)
+#   run-assurance.sh stage  only build the bootstrap stage
+#                           (out/metacarp-bootstrap), which needs no libLLVM
 #   run-assurance.sh phase  lint and formatting, then the phase suites
 #                           through generation 2
 #   run-assurance.sh self   reference suite, fixed point, leaks, expansion,
@@ -9,16 +11,21 @@
 #   run-assurance.sh sanitize  the reference suite again, every generated
 #                           program built with AddressSanitizer
 #   run-assurance.sh llvm   the LLVM backend's tests and its memory fixtures
-#                           under both backends (needs libLLVM, see LLVM.setup)
+#                           under both backends
 #   run-assurance.sh all    phase and self (not sanitize or llvm, which CI
 #                           runs as their own jobs)
 #
+# The compiler is metacarp, built from main.carp. It links libLLVM and libedit
+# (see LLVM.setup), so every group but stage needs both installed.
+#
 # Everything is built by this compiler, not the reference: generation 1 comes
 # from a seed, a compiler an earlier build of this repository produced
-# (CARP_SEED_COMPILER, else the out/carp-compiler already here). Only with no
-# seed, or one too old to build the current source, is generation 1 built
-# through the reference, once. The reference itself stays for what compares
-# against it: the expansion diff and the generation benchmark.
+# (CARP_SEED_COMPILER, else the out/metacarp already here). Only with no seed,
+# or one too old to build the current source, does the reference come in, once:
+# it builds the bootstrap stage from bootstrap.carp, the compiler with the C
+# backend only, which is the part the reference can build, and the stage builds
+# generation 1. The reference itself stays for what compares against it: the
+# expansion diff and the generation benchmark.
 set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -27,7 +34,8 @@ group=${1:-all}
 reference=${CARP_REFERENCE:-carp}
 carp_root=${CARP_ROOT:-${CARP_DIR:-"$repo_root/../../carp"}}
 core_dir=${CARP_CORE_DIR:-"$carp_root/core"}
-compiler="$repo_root/out/carp-compiler"
+compiler="$repo_root/out/metacarp"
+stage="$repo_root/out/metacarp-bootstrap"
 
 # Keep the same development package source through every compiler generation.
 if [[ -n "${CARP_READER_SOURCE:-}" ]]; then
@@ -73,6 +81,42 @@ run_style_checks() {
 
 bootstrapped=false
 
+# Find the seed: CARP_SEED_COMPILER, else a copy of the compiler already here.
+# A build replaces out/metacarp, so a seed found there runs from a copy.
+find_seed() {
+  seed=${CARP_SEED_COMPILER:-}
+  seed_copy=
+  if [[ -z "$seed" && -x "$compiler" ]]; then
+    # Preserve its mode over the existing, non-executable mktemp file.
+    seed_copy=$(mktemp "${TMPDIR:-/tmp}/carp-seed.XXXXXX")
+    cp -p "$compiler" "$seed_copy"
+    seed=$seed_copy
+  fi
+}
+
+drop_seed() {
+  if [[ -n "$seed_copy" ]]; then
+    rm -f "$seed_copy"
+  fi
+}
+
+# Build the bootstrap stage from the current source: with the seed if it can,
+# else through the reference.
+build_stage() {
+  cd "$repo_root"
+  mkdir -p out
+  find_seed
+  if [[ -n "$seed" && -x "$seed" ]] \
+    && "$seed" -c "$core_dir" --optimize -b -o "$stage" bootstrap.carp
+  then
+    :
+  else
+    printf 'no seed compiler could build the bootstrap stage; building it through the reference\n' >&2
+    "$reference" -b --optimize bootstrap.carp
+  fi
+  drop_seed
+}
+
 # Build generation 1 from the current source, once per run.
 bootstrap() {
   if $bootstrapped; then
@@ -80,26 +124,17 @@ bootstrap() {
   fi
   cd "$repo_root"
   mkdir -p out
-  seed=${CARP_SEED_COMPILER:-}
-  seed_copy=
-  if [[ -z "$seed" && -x "$compiler" ]]; then
-    # The build replaces out/carp-compiler, so the seed runs from a copy.
-    # Preserve its mode over the existing, non-executable mktemp file.
-    seed_copy=$(mktemp "${TMPDIR:-/tmp}/carp-seed.XXXXXX")
-    cp -p "$compiler" "$seed_copy"
-    seed=$seed_copy
-  fi
+  find_seed
   if [[ -n "$seed" && -x "$seed" ]] \
-    && "$seed" -c "$core_dir" --optimize -b -o out/carp-compiler.next main.carp
+    && "$seed" -c "$core_dir" --optimize -b -o out/metacarp.next main.carp
   then
-    mv out/carp-compiler.next "$compiler"
+    mv out/metacarp.next "$compiler"
   else
-    printf 'no seed compiler could build the current source; building generation 1 through the reference\n' >&2
-    "$reference" -b --optimize main.carp
+    printf 'no seed compiler could build the current source; building the bootstrap stage through the reference\n' >&2
+    "$reference" -b --optimize bootstrap.carp
+    "$stage" -c "$core_dir" --optimize -b -o "$compiler" main.carp
   fi
-  if [[ -n "$seed_copy" ]]; then
-    rm -f "$seed_copy"
-  fi
+  drop_seed
   bootstrapped=true
 }
 
@@ -110,7 +145,7 @@ bootstrap() {
 fixed_point() {
   provenance="$1/bootstrap-provenance.txt"
   if [[ "${CARP_FIXED_POINT_REUSE:-0}" == "1" && -f "$provenance" \
-    && -x "$1/carp-compiler-gen2" ]] \
+    && -x "$1/metacarp-gen2" ]] \
     && grep -qx "source_revision=$(git -C "$repo_root" rev-parse HEAD)" \
       "$provenance"
   then
@@ -133,7 +168,7 @@ run_phase() {
     phase_work=$(mktemp -d "${TMPDIR:-/tmp}/carp-phase.XXXXXX")
   fi
   fixed_point "$phase_work"
-  CARP_REFERENCE="$phase_work/carp-compiler-gen2" CARP_PHASE_CORE="$core_dir" \
+  CARP_REFERENCE="$phase_work/metacarp-gen2" CARP_PHASE_CORE="$core_dir" \
     "$script_dir/run-phase-suites.sh"
   if [[ -z "${CARP_FIXED_POINT_OUT:-}" ]]; then
     rm -rf "$phase_work"
@@ -170,7 +205,6 @@ run_sanitize() {
 run_llvm() {
   bootstrap
   cd "$repo_root"
-  "$compiler" -c "$core_dir" --optimize -b -o out/metacarp main-metacarp.carp
   # the backend's own tests resolve their fixtures relative to its directory
   (
     cd carp-llvm-backend
@@ -201,6 +235,7 @@ run_llvm() {
 
 case "$group" in
   bootstrap) bootstrap ;;
+  stage) build_stage ;;
   phase) run_phase ;;
   self) run_self ;;
   sanitize) run_sanitize ;;
@@ -210,7 +245,7 @@ case "$group" in
     run_self
     ;;
   *)
-    printf 'usage: %s [bootstrap|phase|self|sanitize|llvm|all]\n' "$0" >&2
+    printf 'usage: %s [bootstrap|stage|phase|self|sanitize|llvm|all]\n' "$0" >&2
     exit 2
     ;;
 esac

@@ -1,22 +1,19 @@
 # Metacarp REPL
 
-A Carp terminal REPL over the existing compiler session and LLVM JIT. The
-[umbrella RFC](../docs/metacarp-repl.md) records the six milestones, contracts,
-and remaining hardening work.
+A Carp terminal REPL over the existing compiler session and LLVM JIT.
 
 Runs on macOS and Linux. Requires clang, the existing LLVM bindings, a linkable
-libLLVM, libedit (`libedit-dev` on Debian and Ubuntu), and Carp Core. From the repository root, with `out/carp-compiler` built from current
-source (see the [top-level README](../README.md#build)):
+libLLVM, libedit (`libedit-dev` on Debian and Ubuntu), and Carp Core. Build
+`out/metacarp` as the [top-level README](../README.md#build) describes, then,
+from the repository root:
 
 ```sh
-./out/carp-compiler -c "$CARP_DIR/core" --optimize -b -o out/metacarp main-metacarp.carp
 ./out/metacarp
 ```
 
 With no arguments, `metacarp` opens the REPL using `$CARP_DIR/core`. Use
 `metacarp repl --core <dir> --no-history` for explicit options. File arguments
-still compile, for example `metacarp -x program.carp`. The C-only bootstrap
-entry point remains `main.carp`.
+compile, for example `metacarp -x program.carp`.
 
 The pinned `carp-reader@0.5.0` dependency includes `Reader.read-syntax`.
 For reader development, `--package-override <reference>=<source.carp>` overrides
@@ -383,3 +380,20 @@ Native display, browser, and service checks run with the REPL check, on macOS an
 Linux.
 The shared view runtime and engine handle checks also run in LLVM assurance.
 Session, JIT, C backend, and LLVM backend tests cover the underlying contracts.
+
+## Platforms
+
+`if-linux` in `native.carp` picks each platform's primitives when the REPL is
+compiled, and only the chosen one is emitted:
+
+| | macOS | Linux |
+|---|---|---|
+| wakeups | kqueue, `EVFILT_PROC` for worker exit | epoll, a pidfd for worker exit |
+| worker descriptors | `POSIX_SPAWN_CLOEXEC_DEFAULT` | `posix_spawn_file_actions_addclosefrom_np` |
+| executable, environment | `_NSGetExecutablePath`, `_NSGetEnviron` | `/proc/self/exe`, `environ` |
+| SIGPIPE on private writers | `F_SETNOSIGPIPE` per descriptor | ignored in the frontend, reset in the worker |
+| errno | `__error` | `__errno_location` |
+
+The worker's channels are descriptors 3 to 6 on both. Text width is measured
+under a `C.UTF-8` locale where one exists, because glibc's `wcwidth` measures
+nothing beyond ASCII in the `C` locale a program starts in.
