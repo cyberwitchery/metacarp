@@ -503,8 +503,8 @@ double-move rejection (a deferred WP2 item): both
 both ("Using a given-away value 'w'"). The conformance sweep was blind
 because every upstream use-after-move test uses a *reference* after the
 move. **Fix:** `state-mark-moved-checked` in carp-ownership flags a
-consuming move of an already-moved local (flag 3, error "an owned value is
-used after it was moved in F"); the pre-existing two-pass `While` analysis
+consuming move of an already-moved local (kind 3, error "in `F`: `w` is
+used after it was moved"); the pre-existing two-pass `While` analysis
 makes loop-carried second moves land on the same check. The `Let`
 scope-death mark stays on the unchecked variant deliberately — dying after
 being consumed is the normal case. Green guards graduated into
