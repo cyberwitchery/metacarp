@@ -355,7 +355,7 @@ work, follow the length pattern (#15), not an exemption.
 Sites: main.carp:734/:1156/:1166, carp-session:1140. Marking `Dynamic` a
 prelude is what lets quasiquote's helpers (`reduce`, `map`, `collect-into`,
 living in Core's List/Dynamic modules) resolve bare inside macro expansions.
-A new driver that forgets it fails with "unknown binding reduce" only for
+A new driver that forgets it fails with "unknown binding `reduce`" only for
 backtick-using macros, far from the actual omission. Enforced by the
 integration test `loads-real-core-gensym?` (test/carp-compiler.carp:465+) and
 the expand suites; a new driver has no such guard until it copies the config.
@@ -456,7 +456,7 @@ The prelude defines `prefix`/`suffix` via `slice`, which only Core provides;
 injecting it in the pure entry points would break every bare (core-less)
 compile — including most of the integration suite. `ModuleLoader.load`'s own
 test pins that the loader returns exactly the loaded forms. Observed corollary:
-`--no-core` combined with `-c` currently dies on "unknown binding slice"
+`--no-core` combined with `-c` currently dies on "unknown binding `slice`"
 (2026-08-24, uncharacterized — check `no_core_build` in the sweep for the
 supported invocation before "fixing" either side).
 
