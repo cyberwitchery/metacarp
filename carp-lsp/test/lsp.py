@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""Exercise the language server through its protocol, as an editor would."""
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+
+BINARY = str(Path(sys.argv.pop(1)).resolve())
+CORE = str(Path(sys.argv.pop(1)).resolve())
+
+
+class Server:
+    """A running `metacarp lsp` and the messages it has sent."""
+
+    def __init__(self, cwd):
+        environment = dict(os.environ, CARP_DIR=str(Path(CORE).parent))
+        self.process = subprocess.Popen(
+            [BINARY, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=environment, cwd=cwd,
+        )
+        self.messages = queue.Queue()
+        self.shown = {}
+        self.garbage = []
+        self.next_id = 0
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self.process.stderr.read, daemon=True).start()
+
+    def _read(self):
+        out = self.process.stdout
+        while True:
+            length = None
+            while True:
+                line = out.readline()
+                if not line:
+                    return
+                if line in (b"\r\n", b"\n"):
+                    break
+                if line.lower().startswith(b"content-length:"):
+                    length = int(line.split(b":")[1])
+                else:
+                    self.garbage.append(line)
+            if length is None:
+                self.garbage.append(b"<header without a length>")
+                return
+            message = json.loads(out.read(length))
+            if message.get("method") == "textDocument/publishDiagnostics":
+                self.shown[message["params"]["uri"]] = message["params"]["diagnostics"]
+            self.messages.put(message)
+
+    def send(self, message):
+        body = json.dumps(dict(jsonrpc="2.0", **message)).encode()
+        self.process.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        self.process.stdin.flush()
+
+    def notify(self, method, params=None):
+        self.send({"method": method, "params": params})
+
+    def request(self, method, params=None, timeout=30):
+        self.next_id += 1
+        self.send({"id": self.next_id, "method": method, "params": params})
+        return self.wait(lambda m: m.get("id") == self.next_id, timeout)
+
+    def wait(self, wanted, timeout=60):
+        """Returns the next message `wanted` accepts, dropping the others."""
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError("no such message within %ss" % timeout)
+            try:
+                message = self.messages.get(timeout=remaining)
+            except queue.Empty:
+                continue
+            if wanted(message):
+                return message
+
+    def diagnostics(self, uri, wanted=lambda found: True, timeout=60):
+        """Returns the next diagnostics published for `uri` that `wanted` accepts."""
+        message = self.wait(
+            lambda m: m.get("method") == "textDocument/publishDiagnostics"
+            and m["params"]["uri"] == uri and wanted(m["params"]["diagnostics"]),
+            timeout,
+        )
+        return message["params"]["diagnostics"]
+
+    def settled(self, uri):
+        """Returns the diagnostics that `uri` shows once the server has
+        checked everything sent so far, which it does before it answers a
+        hover."""
+        self.request("textDocument/hover", {
+            "textDocument": {"uri": uri}, "position": {"line": 0, "character": 0},
+        }, timeout=120)
+        return self.shown.get(uri)
+
+    def open(self, path, text=None):
+        if text is None:
+            text = Path(path).read_text()
+        self.notify("textDocument/didOpen", {
+            "textDocument": {"uri": uri(path), "languageId": "carp", "version": 1, "text": text},
+        })
+
+    def change(self, path, text):
+        self.notify("textDocument/didChange", {
+            "textDocument": {"uri": uri(path), "version": 2},
+            "contentChanges": [{"text": text}],
+        })
+
+    def hover(self, path, text, needle, inside=1):
+        """Returns the text shown over the first `needle` of `text`, or the
+        empty string."""
+        answer = self.request("textDocument/hover", {
+            "textDocument": {"uri": uri(path)}, "position": position(text, needle, inside),
+        }, timeout=120)
+        result = answer.get("result")
+        return "" if result is None else result["contents"]["value"]
+
+    def complete(self, path, text, needle):
+        """Returns the completions at the end of the first `needle` of `text`,
+        by label."""
+        answer = self.request("textDocument/completion", {
+            "textDocument": {"uri": uri(path)}, "position": position(text, needle, len(needle)),
+        }, timeout=120)
+        result = answer.get("result") or []
+        items = result["items"] if isinstance(result, dict) else result
+        return {item["label"]: item for item in items}
+
+    def held_kilobytes(self):
+        """Returns the memory the server holds.
+
+        On macos that is the physical footprint. The resident size there also
+        counts pages the allocator has freed and keeps for reuse, so it rises
+        for a while under a constant load.
+        """
+        pid = str(self.process.pid)
+        if sys.platform == "darwin":
+            shown = subprocess.run(["top", "-l", "1", "-pid", pid, "-stats", "mem"],
+                                   capture_output=True, text=True, check=True)
+            value = shown.stdout.split()[-1].rstrip("+-")
+            return int(float(value[:-1]) * {"K": 1, "M": 1024, "G": 1024 * 1024}[value[-1]])
+        shown = subprocess.run(["ps", "-o", "rss=", "-p", pid],
+                               capture_output=True, text=True, check=True)
+        return int(shown.stdout.strip())
+
+    def stop(self):
+        try:
+            self.request("shutdown")
+            self.notify("exit")
+            self.process.stdin.close()
+            return self.process.wait(timeout=30)
+        except Exception:
+            self.process.kill()
+            raise
+
+
+def uri(path):
+    return Path(path).as_uri()
+
+
+def position(text, needle, inside=0):
+    """Returns the protocol position `inside` characters into the first
+    `needle` of `text`."""
+    before = text[:text.index(needle) + inside]
+    line = before.count("\n")
+    column = before[before.rfind("\n") + 1:]
+    return {"line": line, "character": len(column.encode("utf-16-le")) // 2}
+
+
+def has_error(found):
+    return len(found) > 0
+
+
+def is_clean(found):
+    return found == []
+
+
+LIBRARY = "(defmodule Lib\n  (defn twice [x] (Int.+ x x)))\n"
+PROGRAM = '(load "lib.carp")\n\n(defn main []\n  (IO.println &(str (Lib.twice 2))))\n'
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        # the server follows symbolic links, and so does the test
+        self.root = Path(self.directory.name).resolve() / "project"
+        (self.root / ".git").mkdir(parents=True)
+        self.write("project.carp", PROGRAM)
+        self.write("lib.carp", LIBRARY)
+        self.server = None
+
+    def tearDown(self):
+        if self.server is not None:
+            process = self.server.process
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+        self.directory.cleanup()
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def start(self):
+        self.server = Server(str(self.root))
+        return self.server.request("initialize", {"rootUri": uri(self.root), "capabilities": {}})
+
+    def test_initialize_announces_whole_text_sync_and_utf16(self):
+        answer = self.start()
+        capabilities = answer["result"]["capabilities"]
+        self.assertEqual(capabilities["positionEncoding"], "utf-16")
+        self.assertEqual(capabilities["textDocumentSync"]["change"], 1)
+        self.assertTrue(capabilities["textDocumentSync"]["openClose"])
+        self.assertEqual(answer["result"]["serverInfo"]["name"], "metacarp")
+
+    def test_shutdown_then_exit_ends_with_zero(self):
+        self.start()
+        self.assertEqual(self.server.stop(), 0)
+
+    def test_exit_without_shutdown_ends_with_one(self):
+        self.start()
+        self.server.notify("exit")
+        self.assertEqual(self.server.process.wait(timeout=30), 1)
+
+    def test_an_unknown_request_is_refused(self):
+        self.start()
+        answer = self.server.request("textDocument/noSuchThing", {})
+        self.assertEqual(answer["error"]["code"], -32601)
+
+    def test_a_valid_file_has_no_diagnostics(self):
+        self.start()
+        self.server.open(self.root / "lib.carp")
+        self.assertEqual(self.server.diagnostics(uri(self.root / "lib.carp")), [])
+
+    def test_a_type_error_in_an_unsaved_buffer_is_located_in_utf16(self):
+        self.start()
+        path = self.root / "lib.carp"
+        self.server.open(path)
+        self.server.diagnostics(uri(path))
+        # the file on disk stays valid; only the buffer is wrong
+        self.server.change(path, '(defmodule Lib\n  (defn twice [x] (Int.+ x "ä𝄞" x)))\n')
+        found = self.server.diagnostics(uri(path), has_error)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["severity"], 1)
+        self.assertIn("infer", found[0]["message"])
+        self.assertIn("Int.+", found[0]["message"])
+        # `ä` is one utf-16 code unit and `𝄞` is two
+        self.assertEqual(found[0]["range"], {
+            "start": {"line": 1, "character": 18},
+            "end": {"line": 1, "character": 35},
+        })
+        self.assertEqual(path.read_text(), LIBRARY)
+
+    def test_a_parse_error_is_located(self):
+        self.start()
+        path = self.root / "lib.carp"
+        self.server.open(path, "(defmodule Lib\n  (defn twice [x] (Int.+ x x))\n")
+        found = self.server.diagnostics(uri(path), has_error)
+        self.assertIn("parse error", found[0]["message"])
+        self.assertEqual(found[0]["range"]["start"], {"line": 2, "character": 0})
+
+    def test_an_edit_shows_the_error_it_causes_in_another_file(self):
+        self.start()
+        library = self.root / "lib.carp"
+        program = self.root / "project.carp"
+        self.server.open(library)
+        self.server.diagnostics(uri(library))
+        self.server.change(library, "(defmodule Lib\n  (defn twice [x] (String.length x)))\n")
+        found = self.server.diagnostics(uri(program), has_error)
+        self.assertIn("Lib.twice", found[0]["message"])
+        self.assertEqual(found[0]["range"]["start"]["line"], 3)
+        self.server.change(library, LIBRARY)
+        self.assertEqual(self.server.diagnostics(uri(program), is_clean), [])
+
+    def test_an_ownership_error_is_reported(self):
+        self.start()
+        path = self.write("project.carp",
+                          "(defn main []\n  (let-do [data @\"DATA\"\n           r &data]\n"
+                          "    (delete data)\n    (IO.println r)))\n")
+        self.server.open(path)
+        found = self.server.diagnostics(uri(path), has_error)
+        self.assertIn("ownership", found[0]["message"])
+        self.assertIn("`data`", found[0]["message"])
+        self.assertEqual(found[0]["range"]["start"]["line"], 4)
+
+    def test_the_entry_is_named_after_the_origin_remote(self):
+        (self.root / ".git").rmdir()
+        for command in (["init", "-q"],
+                        ["remote", "add", "origin", "git@github.com:someone/thing.carp.git"]):
+            subprocess.run(["git", "-C", str(self.root)] + command, check=True)
+        self.write("thing.carp", '(load "lib.carp")\n(defn broken [] (Lib.twice "no"))\n')
+        self.start()
+        self.server.open(self.root / "lib.carp")
+        found = self.server.diagnostics(uri(self.root / "thing.carp"), has_error)
+        self.assertIn("Lib.twice", found[0]["message"])
+
+    def test_main_is_the_entry_when_no_file_has_the_repository_name(self):
+        (self.root / "project.carp").unlink()
+        self.write("main.carp", '(load "lib.carp")\n(defn broken [] (Lib.twice "no"))\n')
+        self.start()
+        self.server.open(self.root / "lib.carp")
+        found = self.server.diagnostics(uri(self.root / "main.carp"), has_error)
+        self.assertIn("Lib.twice", found[0]["message"])
+
+    def test_a_file_the_entry_does_not_load_is_checked_on_its_own(self):
+        path = self.write("test/lib.carp", '(load "../lib.carp")\n(defn broken [] (Lib.twice "no"))\n')
+        self.start()
+        self.server.open(path)
+        found = self.server.diagnostics(uri(path), has_error)
+        self.assertIn("Lib.twice", found[0]["message"])
+
+    def test_every_error_of_a_file_is_reported(self):
+        self.start()
+        path = self.write("project.carp",
+                          '(defn one [] (Int.+ 1 "one"))\n'
+                          "(defn two [] (no-such-name 2))\n"
+                          "(defn three [] (String.length 3))\n")
+        self.server.open(path)
+        found = self.server.diagnostics(uri(path), has_error)
+        self.assertEqual(sorted(d["range"]["start"]["line"] for d in found), [0, 1, 2])
+        self.assertIn("no-such-name", " ".join(d["message"] for d in found))
+
+    def test_errors_in_two_files_are_reported_together(self):
+        self.start()
+        library = self.root / "lib.carp"
+        program = self.root / "project.carp"
+        self.server.open(program, PROGRAM + "(defn other [] (String.length 3))\n")
+        self.server.diagnostics(uri(program), has_error)
+        self.server.open(library, LIBRARY + '(defn bad [] (Int.+ 1 "no"))\n')
+        in_library = self.server.settled(uri(library))
+        in_program = self.server.settled(uri(program))
+        self.assertEqual([d["range"]["start"]["line"] for d in in_library], [2])
+        self.assertEqual([d["range"]["start"]["line"] for d in in_program], [4])
+
+    def test_broken_syntax_does_not_hide_other_errors(self):
+        self.start()
+        path = self.write("project.carp",
+                          '(defn one [] (Int.+ 1 "one"))\n'
+                          "(defn two [x] (Int.+ x 1)\n")
+        self.server.open(path)
+        found = self.server.diagnostics(uri(path), has_error)
+        phases = sorted(d["message"].split(":")[0] for d in found)
+        self.assertEqual(phases, ["infer", "parse"])
+
+    def test_every_ownership_error_is_reported(self):
+        self.start()
+        path = self.write("project.carp",
+                          "(defn one []\n  (let-do [data @\"DATA\"\n           r &data]\n"
+                          "    (delete data)\n    (IO.println r)))\n"
+                          "(defn two []\n  (let-do [text @\"TEXT\"\n           r &text]\n"
+                          "    (delete text)\n    (IO.println r)))\n")
+        self.server.open(path)
+        found = self.server.diagnostics(uri(path), has_error)
+        self.assertEqual(sorted(d["range"]["start"]["line"] for d in found), [4, 9])
+        self.assertTrue(all("ownership" in d["message"] for d in found))
+
+    def test_a_load_that_names_no_file_is_reported_at_the_load(self):
+        self.start()
+        path = self.write("project.carp", '(defn main [] 1)\n(load "nowhere.carp")\n')
+        self.server.open(path)
+        found = self.server.diagnostics(uri(path), has_error)
+        self.assertEqual(len(found), 1)
+        self.assertIn("nowhere.carp", found[0]["message"])
+        self.assertEqual(found[0]["range"]["start"]["line"], 1)
+
+    def test_hover_shows_the_type_of_a_function_of_another_file(self):
+        answer = self.start()
+        self.assertTrue(answer["result"]["capabilities"].get("hoverProvider"))
+        path = self.root / "project.carp"
+        self.server.open(path)
+        shown = self.server.hover(path, PROGRAM, "Lib.twice")
+        self.assertIn("Lib.twice", shown)
+        self.assertIn("(Fn [Int] Int)", shown)
+
+    def test_hover_shows_the_type_of_a_local(self):
+        self.start()
+        text = '(load "lib.carp")\n(defn main []\n  (let [number (Lib.twice 2)]\n    (IO.println &(str number))))\n'
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        self.assertIn("number : Int", self.server.hover(path, text, "number))"))
+
+    def test_hover_shows_the_type_of_a_core_function(self):
+        self.start()
+        path = self.root / "project.carp"
+        self.server.open(path)
+        shown = self.server.hover(path, PROGRAM, "IO.println")
+        self.assertIn("IO.println", shown)
+        self.assertIn("String", shown)
+
+    def test_hover_beside_a_name_shows_nothing(self):
+        self.start()
+        path = self.root / "project.carp"
+        self.server.open(path)
+        self.server.diagnostics(uri(path))
+        self.assertEqual(self.server.hover(path, PROGRAM, "\n\n(defn"), "")
+        self.assertNotEqual(self.server.hover(path, PROGRAM, "Lib.twice"), "")
+
+    def test_hover_follows_the_unsaved_text(self):
+        self.start()
+        path = self.root / "lib.carp"
+        self.server.open(path)
+        text = "(defmodule Lib\n  (defn twice [x] (String.length x)))\n"
+        self.server.change(path, text)
+        self.assertIn("String", self.server.hover(path, text, "twice"))
+
+    def test_hover_shows_types_beside_an_error(self):
+        self.start()
+        text = '(defn good [x] (Int.+ x 1))\n(defn bad [] (Int.+ 1 "no"))\n'
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        self.assertIn("(Fn [Int] Int)", self.server.hover(path, text, "good"))
+
+    def test_completion_offers_the_functions_of_a_module_of_another_file(self):
+        answer = self.start()
+        self.assertIn("completionProvider", answer["result"]["capabilities"])
+        text = '(load "lib.carp")\n\n(defn main []\n  (IO.println &(str (Lib.tw 2))))\n'
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        offered = self.server.complete(path, text, "Lib.tw")
+        self.assertIn("Lib.twice", offered)
+        self.assertIn("(Fn [Int] Int)", offered["Lib.twice"]["detail"])
+
+    def test_completion_works_in_an_unfinished_form(self):
+        self.start()
+        text = '(load "lib.carp")\n\n(defn main []\n  (IO.println &(str (Lib.tw'
+        path = self.root / "project.carp"
+        self.server.open(path, text)
+        self.assertIn("Lib.twice", self.server.complete(path, text, "Lib.tw"))
+
+    def test_completion_offers_locals_and_core(self):
+        self.start()
+        text = "(defn add [first-number second-number]\n  (Int.+ fir (String.len \"\")))\n"
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        self.assertIn("first-number", self.server.complete(path, text, "Int.+ fir"))
+        self.assertIn("String.length", self.server.complete(path, text, "String.len"))
+
+    def test_completion_inside_a_module_offers_its_own_functions(self):
+        self.start()
+        text = "(defmodule Lib\n  (defn twice [x] (Int.+ x x))\n  (defn four [] (twi 2)))\n"
+        path = self.root / "lib.carp"
+        self.server.open(path, text)
+        self.assertIn("twice", self.server.complete(path, text, "(twi"))
+
+    def test_closing_a_file_clears_its_diagnostics(self):
+        self.start()
+        path = self.root / "lib.carp"
+        self.server.open(path, "(defmodule Lib\n  (defn twice [x] (Int.+ x \"no\")))\n")
+        self.server.diagnostics(uri(path), has_error)
+        self.server.notify("textDocument/didClose", {"textDocument": {"uri": uri(path)}})
+        self.assertEqual(self.server.diagnostics(uri(path), is_clean), [])
+
+    def test_compile_time_output_stays_off_the_protocol_stream(self):
+        self.start()
+        path = self.write("project.carp",
+                          '(defmacro noisy []\n  (do (macro-log "printed while compiling") 1))\n'
+                          "(defn main [] (IO.println &(str (noisy))))\n")
+        self.server.open(path)
+        self.assertEqual(self.server.diagnostics(uri(path)), [])
+        self.assertEqual(self.server.stop(), 0)
+        self.assertEqual(self.server.garbage, [])
+
+    def test_a_burst_of_edits_ends_on_the_last_text(self):
+        self.start()
+        path = self.root / "lib.carp"
+        self.server.open(path)
+        for i in range(10):
+            self.server.change(path, "(defmodule Lib\n  (defn twice [x] (Int.+ x \"%d\")))\n" % i)
+        self.server.change(path, LIBRARY)
+        answer = self.server.request("textDocument/noSuchThing", {}, timeout=120)
+        self.assertEqual(answer["error"]["code"], -32601)
+        self.server.change(path, LIBRARY)
+        self.assertEqual(self.server.diagnostics(uri(path), is_clean), [])
+
+    def test_memory_does_not_grow_with_the_number_of_checks(self):
+        self.start()
+        path = self.root / "lib.carp"
+        broken = "(defmodule Lib\n  (defn twice [x] (String.length x)))\n"
+        program = uri(self.root / "project.carp")
+        self.server.open(path)
+        self.server.diagnostics(uri(path))
+
+        def check_twice():
+            self.server.change(path, broken)
+            self.server.diagnostics(program, has_error)
+            self.server.change(path, LIBRARY)
+            self.server.diagnostics(program, is_clean)
+
+        for _ in range(3):
+            check_twice()
+        early = self.server.held_kilobytes()
+        for _ in range(12):
+            check_twice()
+        late = self.server.held_kilobytes()
+        self.assertLess(late, early + 64 * 1024,
+                        "24 more checks grew the server from %d MB to %d MB"
+                        % (early // 1024, late // 1024))
+
+
+if __name__ == "__main__":
+    unittest.main()

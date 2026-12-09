@@ -122,12 +122,18 @@ expressions. `globals` holds every global binding.")
 
 (doc ResolveSnapshot "is the resolution environment of a base module, to resolve
 later sources against. `globals` holds its global bindings and `imports` its
-`use`s. `recursive-types` holds its recursive types. New declarations get fresh
-global ids.")
+`use`s. `recursive-types` holds its recursive types. `interfaces` holds its
+interfaces, the primitive ones included: in a later source too, a name that
+names one of them is the interface, and a module member named like one
+implements it. `arities` maps each of its callable names to its arity: a later
+source chooses among candidates of the same name by arity, as the base does.
+New declarations get fresh global ids.")
 (deftype ResolveSnapshot
   [globals (Array CoreRef)
    imports (Array ScopedImport)
-   recursive-types (Array String)])
+   recursive-types (Array String)
+   interfaces (Array CoreRef)
+   arities (Map String Int)])
 
 (doc *local-binder-serial* "numbers the local binders of the current resolution.
 It is reset for each resolution, so local ids depend only on the module.")
@@ -195,6 +201,12 @@ Every entry point sets it.")
 (doc *resolve-seed-imports* "holds the `use`s a resolution starts with. Every
 entry point sets it.")
 (def *resolve-seed-imports* (the (Array ScopedImport) []))
+(doc *resolve-seed-interfaces* "holds the interfaces a resolution starts with.
+Every entry point sets it.")
+(def *resolve-seed-interfaces* (the (Array CoreRef) []))
+(doc *resolve-seed-arities* "holds the arities of the callable names a
+resolution starts with. Every entry point sets it.")
+(def *resolve-seed-arities* (the (Map String Int) (Map.create)))
 (doc *resolve-reuse-globals* "holds the global references that the definitions
 being resolved may keep, if their names match.")
 (def *resolve-reuse-globals* (the (Array CoreRef) []))
@@ -207,7 +219,7 @@ shorter global table means a new resolution, and the index is rebuilt.")
 (def *global-index-count* 0)
 (doc *last-resolve-snapshot* "is the resolution environment of the last
 resolution that collected its constructors.")
-(def *last-resolve-snapshot* (ResolveSnapshot.init [] [] []))
+(def *last-resolve-snapshot* (ResolveSnapshot.init [] [] [] [] (Map.create)))
 
 (load "tooling.carp")
 
@@ -3006,10 +3018,11 @@ reference rejects this too.")
 
   (private populate-arities!)
   (hidden populate-arities!)
-  (doc populate-arities! "fills `*resolve-arities*` from the module's functions,
-signatures, constructors and the primitives.")
+  (doc populate-arities! "fills `*resolve-arities*` from the arities the
+resolution starts with, the module's functions, signatures and constructors, and
+the primitives.")
   (defn populate-arities! [collected constructor-builtins]
-    (let-do [table (the (Map String Int) (Map.create))
+    (let-do [table @&*resolve-seed-arities*
              ;; per-module reset of the overload-synthesis channel filled
              ;; during body resolution.
              _ignored-overloads (set! *overloads* [])]
@@ -3130,8 +3143,11 @@ Otherwise it resolves as a plain reference.")
 
   (defn resolve-expression-raw [node locals globals imports scope]
     (match-ref (SurfaceNode.form node)
+      ; while observing, whoever made the node has reported it
       (SurfaceForm.Invalid _)
-      (Result.Error (error-at node @"incomplete or invalid source"))
+      (if *resolve-observing*
+        (Result.Success (CoreExpr.Invalid -1))
+        (Result.Error (error-at node @"incomplete or invalid source")))
       (SurfaceForm.IntLit value)
       (Result.Success (CoreExpr.IntLit -1 @value))
       (SurfaceForm.ByteLit value)
@@ -3261,8 +3277,15 @@ Otherwise it resolves as a plain reference.")
         (observe-scope! node locals globals imports scope)
         (match (resolve-expression-raw node locals globals imports scope)
           (Result.Success expression)
-            (Result.Success (identify-expression node &expression))
-          (Result.Error error) (Result.Error error)))
+          (Result.Success (identify-expression node &expression))
+          (Result.Error error)
+          ; while observing, the innermost expression that fails is left
+          ; out and what is around it is still resolved
+          (if (and *resolve-observing* (not (WorkBudget.stopped?)))
+            (do
+              (Array.push-back! &*resolve-errors* error)
+              (Result.Success (identify-expression node &(CoreExpr.Invalid -1))))
+            (Result.Error error))))
       (Result.Error (error-at node (WorkBudget.reason)))))
 
   (defn resolve-parameters [nodes -start]
@@ -3303,22 +3326,27 @@ Otherwise it resolves as a plain reference.")
   (private append-core-refs)
   (hidden append-core-refs)
 
-  (defn interface-references [globals interface-shapes]
+  (doc primitive-interface-references "returns the primitive interfaces, which
+a resolution without a base starts with.")
+  (defn primitive-interface-references []
     (let-do [result (the (Array CoreRef) [])
-             builtins (PrimitiveRegistry.interfaces)
-             builtin-count (Array.length &builtins)
-             interface-count (Array.length interface-shapes)]
-      (for [i 0 builtin-count]
-        (set! result
-              (Array.push-back result
-                               (CoreRef.copy
-                                 (CoreInterface.reference (Array.unsafe-nth &builtins
-                                                                            i))))))
-      (for [i 0 interface-count]
+             builtins (PrimitiveRegistry.interfaces)]
+      (for [i 0 (Array.length &builtins)]
+        (Array.push-back! &result
+                          (CoreRef.copy
+                            (CoreInterface.reference (Array.unsafe-nth &builtins
+                                                                       i)))))
+      result))
+
+  (doc interface-references "returns every interface known to the resolution:
+those it started with, then those of `interface-shapes`, which the module
+declares.")
+  (defn interface-references [globals interface-shapes]
+    (let-do [result (Array.copy &*resolve-seed-interfaces*)]
+      (for [i 0 (Array.length interface-shapes)]
         (let [shape (Array.unsafe-nth interface-shapes i)]
           (match (first-global-by-name globals (TypedShape.name shape))
-            (Maybe.Just reference)
-              (set! result (Array.push-back result reference))
+            (Maybe.Just reference) (Array.push-back! &result reference)
             (Maybe.Nothing) ())))
       result))
 
@@ -4213,9 +4241,9 @@ there.")
   (private auto-interface-implementations)
   (hidden auto-interface-implementations)
   (doc auto-interface-implementations "returns an implementation for each module
-function named like an interface, such as `Map.str`, as the reference does.
-Functions outside modules are skipped, and so are functions that already
-implement it.")
+function named like an interface, such as `Map.str`, as the reference does. `interfaces` holds the references of every
+interface known to the resolution. Functions outside modules are skipped, and so
+are functions that already implement it.")
   (defn auto-interface-implementations [functions interfaces existing]
     (let-do [result (the (Array CoreImplementation) [])
              fn-count (Array.length functions)
@@ -4230,7 +4258,7 @@ implement it.")
                    (String.copy ""))]
           (unless (String.empty? &local)
             (for [j 0 iface-count]
-              (let [iref (CoreInterface.reference (Array.unsafe-nth interfaces j))]
+              (let [iref (Array.unsafe-nth interfaces j)]
                 (when (and (String.= &local (CoreRef.name iref))
                            (not (has-generated-implementation? existing fref)))
                   (Array.push-back! &result
@@ -4386,6 +4414,9 @@ numbered per owner.")
              _ignored-globals (set! *resolve-seed-globals*
                                     (PrimitiveRegistry.globals))
              _ignored-imports (set! *resolve-seed-imports* [])
+             _ignored-interfaces (set! *resolve-seed-interfaces*
+                                       (primitive-interface-references))
+             _ignored-arities (set! *resolve-seed-arities* (Map.create))
              _ignored-reuse (set! *resolve-reuse-globals* [])]
       (module-inner surface)))
 
@@ -4413,6 +4444,9 @@ the primitives only.")
     (let-do [_ignored-globals (set! *resolve-seed-globals*
                                     (PrimitiveRegistry.globals))
              _ignored-imports (set! *resolve-seed-imports* [])
+             _ignored-interfaces (set! *resolve-seed-interfaces*
+                                       (primitive-interface-references))
+             _ignored-arities (set! *resolve-seed-arities* (Map.create))
              _ignored-reuse (set! *resolve-reuse-globals* [])]
       (module-with-provenance-seeded sourced allocator)))
 
@@ -4423,6 +4457,10 @@ the primitives only.")
                                     (Array.copy (ResolveSnapshot.globals snapshot)))
              _ignored-imports (set! *resolve-seed-imports*
                                     (Array.copy (ResolveSnapshot.imports snapshot)))
+             _ignored-interfaces (set! *resolve-seed-interfaces*
+                                       (Array.copy (ResolveSnapshot.interfaces snapshot)))
+             _ignored-arities (set! *resolve-seed-arities*
+                                    @(ResolveSnapshot.arities snapshot))
              _ignored-reuse (set! *resolve-reuse-globals* [])]
       (module-with-provenance-seeded sourced allocator)))
 
@@ -4434,6 +4472,10 @@ names. Each must be of the same kind as the definition it is kept for.")
                                     (Array.copy (ResolveSnapshot.globals snapshot)))
              _ignored-imports (set! *resolve-seed-imports*
                                     (Array.copy (ResolveSnapshot.imports snapshot)))
+             _ignored-interfaces (set! *resolve-seed-interfaces*
+                                       (Array.copy (ResolveSnapshot.interfaces snapshot)))
+             _ignored-arities (set! *resolve-seed-arities*
+                                    @(ResolveSnapshot.arities snapshot))
              _ignored-reuse (set! *resolve-reuse-globals* (Array.copy reuse))
              result (module-with-provenance-seeded sourced allocator)
              _ignored-clear (set! *resolve-reuse-globals* [])]
@@ -4481,6 +4523,34 @@ that collected its constructors, failed ones and observations included.")
     (unless (snapshot-has-global? globals reference)
       (Array.push-back! globals (CoreRef.copy reference))))
 
+  (private arities-with-module)
+  (hidden arities-with-module)
+  (doc arities-with-module "returns `arities` with those of the functions,
+builtins and constructors of `core`.")
+  (defn arities-with-module [arities core]
+    (let-do [table @arities]
+      (for [i 0 (Array.length (CoreModule.functions core))]
+        (let [function (Array.unsafe-nth (CoreModule.functions core) i)]
+          (Map.put! &table
+                    (CoreRef.name (CoreFunction.reference function))
+                    &(Array.length (CoreFunction.parameters function)))))
+      (for [i 0 (Array.length (CoreModule.builtins core))]
+        (let [builtin (Array.unsafe-nth (CoreModule.builtins core) i)]
+          (match-ref (Box.peek (CoreBuiltin.signature builtin))
+            (CoreType.Function signature-arguments _)
+              (Map.put! &table
+                        (CoreRef.name (CoreBuiltin.reference builtin))
+                        &(Array.length signature-arguments))
+            _ ())))
+      (for [i 0 (Array.length (CoreModule.constructors core))]
+        (let [constructor (Array.unsafe-nth (CoreModule.constructors core) i)]
+          (Map.put! &table
+                    (CoreRef.name
+                      (CoreConstructorDeclaration.reference constructor))
+                    &(Array.length
+                      (CoreConstructorDeclaration.arguments constructor)))))
+      table))
+
   (doc snapshot-with-module "adds the declarations of `core`, made after
 resolution, to `snapshot`.")
   (defn snapshot-with-module [snapshot core]
@@ -4512,9 +4582,18 @@ resolution, to `snapshot`.")
           (let [name (Array.unsafe-nth (CoreModule.recursive-types core) i)]
             (unless (Array.contains? &recursive-types name)
               (Array.push-back! &recursive-types @name))))
-        (ResolveSnapshot.init globals
-                              (Array.copy (ResolveSnapshot.imports snapshot))
-                              recursive-types))))
+        (let-do [interfaces (Array.copy (ResolveSnapshot.interfaces snapshot))]
+          (for [i 0 (Array.length (CoreModule.interfaces core))]
+            (snapshot-add-global! &interfaces
+                                  (CoreInterface.reference
+                                    (Array.unsafe-nth (CoreModule.interfaces core)
+                                                      i))))
+          (ResolveSnapshot.init globals
+                                (Array.copy (ResolveSnapshot.imports snapshot))
+                                recursive-types
+                                interfaces
+                                (arities-with-module (ResolveSnapshot.arities snapshot)
+                                                     core))))))
 
   (doc module-inner "resolves the expanded `surface` to core IR. Forms that are
 not definitions are kept as top-level expressions.")
@@ -4556,7 +4635,10 @@ not definitions are kept as top-level expressions.")
                                                (ResolveSnapshot.init (Array.copy &all-globals)
                                                                      (Array.copy (CollectedForms.imports &collected))
                                                                      (Array.copy
-                                                                       (CollectedForms.recursive-types &collected))))
+                                                                       (CollectedForms.recursive-types &collected))
+                                                                     (interface-references &all-globals
+                                                                                           (CollectedForms.interfaces &collected))
+                                                                     @&*resolve-arities*))
                        type-declarations (resolve-type-declarations
                          (CollectedForms.type-declarations &collected))
                        constructor-declarations (Array.copy
@@ -4639,7 +4721,8 @@ not definitions are kept as top-level expressions.")
                                                         explicit-implementations (append-core-implementations &base-and-generated
                                                                                                               &implementations)
                                                         auto-implementations (auto-interface-implementations &functions
-                                                                                                             &all-interfaces
+                                                                                                             &(interface-references &all-globals
+                                                                                                                                    (CollectedForms.interfaces &collected))
                                                                                                              &explicit-implementations)
                                                         all-implementations (append-core-implementations &explicit-implementations
                                                                                                          &auto-implementations)]

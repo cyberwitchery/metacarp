@@ -187,6 +187,31 @@ failed in the last run, if any.")
 failed in the last run, if any. It locates an error no node is blamed for, such
 as a body that disagrees with its signature.")
 (def *infer-failure-definition* (the (Maybe CoreRef) (Maybe.Nothing)))
+
+(doc RecoveredInferError "is an error that inference went on after. `message`
+describes it. `node` is the expression it is in. `definition` is the definition
+it is in, when no expression is blamed.")
+(deftype RecoveredInferError
+  [message String
+   node (Maybe Int)
+   definition (Maybe CoreRef)])
+
+(doc ObservedInference "is the result of `observe-module-against`. `errors`
+holds the errors that inference went on after. `result` is the inferred module,
+or the error that stopped inference.")
+(deftype ObservedInference
+  [result (Result InferredModule Diagnostic)
+   errors (Array Diagnostic)])
+
+(doc *infer-recovering* "is whether inference goes on after an error.")
+(def *infer-recovering* false)
+(doc *infer-recovered* "holds the errors that the running inference went on
+after.")
+(def *infer-recovered* (the (Array RecoveredInferError) []))
+(doc *infer-variable-floor* "is the first variable that no state of the running
+inference has handed out. An error loses the state it was met in, and inference
+goes on from here.")
+(def *infer-variable-floor* 0)
 (doc *infer-base-bindings* "holds the global schemes of the base that
 `module-against` infers against.")
 (def *infer-base-bindings* (the (Array SchemeBinding) []))
@@ -205,6 +230,63 @@ types are applied to.")
                      @(InferState.solver state)
                      @(InferState.trace state)))
 
+  (private taken!)
+  (hidden taken!)
+  (doc taken! "records that the variables below `next` are handed out, and
+returns `next`. Every state that hands out variables is made with it.")
+  (defn taken! [next]
+    (do
+      (when (Int.> next *infer-variable-floor*)
+        (set! *infer-variable-floor* next))
+      next))
+
+  (private recovering?)
+  (hidden recovering?)
+  (doc recovering? "checks whether inference goes on after an error. It does not
+once the work budget has stopped it.")
+  (defn recovering? [] (and *infer-recovering* (not (WorkBudget.stopped?))))
+
+  (private resumed)
+  (hidden resumed)
+  (doc resumed "returns `state` for going on after an error met later: it hands
+out no variable that was handed out before the error.")
+  (defn resumed [state]
+    (InferState.init
+      (Int.max @(InferState.next-variable state) *infer-variable-floor*)
+      @(InferState.solver state)
+      @(InferState.trace state)))
+
+  (private recover-definition!)
+  (hidden recover-definition!)
+  (doc recover-definition! "keeps `error` as the error of the definition it
+names, or of `fallback`. It is dropped if other errors were kept since there
+were `before` of them: an error in closing a definition that already has one
+follows from that one.")
+  (defn recover-definition! [error fallback before]
+    (do
+      (when (Int.= before (Array.length &*infer-recovered*))
+        (Array.push-back! &*infer-recovered*
+                          (RecoveredInferError.init @(InferError.message error)
+                                                    (Maybe.Nothing)
+                                                    (match-ref &*infer-failure-definition*
+                                                      (Maybe.Just reference)
+                                                        (Maybe.Just @reference)
+                                                      (Maybe.Nothing)
+                                                        (Maybe.Just @fallback)))))
+      (set! *infer-failure-definition* (Maybe.Nothing))
+      (set! *infer-failure-node* (Maybe.Nothing))))
+
+  (private recover-expression!)
+  (hidden recover-expression!)
+  (doc recover-expression! "keeps `error` as the error of `expression`, unless
+other errors were kept since there were `before` of them.")
+  (defn recover-expression! [error expression before]
+    (when (Int.= before (Array.length &*infer-recovered*))
+      (Array.push-back! &*infer-recovered*
+                        (RecoveredInferError.init @(InferError.message error)
+                                                  (Maybe.Just (CoreIR.expression-id expression))
+                                                  (Maybe.Nothing)))))
+
   (private record-binding-type!)
   (hidden record-binding-type!)
   (defn record-binding-type! [state environment reference type]
@@ -221,7 +303,7 @@ types are applied to.")
   (hidden fresh)
   (defn fresh [state]
     (let [variable @(InferState.next-variable state)
-          next-state (InferState.init (Int.inc variable)
+          next-state (InferState.init (taken! (Int.inc variable))
                                       @(InferState.solver state)
                                       @(InferState.trace state))]
       (FreshType.init (Box.init (Type.variable variable)) next-state)))
@@ -230,7 +312,7 @@ types are applied to.")
   (hidden fresh-lifetime)
   (defn fresh-lifetime [state]
     (let [variable @(InferState.next-variable state)
-          next-state (InferState.init (Int.inc variable)
+          next-state (InferState.init (taken! (Int.inc variable))
                                       @(InferState.solver state)
                                       @(InferState.trace state))]
       (FreshLifetime.init (Type.lifetime variable) next-state)))
@@ -703,7 +785,8 @@ opened, so nothing is constrained.")
                 _ (MonoType.copy &joint))]
           (Pair.init
             (FreshType.init (Box.init body)
-                            (InferState.init @(Array.unsafe-nth &counter 0)
+                            (InferState.init (taken! @(Array.unsafe-nth &counter
+                                                                        0))
                                              @(InferState.solver state)
                                              @(InferState.trace state)))
             renamed)))))
@@ -876,6 +959,22 @@ were taken.")
         (Array.push-back! &merged
                           @(Array.unsafe-nth (InferenceTrace.choices trace) i)))
       (InferenceTrace.set-choices! trace merged)))
+
+  (private copy-choices)
+  (hidden copy-choices)
+  (doc copy-choices "returns a copy of the open choices of `state`.")
+  (defn copy-choices [state]
+    (Array.copy
+      (InferenceTrace.choices (Pointer.to-ref @(InferState.trace state)))))
+
+  (private reset-choices!)
+  (hidden reset-choices!)
+  (doc reset-choices! "makes `choices` the open choices of `state`, in place of
+those it has.")
+  (defn reset-choices! [state choices]
+    (InferenceTrace.set-choices!
+      (Pointer.to-ref @(InferState.trace state))
+      choices))
 
   (private open-choices?)
   (hidden open-choices?)
@@ -2117,6 +2216,11 @@ generalized: only literals, lambdas and references may be.")
       (CoreExpr.Break _)
         (Result.Success
           (InferredExpression.init (Box.init (Type.unit)) (state-copy state)))
+      (CoreExpr.Invalid _)
+        (let [hole (fresh state)]
+          (Result.Success
+            (InferredExpression.init @(FreshType.type &hole)
+                                     @(FreshType.state &hole))))
       (CoreExpr.Lambda _ parameters body)
         (infer-lambda environment parameters body state)
       (CoreExpr.Match _ by-reference scrutinee branches)
@@ -2193,13 +2297,32 @@ generalized: only literals, lambdas and references may be.")
                                          @(InferState.solver inferred-state)
                                          @(InferState.trace inferred-state)))))
         (Result.Error error)
-          (do
-            (match-ref &*infer-failure-node*
-              (Maybe.Nothing)
-                (set! *infer-failure-node*
-                      (Maybe.Just (CoreIR.expression-id expression)))
-              (Maybe.Just _) ())
-            (Result.Error error)))
+          (if (recovering?)
+            ; the innermost expression that fails has whatever type its place
+            ; wants, and what is around it is still inferred
+            (let-do [hole (fresh &(resumed state))]
+              (Array.push-back! &*infer-recovered*
+                                (RecoveredInferError.init @(InferError.message &error)
+                                                          (Maybe.Just (CoreIR.expression-id expression))
+                                                          (Maybe.Nothing)))
+              (set! *infer-failure-definition* (Maybe.Nothing))
+              (Array.push-back!
+                (InferenceTrace.node-types
+                  (Pointer.to-ref @(InferState.trace state)))
+                (InferredNodeType.init (CoreIR.expression-id expression)
+                                       (copy-owner (InferEnvironment.owner environment))
+                                       (Box.init
+                                         (MonoType.copy (Box.peek (FreshType.type &hole))))))
+              (Result.Success
+                (InferredExpression.init @(FreshType.type &hole)
+                                         @(FreshType.state &hole))))
+            (do
+              (match-ref &*infer-failure-node*
+                (Maybe.Nothing)
+                  (set! *infer-failure-node*
+                        (Maybe.Just (CoreIR.expression-id expression)))
+                (Maybe.Just _) ())
+              (Result.Error error))))
       (Result.Error (InferError.init (WorkBudget.reason)))))
 
   (private infer-parameters)
@@ -3089,6 +3212,7 @@ two functions have the same id, the last wins.")
                                         (Box.peek body)
                                         dependencies))
       (CoreExpr.Break _) ()
+      (CoreExpr.Invalid _) ()
       (CoreExpr.Lambda _ _ body)
         (add-expression-dependencies! index
                                       overloads
@@ -3138,6 +3262,52 @@ two functions have the same id, the last wins.")
                                                   @(Array.unsafe-nth component i)))))
       result))
 
+  (private infer-function-component)
+  (hidden infer-function-component)
+  (doc infer-function-component "infers the mutually recursive `functions`
+together and generalizes them.")
+  (defn infer-function-component [functions signatures environment state]
+    (match (predeclare-functions functions signatures environment state)
+      (Result.Success predeclared)
+        (match (infer-function-bodies functions
+                                      (Pair.a &predeclared)
+                                      (Pair.b &predeclared))
+          (Result.Success inferred)
+            (finalize-functions functions
+                                environment
+                                (Pair.a &predeclared)
+                                (Pair.b &inferred))
+          (Result.Error error) (Result.Error error))
+      (Result.Error error) (Result.Error error)))
+
+  (private unknown-functions)
+  (hidden unknown-functions)
+  (doc unknown-functions "binds each of `functions`, whose inference failed, to
+its signature, or to any type if it has none, so that its users are still
+inferred and are not blamed for it.")
+  (defn unknown-functions [functions signatures environment state]
+    (let-do [result (InferEnvironment.copy environment)
+             current (resumed state)]
+      (for [i 0 (Array.length functions)]
+        (let [reference (CoreFunction.reference (Array.unsafe-nth functions i))]
+          (match (signature-for signatures reference)
+            (Maybe.Just scheme)
+              (let-do [released (release-bare-variables &scheme &current)]
+                (extend-environment! &result reference (Pair.a &released))
+                (set! current @(Pair.b &released)))
+            (Maybe.Nothing)
+              (let-do [variable @(InferState.next-variable &current)
+                       hole (fresh &current)]
+                (extend-environment! &result
+                                     reference
+                                     &(TypeScheme.init [variable]
+                                                       []
+                                                       (Box.init (Type.variable variable))
+                                                       (the (Array String) [])
+                                                       []))
+                (set! current @(FreshType.state &hole))))))
+      (Pair.init result current)))
+
   (defn infer-function-components [functions
                                    components
                                    signatures
@@ -3154,25 +3324,33 @@ two functions have the same id, the last wins.")
           (Result.Success progress)
             (let [component-functions (functions-in-component functions
                                                               (Array.unsafe-nth components
-                                                                                i))]
-              (match (predeclare-functions &component-functions
-                                           signatures
-                                           (Pair.a progress)
-                                           (Pair.b progress))
-                (Result.Success predeclared)
-                  (match (infer-function-bodies &component-functions
-                                                (Pair.a &predeclared)
-                                                (Pair.b &predeclared))
-                    (Result.Success inferred)
-                      (match (finalize-functions &component-functions
+                                                                                i))
+                  before (Array.length &*infer-recovered*)
+                  open (copy-choices (Pair.b progress))]
+              (match (infer-function-component &component-functions
+                                               signatures
+                                               (Pair.a progress)
+                                               (Pair.b progress))
+                (Result.Success finalized)
+                  (set! result (Result.Success finalized))
+                (Result.Error error)
+                  (if (and (recovering?)
+                           (not (Array.empty? &component-functions)))
+                    (do
+                      (recover-definition! &error
+                                           (CoreFunction.reference
+                                             (Array.unsafe-nth &component-functions
+                                                               0))
+                                           before)
+                      ; the choices the group opened go with it
+                      (reset-choices! (Pair.b progress) open)
+                      (set! result
+                            (Result.Success
+                              (unknown-functions &component-functions
+                                                 signatures
                                                  (Pair.a progress)
-                                                 (Pair.a &predeclared)
-                                                 (Pair.b &inferred))
-                        (Result.Success finalized)
-                          (set! result (Result.Success finalized))
-                        (Result.Error error) (set! result (Result.Error error)))
-                    (Result.Error error) (set! result (Result.Error error)))
-                (Result.Error error) (set! result (Result.Error error))))
+                                                 (Pair.b progress)))))
+                    (set! result (Result.Error error)))))
           (Result.Error _) ()))
       result))
 
@@ -3189,17 +3367,31 @@ two functions have the same id, the last wins.")
                                             (Pair.a &predeclared-values)
                                             (Pair.b &predeclared-values))
             (Result.Success inferred-functions)
-              (match (infer-value-bodies values
-                                         (Pair.a &inferred-functions)
-                                         (Pair.b &inferred-functions))
-                (Result.Success inferred-values)
-                  (match (finalize-values values
-                                          (Pair.a &inferred-functions)
-                                          (Pair.a &predeclared-values)
-                                          (Pair.b &inferred-values))
-                    (Result.Success finalized) (Result.Success finalized)
+              (let [before (Array.length &*infer-recovered*)]
+                (match (match (infer-value-bodies values
+                                                  (Pair.a &inferred-functions)
+                                                  (Pair.b &inferred-functions))
+                    (Result.Success inferred-values)
+                      (finalize-values values
+                                       (Pair.a &inferred-functions)
+                                       (Pair.a &predeclared-values)
+                                       (Pair.b &inferred-values))
                     (Result.Error error) (Result.Error error))
-                (Result.Error error) (Result.Error error))
+                  (Result.Success finalized)
+                  (Result.Success finalized)
+                  (Result.Error error)
+                  ; the values keep the types they were declared with
+                  (if (and (recovering?) (not (Array.empty? values)))
+                    (do
+                      (recover-definition! &error
+                                           (CoreValue.reference (Array.unsafe-nth values
+                                                                                  0))
+                                           before)
+                      (Result.Success
+                        (Pair.init
+                          (InferEnvironment.copy (Pair.a &inferred-functions))
+                          (resumed (Pair.b &inferred-functions)))))
+                    (Result.Error error))))
             (Result.Error error) (Result.Error error)))
       (Result.Error error) (Result.Error error)))
 
@@ -3209,27 +3401,44 @@ two functions have the same id, the last wins.")
     (let-do [result (the
                (Result (Pair (Array (Box MonoType)) InferState) InferError)
                (Result.Success (Pair.init [] (state-copy state))))
+             first (Array.length &*infer-recovered*)
              n (Array.length expressions)]
       (for [i 0 n]
         (match-ref &result
           (Result.Success pair)
-            (match (infer-expression &environment
-                                     (Box.peek (Array.unsafe-nth expressions i))
-                                     (Pair.b pair))
-              (Result.Success inferred)
-                (match (settle-choices! &environment
-                                        (InferredExpression.state &inferred))
-                  (Result.Success settled)
-                    (set! result
-                          (Result.Success
-                            (Pair.init
-                              (Array.push-back @(Pair.a pair)
-                                               (Box.init
-                                                 (MonoType.copy
-                                                   (Box.peek (InferredExpression.type &inferred)))))
-                              settled)))
-                  (Result.Error error) (set! result (Result.Error error)))
-              (Result.Error error) (set! result (Result.Error error)))
+            (let [before (Array.length &*infer-recovered*)]
+              (match (infer-expression &environment
+                                       (Box.peek (Array.unsafe-nth expressions i))
+                                       (Pair.b pair))
+                (Result.Success inferred)
+                  (match (settle-choices! &environment
+                                          (InferredExpression.state &inferred))
+                    (Result.Success settled)
+                      (set! result
+                            (Result.Success
+                              (Pair.init
+                                (Array.push-back @(Pair.a pair)
+                                                 (Box.init
+                                                   (MonoType.copy
+                                                     (Box.peek (InferredExpression.type &inferred)))))
+                                settled)))
+                    (Result.Error error)
+                      (if (recovering?)
+                        (do
+                          (recover-expression! &error
+                                               (Box.peek (Array.unsafe-nth expressions
+                                                                           i))
+                                               before)
+                          (set! result
+                                (Result.Success
+                                  (Pair.init
+                                    (Array.push-back @(Pair.a pair)
+                                                     (Box.init
+                                                       (MonoType.copy
+                                                         (Box.peek (InferredExpression.type &inferred)))))
+                                    (resumed (InferredExpression.state &inferred))))))
+                        (set! result (Result.Error error))))
+                (Result.Error error) (set! result (Result.Error error))))
           (Result.Error _) ()))
       ;; a root is not generalized: a choice still open after it is inferred
       ;; has nothing left to settle it
@@ -3237,7 +3446,16 @@ two functions have the same id, the last wins.")
         (Result.Success pair)
           (match (reject-undecidable-choices &environment (Pair.b &pair))
             (Result.Success _) (Result.Success pair)
-            (Result.Error error) (Result.Error error))
+            (Result.Error error)
+              (if (recovering?)
+                (do
+                  (when (Int.= first (Array.length &*infer-recovered*))
+                    (Array.push-back! &*infer-recovered*
+                                      (RecoveredInferError.init @(InferError.message &error)
+                                                                (Maybe.Nothing)
+                                                                (Maybe.Nothing))))
+                  (Result.Success pair))
+                (Result.Error error)))
         (Result.Error error) (Result.Error error))))
 
   (doc spanned-node-types "returns the node types of `inferred` with the final
@@ -3344,6 +3562,36 @@ diagnostic with the span of the innermost failing node from `provenance`.")
                              (String.copy (InferError.message &error))
                              span)))))
 
+  (doc observe-module-against "infers `core` against `base` as
+`module-against-diagnosed` does, and goes on after an error. An expression that
+fails has whatever type its place wants. A group of definitions that fails keeps
+its signatures, or has any type. Neither is blamed on what uses it. The errors
+are returned with the module.")
+  (defn observe-module-against [core provenance base]
+    (let-do [_recovering (set! *infer-recovering* true)
+             _errors (set! *infer-recovered* [])
+             result (module-against-diagnosed core provenance base)
+             _done (set! *infer-recovering* false)
+             errors (the (Array Diagnostic) [])]
+      (for [i 0 (Array.length &*infer-recovered*)]
+        (let [error (Array.unsafe-nth &*infer-recovered* i)]
+          (Array.push-back! &errors
+                            (Diagnostic.init @"infer"
+                                             @(RecoveredInferError.message error)
+                                             (match-ref (RecoveredInferError.node error)
+                                               (Maybe.Just id)
+                                                 (CoreProvenance.node-span provenance
+                                                                           @id)
+                                               (Maybe.Nothing)
+                                                 (match-ref (RecoveredInferError.definition error)
+                                                   (Maybe.Just reference)
+                                                     (CoreProvenance.definition-span provenance
+                                                                                     reference)
+                                                   (Maybe.Nothing)
+                                                     (Maybe.Nothing)))))))
+      (set! *infer-recovered* [])
+      (ObservedInference.init result errors)))
+
   (doc module "infers the schemes of the definitions in `core` and records the
 types of calls for specialization. Each group of mutually recursive definitions
 is inferred together, then generalized.")
@@ -3392,7 +3640,8 @@ recorded before.")
     (let-do [_ignored-arities (record-type-arities! core true)
              _ignored-failure (do
                (set! *infer-failure-node* (Maybe.Nothing))
-               (set! *infer-failure-definition* (Maybe.Nothing)))
+               (set! *infer-failure-definition* (Maybe.Nothing))
+               (set! *infer-variable-floor* 0))
              solver (Type.solver)
              trace (InferenceTrace.init [] [] [] [])
              globals (InferGlobalEnvironment.init []
@@ -3530,7 +3779,8 @@ in `ids`.")
     (let-do [_ignored-arities (record-type-arities! core false)
              _ignored-failure (do
                (set! *infer-failure-node* (Maybe.Nothing))
-               (set! *infer-failure-definition* (Maybe.Nothing)))
+               (set! *infer-failure-definition* (Maybe.Nothing))
+               (set! *infer-variable-floor* 0))
              _ignored-base (set! *infer-base-bindings* [])
              inferred (InferenceBase.inferred base)
              solver (Type.solver-from-substitution (InferredModule.substitution inferred))
@@ -3553,9 +3803,10 @@ in `ids`.")
                    (extend-environment! &environment
                                         reference
                                         (SchemeBinding.scheme binding)))))
-             state (InferState.init @(InferenceBase.next-variable base)
-                                    (Pointer.address &solver)
-                                    (Pointer.address &trace))]
+             state (InferState.init
+               (taken! @(InferenceBase.next-variable base))
+               (Pointer.address &solver)
+               (Pointer.address &trace))]
       (match (infer-functions functions
                               values
                               (CoreModule.signatures core)

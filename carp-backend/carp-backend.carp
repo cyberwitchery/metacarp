@@ -1410,6 +1410,272 @@ that does not move it. Conditional forms are rewritten branch by branch.")
         _
         (SpecializedExpr.copy expr))))
 
+  (private deleted-in?)
+  (hidden deleted-in?)
+  (private deleted-in-any?)
+  (hidden deleted-in-any?)
+  (sig deleted-in? (Fn [(Ref CoreRef) (Ref SpecializedExpr)] Bool))
+  (sig deleted-in-any?
+       (Fn [(Ref CoreRef) (Ref (Array (Box SpecializedExpr)))] Bool))
+  (doc deleted-in? "checks whether `expr` holds the delete that cleanup placed
+for `binder`.")
+  (defn deleted-in? [binder expr]
+    (match-ref expr
+      (SpecializedExpr.GlobalCall id _ callee _ _ args)
+        (or
+          (and (Int.= @id -1) (CoreIR.same-ref? callee binder))
+          (deleted-in-any? binder args))
+      (SpecializedExpr.Call _ _ callee args)
+        (or (deleted-in? binder (Box.peek callee)) (deleted-in-any? binder args))
+      (SpecializedExpr.Let _ _ _ value body)
+        (or (deleted-in? binder (Box.peek value))
+            (deleted-in? binder (Box.peek body)))
+      (SpecializedExpr.Do _ _ es) (deleted-in-any? binder es)
+      (SpecializedExpr.If _ _ c t e)
+        (or (deleted-in? binder (Box.peek c))
+            (or (deleted-in? binder (Box.peek t))
+                (deleted-in? binder (Box.peek e))))
+      (SpecializedExpr.While _ _ c b)
+        (or (deleted-in? binder (Box.peek c)) (deleted-in? binder (Box.peek b)))
+      (SpecializedExpr.Set _ _ _ value) (deleted-in? binder (Box.peek value))
+      (SpecializedExpr.Match _ _ _ scrutinee branches)
+        (let-do [found (deleted-in? binder (Box.peek scrutinee))]
+          (for [i 0 (Array.length branches)]
+            (when (deleted-in? binder
+                               (Box.peek
+                                 (SpecializedMatchBranch.body (Array.unsafe-nth branches
+                                                                                i))))
+              (set! found true)))
+          found)
+      (SpecializedExpr.Annotation _ _ inner _)
+        (deleted-in? binder (Box.peek inner))
+      (SpecializedExpr.ArrayLit _ _ es) (deleted-in-any? binder es)
+      (SpecializedExpr.StaticArrayLit _ _ es) (deleted-in-any? binder es)
+      _ false))
+
+  (defn deleted-in-any? [binder es]
+    (let-do [found false]
+      (for [i 0 (Array.length es)]
+        (when (deleted-in? binder (Box.peek (Array.unsafe-nth es i)))
+          (set! found true)))
+      found))
+
+  (private drop-at-breaks)
+  (hidden drop-at-breaks)
+  (private drop-at-breaks-in-order)
+  (hidden drop-at-breaks-in-order)
+  (sig drop-at-breaks
+       (Fn
+         [(Ref SpecializedExpr) (Ref CoreRef) (Ref MonoType) (Ref String) Bool]
+         (Pair SpecializedExpr Bool)))
+  (sig drop-at-breaks-in-order
+       (Fn
+         [(Ref (Array (Box SpecializedExpr)))
+          (Ref CoreRef)
+          (Ref MonoType)
+          (Ref String)
+          Bool]
+         (Pair (Array (Box SpecializedExpr)) Bool)))
+
+  (doc drop-at-breaks "puts a delete of `binder` before each `break` in `expr`
+that leaves the scope of `binder` while it holds its value. `expr` is the scope
+after cleanup was placed in it, and `alive` is whether `binder` holds its value
+on entry. Returns the rewritten expression, and whether `binder` still holds its
+value where `expr` is left without a `break`.
+
+A move ends the value's life, and so does the delete that cleanup placed. A
+`set!` of `binder` starts a new one. Cleanup leaves every path that falls
+through a form in the same state, so a part without a `break` is not walked: it
+ended the life if it moves or deletes anywhere. Branches are joined by asking
+whether one of them is alive, since a branch that breaks is not.")
+  (defn drop-at-breaks [expr binder value-type symbol alive]
+    (if (not (Ownership.leaves-loop? expr))
+      (Pair.init (SpecializedExpr.copy expr)
+                 (match-ref expr
+                   (SpecializedExpr.Set _ _ target _)
+                     (or (CoreIR.same-ref? target binder)
+                         (and alive (not (Ownership.consumed? binder expr))))
+                   _
+                     (and alive
+                          (not
+                            (or (Ownership.consumed? binder expr)
+                                (deleted-in? binder expr))))))
+      (match-ref expr
+        (SpecializedExpr.Break _ type)
+        (Pair.init
+          (if alive
+            (SpecializedExpr.Do -1
+                                (Box.init (MonoType.copy (Box.peek type)))
+                                [(Box.init
+                                   (make-delete-node binder value-type symbol))
+                                 (Box.init (SpecializedExpr.copy expr))])
+            (SpecializedExpr.copy expr))
+          false)
+        (SpecializedExpr.Do id type es)
+        (let [walked (drop-at-breaks-in-order es binder value-type symbol alive)]
+          (Pair.init
+            (SpecializedExpr.Do @id
+                                (Box.init (MonoType.copy (Box.peek type)))
+                                @(Pair.a &walked))
+            @(Pair.b &walked)))
+        (SpecializedExpr.Let id type inner value body)
+        (let [new-value (drop-at-breaks (Box.peek value)
+                                        binder
+                                        value-type
+                                        symbol
+                                        alive)
+              new-body (drop-at-breaks (Box.peek body)
+                                       binder
+                                       value-type
+                                       symbol
+                                       @(Pair.b &new-value))]
+          (Pair.init
+            (SpecializedExpr.Let @id
+                                 (Box.init (MonoType.copy (Box.peek type)))
+                                 (CoreRef.copy inner)
+                                 (Box.init @(Pair.a &new-value))
+                                 (Box.init @(Pair.a &new-body)))
+            @(Pair.b &new-body)))
+        (SpecializedExpr.If id type c t e)
+        (let [new-c (drop-at-breaks (Box.peek c) binder value-type symbol alive)
+              new-t (drop-at-breaks (Box.peek t)
+                                    binder
+                                    value-type
+                                    symbol
+                                    @(Pair.b &new-c))
+              new-e (drop-at-breaks (Box.peek e)
+                                    binder
+                                    value-type
+                                    symbol
+                                    @(Pair.b &new-c))]
+          (Pair.init
+            (SpecializedExpr.If @id
+                                (Box.init (MonoType.copy (Box.peek type)))
+                                (Box.init @(Pair.a &new-c))
+                                (Box.init @(Pair.a &new-t))
+                                (Box.init @(Pair.a &new-e)))
+            (or @(Pair.b &new-t) @(Pair.b &new-e))))
+        (SpecializedExpr.Match id type by-reference scrutinee branches)
+        (let-do [new-scrutinee (drop-at-breaks (Box.peek scrutinee)
+                                               binder
+                                               value-type
+                                               symbol
+                                               alive)
+                 new-branches (the (Array SpecializedMatchBranch) [])
+                 after false]
+          (for [i 0 (Array.length branches)]
+            (let-do [branch (Array.unsafe-nth branches i)
+                     walked (drop-at-breaks
+                       (Box.peek (SpecializedMatchBranch.body branch))
+                       binder
+                       value-type
+                       symbol
+                       @(Pair.b &new-scrutinee))]
+              (when @(Pair.b &walked) (set! after true))
+              (Array.push-back! &new-branches
+                                (SpecializedMatchBranch.init @(SpecializedMatchBranch.pattern branch)
+                                                             @(SpecializedMatchBranch.bindings branch)
+                                                             (Box.init @(Pair.a &walked))))))
+          (Pair.init
+            (SpecializedExpr.Match @id
+                                   (Box.init (MonoType.copy (Box.peek type)))
+                                   @by-reference
+                                   (Box.init @(Pair.a &new-scrutinee))
+                                   new-branches)
+            after))
+        (SpecializedExpr.GlobalCall id type reference signature call-symbol args)
+        (let [walked (drop-at-breaks-in-order args
+                                              binder
+                                              value-type
+                                              symbol
+                                              alive)]
+          (Pair.init
+            (SpecializedExpr.GlobalCall @id
+                                        (Box.init (MonoType.copy (Box.peek type)))
+                                        (CoreRef.copy reference)
+                                        (Box.init (MonoType.copy (Box.peek signature)))
+                                        (String.copy call-symbol)
+                                        @(Pair.a &walked))
+            @(Pair.b &walked)))
+        (SpecializedExpr.Call id type callee args)
+        ; a call borrows its callee, so only the arguments can end the life
+        (let [walked (drop-at-breaks-in-order args
+                                              binder
+                                              value-type
+                                              symbol
+                                              alive)]
+          (Pair.init
+            (SpecializedExpr.Call @id
+                                  (Box.init (MonoType.copy (Box.peek type)))
+                                  (Box.init (SpecializedExpr.copy (Box.peek callee)))
+                                  @(Pair.a &walked))
+            @(Pair.b &walked)))
+        (SpecializedExpr.Set id type target value)
+        (let [new-value (drop-at-breaks (Box.peek value)
+                                        binder
+                                        value-type
+                                        symbol
+                                        alive)]
+          (Pair.init
+            (SpecializedExpr.Set @id
+                                 (Box.init (MonoType.copy (Box.peek type)))
+                                 (CoreRef.copy target)
+                                 (Box.init @(Pair.a &new-value)))
+            (or (CoreIR.same-ref? target binder) @(Pair.b &new-value))))
+        (SpecializedExpr.Annotation id type inner core-type)
+        (let [walked (drop-at-breaks (Box.peek inner)
+                                     binder
+                                     value-type
+                                     symbol
+                                     alive)]
+          (Pair.init
+            (SpecializedExpr.Annotation @id
+                                        (Box.init (MonoType.copy (Box.peek type)))
+                                        (Box.init @(Pair.a &walked))
+                                        (Box.init (CoreType.copy (Box.peek core-type))))
+            @(Pair.b &walked)))
+        (SpecializedExpr.ArrayLit id type es)
+        (let [walked (drop-at-breaks-in-order es binder value-type symbol alive)]
+          (Pair.init
+            (SpecializedExpr.ArrayLit @id
+                                      (Box.init (MonoType.copy (Box.peek type)))
+                                      @(Pair.a &walked))
+            @(Pair.b &walked)))
+        (SpecializedExpr.StaticArrayLit id type es)
+        (let [walked (drop-at-breaks-in-order es binder value-type symbol alive)]
+          (Pair.init
+            (SpecializedExpr.StaticArrayLit @id
+                                            (Box.init (MonoType.copy (Box.peek type)))
+                                            @(Pair.a &walked))
+            @(Pair.b &walked)))
+        _
+        (Pair.init (SpecializedExpr.copy expr) alive))))
+
+  (defn drop-at-breaks-in-order [es binder value-type symbol alive]
+    (let-do [walked (the (Array (Box SpecializedExpr)) [])
+             state alive]
+      (for [i 0 (Array.length es)]
+        (let-do [step (drop-at-breaks (Box.peek (Array.unsafe-nth es i))
+                                      binder
+                                      value-type
+                                      symbol
+                                      state)]
+          (set! state @(Pair.b &step))
+          (Array.push-back! &walked (Box.init @(Pair.a &step)))))
+      (Pair.init walked state)))
+
+  (private drop-on-leaving)
+  (hidden drop-on-leaving)
+  (doc drop-on-leaving "takes `scope`, the body of the scope of `binder` after
+cleanup was placed in it, and makes each `break` that leaves it delete `binder`
+if it still holds its value there. A `break` is an exit of the scope like its
+end, and owes the same delete.")
+  (defn drop-on-leaving [scope binder value-type symbol]
+    (if (Ownership.leaves-loop? &scope)
+      (let [walked (drop-at-breaks &scope binder value-type symbol true)]
+        @(Pair.a &walked))
+      scope))
+
   (doc map-recurse "inserts cleanup into each element of `es`, where no
 element's value is discarded, such as call arguments.")
   (defn map-recurse [es body-deletes delete-symbols constructors]
@@ -1441,15 +1707,19 @@ element's value is discarded, such as call arguments.")
           (match (cleanup-for binder @id body-deletes)
             (Maybe.Just sd)
               (let [value-type (Specialize.expression-type (Box.peek value))
-                    path-cleaned (if (Ownership.delete-movable? binder &new-body)
-                      (insert-delete-at-last-use &new-body
-                                                 binder
-                                                 &value-type
-                                                 (ScopeDelete.symbol &sd))
-                      (insert-path-cleanup &new-body
-                                           binder
-                                           &value-type
-                                           (ScopeDelete.symbol &sd)))]
+                    path-cleaned (drop-on-leaving
+                      (if (Ownership.delete-movable? binder &new-body)
+                        (insert-delete-at-last-use &new-body
+                                                   binder
+                                                   &value-type
+                                                   (ScopeDelete.symbol &sd))
+                        (insert-path-cleanup &new-body
+                                             binder
+                                             &value-type
+                                             (ScopeDelete.symbol &sd)))
+                      binder
+                      &value-type
+                      (ScopeDelete.symbol &sd))]
                 (SpecializedExpr.Let @id
                                      (Box.init (MonoType.copy &body-type))
                                      (CoreRef.copy binder)
@@ -1534,15 +1804,19 @@ element's value is discarded, such as call arguments.")
                   (match (cleanup-for b body-id body-deletes)
                     (Maybe.Just sd)
                       (set! path-cleaned
-                            (if (Ownership.delete-movable? b &path-cleaned)
-                              (insert-delete-at-last-use &path-cleaned
-                                                         b
-                                                         (Box.peek (ScopeDelete.type &sd))
-                                                         (ScopeDelete.symbol &sd))
-                              (insert-path-cleanup &path-cleaned
-                                                   b
-                                                   (Box.peek (ScopeDelete.type &sd))
-                                                   (ScopeDelete.symbol &sd))))
+                            (drop-on-leaving
+                              (if (Ownership.delete-movable? b &path-cleaned)
+                                (insert-delete-at-last-use &path-cleaned
+                                                           b
+                                                           (Box.peek (ScopeDelete.type &sd))
+                                                           (ScopeDelete.symbol &sd))
+                                (insert-path-cleanup &path-cleaned
+                                                     b
+                                                     (Box.peek (ScopeDelete.type &sd))
+                                                     (ScopeDelete.symbol &sd)))
+                              b
+                              (Box.peek (ScopeDelete.type &sd))
+                              (ScopeDelete.symbol &sd)))
                     (Maybe.Nothing) ())))
               ;; unbound (`_`) slots of a by-value match drop owned payloads:
               ;; bind each slot with a deleter to a fresh local and free it
@@ -1583,13 +1857,23 @@ element's value is discarded, such as call arguments.")
                         (for [j 0 (Array.length &slots)]
                           (match-ref (Array.unsafe-nth &symbols j)
                             (Maybe.Just symbol)
-                              (Array.push-back! &deletes
-                                                (Box.init
-                                                  (make-delete-node (Array.unsafe-nth &fresh
-                                                                                      j)
-                                                                    (Array.unsafe-nth &slots
-                                                                                      j)
-                                                                    symbol)))
+                              (do
+                                (Array.push-back! &deletes
+                                                  (Box.init
+                                                    (make-delete-node (Array.unsafe-nth &fresh
+                                                                                        j)
+                                                                      (Array.unsafe-nth &slots
+                                                                                        j)
+                                                                      symbol)))
+                                ; the branch end deletes the slot, and so does
+                                ; a break out of the branch
+                                (set! path-cleaned
+                                      (drop-on-leaving path-cleaned
+                                                       (Array.unsafe-nth &fresh
+                                                                         j)
+                                                       (Array.unsafe-nth &slots
+                                                                         j)
+                                                       symbol)))
                             (Maybe.Nothing) ())))))))
               (let [final-body (if (Int.= 0 (Array.length &deletes))
                       path-cleaned

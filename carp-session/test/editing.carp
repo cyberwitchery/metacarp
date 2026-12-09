@@ -1,4 +1,4 @@
-(load "../carp-editing.carp")
+(load "../carp-type-editing.carp")
 (load "Test.carp")
 (Project.no-echo)
 (when (= (host-os) "darwin") (add-cflag "-Wl,-stack_size,0x20000000"))
@@ -12,6 +12,20 @@
         root
         (String.append &root (if (String.ends-with? &root "/") "core" "/core")))
     (Maybe.Nothing) @"../../../carp/core"))
+
+(defn checked [session source]
+  (let-do [input (SourceInput.init @"editing:test" (String.copy source))
+           editing (Surface.editing-input &input)
+           saved (CtEval.checkpoint)
+           _budget (WorkBudget.begin! 2000000 true (fn [] false))
+           result (SessionEditing.check session
+                                        &editing
+                                        &[]
+                                        "result"
+                                        &[@"editing:test"])
+           _done (WorkBudget.end!)]
+    (CtEval.restore! saved)
+    result))
 
 (defn model [session source]
   (let-do [input (SourceInput.init @"editing:test" (String.copy source))
@@ -36,6 +50,333 @@
             (Maybe.Nothing) ()))))
     types))
 
+(defn reported [model phase from to]
+  (let-do [count 0
+           diagnostics (EditingModel.diagnostics model)]
+    (for [i 0 (Array.length diagnostics)]
+      (let [diagnostic (Array.unsafe-nth diagnostics i)]
+        (match-ref (Diagnostic.span diagnostic)
+          (Maybe.Just span)
+            (when (and
+                (String.= (Diagnostic.phase diagnostic) phase)
+                (and (Int.>= @(SourceSpan.start span) from)
+                     (Int.<= @(SourceSpan.end span) to)))
+              (set! count (Int.inc count)))
+          (Maybe.Nothing) ())))
+    count))
+
+(defn total [model] (Array.length (EditingModel.diagnostics model)))
+
+(defn with-session [check]
+  (match (Session.create &(core-dir))
+    (Result.Error diagnostic)
+      (do (IO.errorln (Diagnostic.message &diagnostic)) false)
+    (Result.Success session) (~check &session)))
+
+(def two-unknown-names "(defn f [] missing-one)
+(defn g [] missing-two)")
+
+(defn every-unknown-name-is-reported? [session]
+  (let [found (model session two-unknown-names)]
+    (and (Int.= 2 (total &found))
+         (and
+           (Int.= 1 (reported &found "resolve" 11 22))
+           (Int.= 1 (reported &found "resolve" 35 46))))))
+
+(def unknown-name-and-type-error "(defn f [] missing-one)
+(defn g [] (Int.+ 1 \"a\"))")
+
+(defn type-errors-are-reported-beside-unknown-names? [session]
+  (let [found (model session unknown-name-and-type-error)]
+    (and (Int.= 2 (total &found))
+         (and
+           (Int.= 1 (reported &found "resolve" 11 22))
+           (Int.= 1 (reported &found "infer" 24 49))))))
+
+(def two-wrong-definitions "(defn f [] (Int.+ 1 \"a\"))
+(defn g [] (Int.+ true 2))")
+
+(defn every-wrong-definition-is-reported? [session]
+  (let [found (model session two-wrong-definitions)]
+    (and (Int.= 2 (total &found))
+         (and (Int.= 1 (reported &found "infer" 0 25))
+              (Int.= 1 (reported &found "infer" 26 52))))))
+
+(def two-errors-in-one-definition "(defn f []
+  (do
+    (IO.println &(Int.+ 1 \"a\"))
+    (Int.+ true 2)))")
+
+(defn every-type-error-of-a-definition-is-reported? [session]
+  (let [found (model session two-errors-in-one-definition)]
+    (and (Int.= 2 (total &found))
+         (and
+           (Int.= 1 (reported &found "infer" 21 49))
+           (Int.= 1 (reported &found "infer" 53 67))))))
+
+(def broken-definition-with-users "(defn f [] missing-one)
+(defn g [] (String.length &(f)))
+(defn h [] (Int.+ (f) 1))")
+
+(defn an-error-is-not-reported-again-in-users? [session]
+  (let [found (model session broken-definition-with-users)]
+    (and (Int.= 1 (total &found)) (Int.= 1 (reported &found "resolve" 11 22)))))
+
+(def broken-beside-sound "(defn f [] missing-one)
+(defn g [] (let [n 1] n))")
+
+(defn sound-definitions-keep-their-types? [session]
+  (let [found (model session broken-beside-sound)]
+    (and (not @(EditingModel.complete &found))
+         (Array.contains? &(local-types &found "n") &@"Int"))))
+
+(def two-ownership-errors "(defn f []
+  (let-do [data @\"DATA\"
+           r &data]
+    (delete data)
+    (IO.println r)))
+(defn g []
+  (let-do [other @\"OTHER\"
+           s &other]
+    (delete other)
+    (IO.println s)))")
+
+(defn every-ownership-error-is-reported? [session]
+  (let [found (checked session two-ownership-errors)]
+    (and (Int.= 2 (total &found))
+         (and
+           (Int.= 1 (reported &found "ownership" 0 93))
+           (and
+             (Int.= 1 (reported &found "ownership" 94 191))
+             (not @(EditingModel.complete &found)))))))
+
+(def missing-implementation "(definterface blurgh (Fn [a] Bool))
+(defn f [] (blurgh \"x\"))")
+
+(defn a-missing-implementation-is-reported? [session]
+  (let [found (checked session missing-implementation)]
+    (and (Int.= 1 (total &found)) (Int.= 1 (reported &found "specialize" 36 60)))))
+
+(def type-error-beside-ownership-error "(defn f [] (Int.+ 1 \"a\"))
+(defn g []
+  (let-do [other @\"OTHER\"
+           s &other]
+    (delete other)
+    (IO.println s)))")
+
+(defn ownership-waits-for-types? [session]
+  (let [found (checked session type-error-beside-ownership-error)]
+    (and (Int.= 1 (total &found)) (Int.= 1 (reported &found "infer" 0 25)))))
+
+(def sound-ownership "(defn f []
+  (let-do [data @\"DATA\"
+           r &data]
+    (IO.println r)
+    (delete data)))")
+
+(defn sound-ownership-has-no-errors? [session]
+  (let [found (checked session sound-ownership)]
+    (and (Int.= 0 (total &found)) @(EditingModel.complete &found))))
+
+(def recursive-type-with-users
+  "(deftype Tree (Leaf []) (Node [(Map String (Box Tree))]))
+(defn empty [] (Tree.Leaf))
+(defn main [] (ignore (empty)))")
+
+(defn derived-functions-are-not-asked-for? [session]
+  (let [found (checked session recursive-type-with-users)]
+    (and (Int.= 0 (total &found)) @(EditingModel.complete &found))))
+
+;; a program of two files, read as the loader reads them: the forms of
+;; `first.carp` before those of `second.carp`, each with spans in its own file
+(defn program [session first second files]
+  (let-do [first-input (SourceInput.init @"first.carp" (String.copy first))
+           second-input (SourceInput.init @"second.carp" (String.copy second))
+           first-editing (Surface.editing-input &first-input)
+           second-editing (Surface.editing-input &second-input)
+           forms @(SurfaceModule.forms
+             (EditingSurfaceModule.module &first-editing))
+           rest (SurfaceModule.forms
+             (EditingSurfaceModule.module &second-editing))]
+    (for [i 0 (Array.length rest)]
+      (Array.push-back! &forms @(Array.unsafe-nth rest i)))
+    (let-do [editing (EditingSurfaceModule.init second-input
+                                                @(EditingSurfaceModule.syntax &second-editing)
+                                                (SurfaceModule.init forms))
+             saved (CtEval.checkpoint)
+             _budget (WorkBudget.begin! 2000000 true (fn [] false))
+             result (SessionEditing.check session &editing &[] "result" files)
+             _done (WorkBudget.end!)]
+      (CtEval.restore! saved)
+      result)))
+
+(defn reported-in [model source phase]
+  (let-do [count 0
+           diagnostics (EditingModel.diagnostics model)]
+    (for [i 0 (Array.length diagnostics)]
+      (let [diagnostic (Array.unsafe-nth diagnostics i)]
+        (match-ref (Diagnostic.span diagnostic)
+          (Maybe.Just span)
+            (when (and
+                (String.= (Diagnostic.phase diagnostic) phase)
+                (String.= (SourceSpan.source-id span) source))
+              (set! count (Int.inc count)))
+          (Maybe.Nothing) ())))
+    count))
+
+(defn both-files [] [@"first.carp" @"second.carp"])
+
+(defn errors-name-their-own-file? [session]
+  (let [found (program session
+                       "(defn one [] (Int.+ 1 \"a\"))"
+                       "(defn two [] missing-name)"
+                       &(both-files))]
+    (and (Int.= 2 (total &found))
+         (and
+           (Int.= 1 (reported-in &found "first.carp" "infer"))
+           (Int.= 1 (reported-in &found "second.carp" "resolve"))))))
+
+(defn expansion-errors-name-their-own-file? [session]
+  (let [found (program session "(defmacro broken [] (macro-error \"no\"))
+(defn one [] (broken))" "(defn two [] 2)" &(both-files))] (and
+      (Int.= 1 (reported-in &found "first.carp" "expand"))
+      (Int.= 0 (reported-in &found "second.carp" "expand")))))
+
+(defn names-are-found-in-their-own-file? [session]
+  (let [found (program session
+                       "(defn one [x] (Int.inc x))"
+                       "(defn two [y] (one y))"
+                       &(both-files))]
+    ; `one` is written at 15 to 18 of the second file, where the first file
+    ; has `Int.inc`
+    (and
+      (match (SessionEditing.reference-at &found "second.carp" 15 18)
+        (Maybe.Just reference) (String.= (CoreRef.name &reference) "one")
+        (Maybe.Nothing) false)
+      (and
+        (match (SessionEditing.reference-at &found "first.carp" 15 22)
+          (Maybe.Just reference) (String.= (CoreRef.name &reference) "Int.inc")
+          (Maybe.Nothing) false)
+        (Maybe.nothing? &(SessionEditing.reference-at &found "first.carp" 15 18))))))
+
+(defn local-named? [scope name]
+  (match-ref scope
+    (Maybe.Nothing) false
+    (Maybe.Just found)
+      (let-do [locals (ResolvedSourceScope.locals found)
+               known false]
+        (for [i 0 (Array.length locals)]
+          (when (String.= (CoreRef.name (Array.unsafe-nth locals i)) name)
+            (set! known true)))
+        known)))
+
+(defn scopes-are-those-of-their-file? [session]
+  (let [found (program session
+                       "(defn one [left] (Int.inc left))"
+                       "(defn two [right] (Int.dec right))"
+                       &(both-files))
+        in-first (SessionEditing.scope-at &found "first.carp" 20)
+        in-second (SessionEditing.scope-at &found "second.carp" 20)]
+    (and
+      (and (local-named? &in-first "left")
+           (not (local-named? &in-first "right")))
+      (and (local-named? &in-second "right")
+           (not (local-named? &in-second "left"))))))
+
+(def borrow-error-in-first "(defn one []
+  (let-do [data @\"DATA\"
+           r &data]
+    (delete data)
+    (IO.println r)))")
+
+(defn borrows-are-checked-in-the-named-files? [session]
+  (let [all (program session
+                     borrow-error-in-first
+                     "(defn two [] 2)"
+                     &(both-files))
+        second-only (program session
+                             borrow-error-in-first
+                             "(defn two [] 2)"
+                             &[@"second.carp"])]
+    (and
+      (Int.= 1 (reported-in &all "first.carp" "ownership"))
+      (and (Int.= 0 (total &second-only)) @(EditingModel.complete &second-only)))))
+
+(def described-source "(defn f [number] (Int.inc number))")
+
+(defn described [session model cursor]
+  (match (SessionEditing.describe session model "editing:test" cursor)
+    (Maybe.Just description) @(EditingDescription.text &description)
+    (Maybe.Nothing) @""))
+
+(defn a-local-is-described-with-its-type? [session]
+  (let [found (checked session described-source)]
+    (and
+      (String.= &(described session &found 27) "number : Int")
+      (match (SessionEditing.describe session &found "editing:test" 27)
+        (Maybe.Just description)
+          (and
+            (Int.= 26 @(SourceSpan.start (EditingDescription.span &description)))
+            (Int.= 32 @(SourceSpan.end (EditingDescription.span &description))))
+        (Maybe.Nothing) false))))
+
+(defn a-function-of-the-base-is-described-with-its-type? [session]
+  (let [found (checked session described-source)]
+    (String.= &(described session &found 19) "Int.inc : (Fn [Int] Int)")))
+
+(defn a-definition-is-described-at-its-name? [session]
+  (let [found (checked session described-source)]
+    (String.= &(described session &found 6) "f : (Fn [Int] Int)")))
+
+(defn nothing-is-described-between-names? [session]
+  (let [found (checked session described-source)]
+    (and
+      (String.empty? &(described session &found 16))
+      (String.empty? &(described session &found 0)))))
+
+(defn offered [session source cursor prefix]
+  (let-do [found (checked session source)
+           candidates (SessionEditing.completions session
+                                                  &found
+                                                  "editing:test"
+                                                  cursor
+                                                  prefix)
+           names (the (Array String) [])]
+    (for [i 0 (Array.length &candidates)]
+      (let [candidate (Array.unsafe-nth &candidates i)]
+        (Array.push-back! &names
+                          (String.concat
+                            &[@(EditingCandidate.name candidate)
+                              @" : "
+                              @(EditingCandidate.detail candidate)]))))
+    names))
+
+(defn locals-and-functions-are-offered? [session]
+  (and
+    (Array.contains?
+      &(offered session "(defn f [number] (Int.+ number num))" 34 "num")
+      "number : Int")
+    (Array.contains?
+      &(offered session "(defn f [number] (Int.in number))" 23 "Int.in")
+      "Int.inc : (Fn [Int] Int)")))
+
+(defn macros-of-the-session-are-offered? [session]
+  (Array.contains?
+    &(offered session "(defn f [number] (let-d [] number))" 22 "let-d")
+    "let-do : macro"))
+
+(defn type-names-are-offered-in-a-type? [session]
+  (Array.contains? &(offered session "(sig f (Fn [Strin] Int))
+(defn f [text] 1)" 17 "Strin") "String : type"))
+
+(defn compile-time-bindings-are-offered-in-evaluated-code? [session]
+  (let [names (offered session
+                       "(defndynamic helper [argument] (car argum))"
+                       41
+                       "argum")]
+    (and (Int.= 1 (Array.length &names))
+         (String.starts-with? (Array.unsafe-nth &names 0) "argument : "))))
+
 (deftest test
   (assert-true test
     (match (Session.create &(core-dir))
@@ -50,6 +391,88 @@
                     (and (Array.contains? &types &@"Int")
                          (Array.contains? &types &@"Bool"))))))
     "compiler inference distinguishes shadowed bindings and reports failed resolution as partial")
+  (assert-true test
+    (match (Session.create &(core-dir))
+      (Result.Error diagnostic)
+        (do (IO.errorln (Diagnostic.message &diagnostic)) false)
+      (Result.Success session)
+        @(EditingModel.complete &(model &session "(deftype Pt [x Int])
+(defmodule Pt
+  (defn = [a b] (Int.= @(Pt.x a) @(Pt.x b)))
+  (defn origin? [p] (= @(Pt.x p) 0)))")))
+    "editing analysis sees Core's interfaces as a file compiled with Core does")
+  (assert-true test
+    (with-session &every-unknown-name-is-reported?)
+    "every unknown name is reported, not the last one")
+  (assert-true test
+    (with-session &type-errors-are-reported-beside-unknown-names?)
+    "an unknown name does not hide a type error in another definition")
+  (assert-true test
+    (with-session &every-wrong-definition-is-reported?)
+    "a type error is reported for every definition that has one")
+  (assert-true test
+    (with-session &every-type-error-of-a-definition-is-reported?)
+    "two type errors in one definition are both reported")
+  (assert-true test
+    (with-session &an-error-is-not-reported-again-in-users?)
+    "a definition that uses a broken one is not reported for it")
+  (assert-true test
+    (with-session &sound-definitions-keep-their-types?)
+    "the types of sound definitions are known beside a broken one")
+  (assert-true test
+    (with-session &every-ownership-error-is-reported?)
+    "an ownership error is reported for every definition that has one")
+  (assert-true test
+    (with-session &a-missing-implementation-is-reported?)
+    "a call with no implementation is reported")
+  (assert-true test
+    (with-session &ownership-waits-for-types?)
+    "ownership is not checked while the source has other errors")
+  (assert-true test
+    (with-session &sound-ownership-has-no-errors?)
+    "a source whose borrows are sound is complete")
+  (assert-true test
+    (with-session &derived-functions-are-not-asked-for?)
+    "the functions derived for a type are specialized only when something needs them")
+  (assert-true test
+    (with-session &errors-name-their-own-file?)
+    "each error of a program of two files names the file it is in")
+  (assert-true test
+    (with-session &expansion-errors-name-their-own-file?)
+    "an expansion error names the file it is in")
+  (assert-true test
+    (with-session &names-are-found-in-their-own-file?)
+    "a written name is looked up in the file it is in")
+  (assert-true test
+    (with-session &scopes-are-those-of-their-file?)
+    "the scope at a place is one of the file it is in")
+  (assert-true test
+    (with-session &borrows-are-checked-in-the-named-files?)
+    "borrows are checked for the functions of the named files")
+  (assert-true test
+    (with-session &a-local-is-described-with-its-type?)
+    "a local is described with its type at any place inside its name")
+  (assert-true test
+    (with-session &a-function-of-the-base-is-described-with-its-type?)
+    "a function of the base is described with its type")
+  (assert-true test
+    (with-session &a-definition-is-described-at-its-name?)
+    "a definition is described with its type at its name")
+  (assert-true test
+    (with-session &nothing-is-described-between-names?)
+    "nothing is described where no name is written")
+  (assert-true test
+    (with-session &locals-and-functions-are-offered?)
+    "locals and functions in scope are offered with their types")
+  (assert-true test
+    (with-session &macros-of-the-session-are-offered?)
+    "the macros of the session are offered in code")
+  (assert-true test
+    (with-session &type-names-are-offered-in-a-type?)
+    "type names are offered in a type")
+  (assert-true test
+    (with-session &compile-time-bindings-are-offered-in-evaluated-code?)
+    "compile-time bindings are offered in code that is evaluated while compiling")
   (assert-true test
     (metadata-cell-contract)
     "metadata cells preserve the single-form contract without creating values"))

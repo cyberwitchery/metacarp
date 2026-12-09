@@ -10,8 +10,7 @@ binding, `text` its type as Carp writes it and `type` the type.")
 what resolution observed. `compile-scopes` and `compile-environments` are what
 compile-time evaluation observed. `surface-uses` holds the names and their
 meanings. `types` holds the types of bindings. `diagnostics` holds the errors.
-`complete` is whether expansion, resolution, derivation and inference all
-succeeded.")
+`complete` is whether every phase that ran succeeded.")
 (deftype EditingModel
   [observations ResolutionObservations
    compile-scopes (Array SourceCompileScope)
@@ -21,14 +20,23 @@ succeeded.")
    diagnostics (Array Diagnostic)
    complete Bool])
 
+(doc EditingDescription "describes the name written at `span`: `text` is the
+name with its type.")
+(deftype EditingDescription [span SourceSpan
+                             text String])
+(doc EditingCandidate "is a name that can be written at a place. `name` is the
+name and `detail` its type, or else what it names.")
+(deftype EditingCandidate [name String
+                           detail String])
+
 (doc SessionEditing "analyses a source for editing with the compiler's expander,
 resolver, derivation and inference, without changing the session. Analysis uses
 global observation state, so the caller runs one query at a time, with a
 compile-time checkpoint and a work budget around it.")
 (defmodule SessionEditing
   (doc compile-scope-at "returns the narrowest compile-time scope of `model`
-that contains `cursor`.")
-  (defn compile-scope-at [model cursor]
+that contains `cursor` in the source `source`.")
+  (defn compile-scope-at [model source cursor]
     (let-do [scopes (EditingModel.compile-scopes model)
              selected (the (Maybe SourceCompileScope) (Maybe.Nothing))
              width Int.MAX]
@@ -36,9 +44,11 @@ that contains `cursor`.")
         (let [scope (Array.unsafe-nth scopes i)
               span (SourceCompileScope.span scope)
               size (Int.- @(SourceSpan.end span) @(SourceSpan.start span))]
-          (when-do (and (Int.<= @(SourceSpan.start span) cursor)
-                        (and (Int.<= cursor @(SourceSpan.end span))
-                             (Int.<= size width)))
+          (when-do (and
+              (String.= (SourceSpan.source-id span) source)
+              (and (Int.<= @(SourceSpan.start span) cursor)
+                   (and (Int.<= cursor @(SourceSpan.end span))
+                        (Int.<= size width))))
             (set! selected (Maybe.Just (SourceCompileScope.copy scope)))
             (set! width size))))
       selected))
@@ -108,11 +118,30 @@ whose names start with `prefix`, innermost first. Only evaluated code has any.")
                               (Box.init type)))))
       types))
 
-  (doc analyze "expands, resolves, derives and infers the source `editing`
-against `session`, and records what it finds. `roots` are bindings visible at
-the root, with role `root-role`. Errors become diagnostics instead of stopping
-the analysis.")
-  (defn analyze [session editing roots root-role]
+  (private written-functions)
+  (hidden written-functions)
+  (doc written-functions "returns the names of the functions of `resolved`
+that are written in the sources `files`.")
+  (defn written-functions [resolved files]
+    (let-do [names (the (Array String) [])
+             written (the (Set Int) (Set.create))
+             definitions (CoreProvenance.definitions
+               (ProvenancedCoreModule.provenance resolved))
+             functions (CoreModule.functions (ProvenancedCoreModule.core resolved))]
+      (for [i 0 (Array.length definitions)]
+        (let [origin (Array.unsafe-nth definitions i)]
+          (when (Array.contains? files
+                                 (SourceSpan.source-id (BindingProvenance.span origin)))
+            (Set.put! &written (CoreRef.id (BindingProvenance.reference origin))))))
+      (for [i 0 (Array.length functions)]
+        (let [reference (CoreFunction.reference (Array.unsafe-nth functions i))]
+          (when (Set.contains? &written (CoreRef.id reference))
+            (Array.push-back! &names @(CoreRef.name reference)))))
+      names))
+
+  (private analyze-as)
+  (hidden analyze-as)
+  (defn analyze-as [session editing roots root-role borrows files]
     (let-do [input (EditingSurfaceModule.input editing)
              overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)
              types (inferred-types (SessionOverlay.inferred overlay))
@@ -135,18 +164,16 @@ the analysis.")
                               (Diagnostic.init @"expand"
                                                @(CtError.message error)
                                                (Maybe.Just
-                                                 (SourceSpan.init @(SourceInput.id input)
-                                                                  (SurfaceSpan.byte-start (CtError.span error))
-                                                                  (SurfaceSpan.byte-end (CtError.span error))))))))
+                                                 (SurfaceSpan.in-source (CtError.span error)
+                                                                        (SourceInput.id input)))))))
         (match @(ObservedExpansion.result &expansion)
           (Result.Error error)
             (Array.push-back! &diagnostics
                               (Diagnostic.init @"expand"
                                                @(CtError.message &error)
                                                (Maybe.Just
-                                                 (SourceSpan.init @(SourceInput.id input)
-                                                                  (SurfaceSpan.byte-start (CtError.span &error))
-                                                                  (SurfaceSpan.byte-end (CtError.span &error))))))
+                                                 (SurfaceSpan.in-source (CtError.span &error)
+                                                                        (SourceInput.id input)))))
           (Result.Success expanded)
             (let-do [sourced (SourcedSurfaceModule.init (SourceInput.copy input)
                                                         expanded)
@@ -157,6 +184,12 @@ the analysis.")
                                                        roots
                                                        root-role)]
               (set! observations @(ObservedResolution.observations &observed))
+              (for [i 0 (Array.length (ObservedResolution.errors &observed))]
+                (Array.push-back! &diagnostics
+                                  (Resolve.diagnostic
+                                    (Array.unsafe-nth (ObservedResolution.errors &observed)
+                                                      i)
+                                    (SourceInput.id input))))
               (match-ref (ObservedResolution.result &observed)
                 (Result.Error error)
                   (Array.push-back! &diagnostics
@@ -175,20 +208,36 @@ the analysis.")
                         (Array.push-back! &diagnostics
                                           (Diagnostic.init @(CompileError.phase &error)
                                                            @(CompileError.message &error)
-                                                           (Maybe.Just
-                                                             (SourceSpan.init @(SourceInput.id input)
-                                                                              0
-                                                                              (String.length (SourceInput.source input))))))
+                                                           (match-ref (CompileError.span &error)
+                                                             (Maybe.Just span)
+                                                               (Maybe.Just @span)
+                                                             (Maybe.Nothing)
+                                                               @&origin)))
                       (Result.Success derived)
-                        (match (Infer.module-against-diagnosed (ProvenancedCoreModule.core &derived)
-                                                               (ProvenancedCoreModule.provenance &derived)
-                                                               (SessionOverlay.inferred overlay))
-                          (Result.Error error)
-                            (Array.push-back! &diagnostics error)
-                          (Result.Success inferred)
-                            (do
-                              (set! types (inferred-types &inferred))
-                              (set! complete (Array.empty? &diagnostics))))))))))
+                        (let-do [inference (Infer.observe-module-against (ProvenancedCoreModule.core &derived)
+                                                                         (ProvenancedCoreModule.provenance &derived)
+                                                                         (SessionOverlay.inferred overlay))
+                                 errors (ObservedInference.errors &inference)]
+                          (for [i 0 (Array.length errors)]
+                            (Array.push-back! &diagnostics
+                                              @(Array.unsafe-nth errors i)))
+                          (match-ref (ObservedInference.result &inference)
+                            (Result.Error error)
+                              (Array.push-back! &diagnostics @error)
+                            (Result.Success inferred)
+                              (do
+                                (set! types (inferred-types inferred))
+                                (when (and borrows (Array.empty? &diagnostics))
+                                  (let [errors (Session.check-ownership session
+                                                                        &derived
+                                                                        inferred
+                                                                        &(written-functions resolved
+                                                                                            files))]
+                                    (for [i 0 (Array.length &errors)]
+                                      (Array.push-back! &diagnostics
+                                                        @(Array.unsafe-nth &errors
+                                                                           i)))))
+                                (set! complete (Array.empty? &diagnostics)))))))))))
       (EditingModel.init observations
                          (SourceObservations.scopes)
                          (SourceObservations.environments)
@@ -197,19 +246,59 @@ the analysis.")
                          diagnostics
                          complete)))
 
-  (doc reference-at "returns the binding that the written name from `start` to
-`end` resolved to, if any.")
-  (defn reference-at [model start end]
+  (doc analyze "expands, resolves, derives and infers the source `editing`
+against `session`, and records what it finds. `roots` are bindings visible at
+the root, with role `root-role`. Errors become diagnostics instead of stopping
+the analysis: an expression that cannot be resolved or typed is left out, and
+what is around it is still analysed. The error of a declaration still stops the
+phase it is met in.")
+  (defn analyze [session editing roots root-role]
+    (analyze-as session editing roots root-role false &[]))
+
+  (doc check "analyses `editing` as `analyze` does. If nothing is wrong so far,
+it then specializes the functions written in the sources `files` and checks
+their borrows, so that the diagnostics are those of a build.")
+  (defn check [session editing roots root-role files]
+    (analyze-as session editing roots root-role true files))
+
+  (doc reference-at "returns the binding that the name written from `start` to
+`end` in the source `source` resolved to, if any.")
+  (defn reference-at [model source start end]
     (let-do [answer (the (Maybe CoreRef) (Maybe.Nothing))
              uses (ResolutionObservations.uses (EditingModel.observations model))]
       (for [i 0 (Array.length uses)]
         (let [use (Array.unsafe-nth uses i)
               span (ResolvedSourceUse.span use)]
-          (when (and (Int.= start @(SourceSpan.start span))
-                     (Int.= end @(SourceSpan.end span)))
+          (when (and
+              (String.= (SourceSpan.source-id span) source)
+              (and (Int.= start @(SourceSpan.start span))
+                   (Int.= end @(SourceSpan.end span))))
             (match-ref (ResolvedSourceUse.reference use)
               (Maybe.Just reference) (set! answer (Maybe.Just @reference))
               (Maybe.Nothing) ()))))
+      answer))
+
+  (doc use-at "returns the written name of the source `source` that holds the
+offset `cursor`, if there is one.")
+  (defn use-at [model source cursor]
+    (let-do [answer (the (Maybe ResolvedSourceUse) (Maybe.Nothing))
+             width Int.MAX
+             uses (ResolutionObservations.uses (EditingModel.observations model))]
+      (for [i 0 (Array.length uses)]
+        (let [use (Array.unsafe-nth uses i)
+              span (ResolvedSourceUse.span use)
+              size (Int.- @(SourceSpan.end span) @(SourceSpan.start span))]
+          ; a name can be observed twice, as written and as what it declares;
+          ; the observation that knows its binding is the one wanted
+          (when-do (and
+              (String.= (SourceSpan.source-id span) source)
+              (and (Int.<= @(SourceSpan.start span) cursor)
+                   (and (Int.< cursor @(SourceSpan.end span))
+                        (or (Int.< size width)
+                            (and (Int.= size width)
+                                 (Maybe.just? (ResolvedSourceUse.reference use)))))))
+            (set! answer (Maybe.Just (ResolvedSourceUse.copy use)))
+            (set! width size))))
       answer))
 
   (doc type-of "returns the type of `reference`, as Carp writes it, if it is
@@ -235,10 +324,11 @@ known.")
             (set! role @(ResolvedSourceBinding.role binding)))))
       role))
 
-  (doc scope-at "returns the narrowest scope of `model` that contains `cursor`.
-Among scopes of the same size it takes the one with the highest priority, and
-the later one on a tie.")
-  (defn scope-at [model cursor]
+  (doc scope-at "returns the narrowest scope of `model` that contains `cursor`
+in the source `source`. Among scopes of the same size it takes the one with the
+highest priority, and the later one on a tie. The root scope holds in every
+source.")
+  (defn scope-at [model source cursor]
     (let-do [scopes (ResolutionObservations.scopes (EditingModel.observations model))
              selected (the (Maybe ResolvedSourceScope) (Maybe.Nothing))
              width Int.MAX
@@ -249,13 +339,45 @@ the later one on a tie.")
               start @(SourceSpan.start span)
               end @(SourceSpan.end span)
               size (Int.- end start)]
-          (when-do (and (Int.<= start cursor)
-                        (and (Int.<= cursor end)
-                             (or (Int.< size width)
-                                 (and (Int.= size width)
-                                      (Int.>= @(ResolvedSourceScope.priority scope)
-                                              priority)))))
-            (set! selected (Maybe.Just (ResolvedSourceScope.copy scope)))
-            (set! width size)
-            (set! priority @(ResolvedSourceScope.priority scope)))))
-      selected)))
+          (if (Int.= 0 @(ResolvedSourceScope.priority scope))
+            ; the root scope, which any scope of the source is inside
+            (when (Maybe.nothing? &selected)
+              (set! selected (Maybe.Just (ResolvedSourceScope.copy scope))))
+            (when-do (and
+                (String.= (SourceSpan.source-id span) source)
+                (and (Int.<= start cursor)
+                     (and (Int.<= cursor end)
+                          (or (Int.< size width)
+                              (and (Int.= size width)
+                                   (Int.>= @(ResolvedSourceScope.priority scope)
+                                           priority))))))
+              (set! selected (Maybe.Just (ResolvedSourceScope.copy scope)))
+              (set! width size)
+              (set! priority @(ResolvedSourceScope.priority scope))))))
+      selected))
+
+  (doc known-type "returns the type of `reference`, as Carp writes it, if
+`model` or `session` knows it.")
+  (defn known-type [session model reference]
+    (match (type-of model reference)
+      (Maybe.Just type) (Maybe.Just type)
+      (Maybe.Nothing) (Session.type-of session reference)))
+
+  (doc describe "returns the name written at the offset `cursor` of the source
+`source` with its type, if a name with a known type is written there.")
+  (defn describe [session model source cursor]
+    (match (use-at model source cursor)
+      (Maybe.Nothing) (the (Maybe EditingDescription) (Maybe.Nothing))
+      (Maybe.Just use)
+        (match-ref (ResolvedSourceUse.reference &use)
+          (Maybe.Nothing) (Maybe.Nothing)
+          (Maybe.Just reference)
+            (match (known-type session model reference)
+              (Maybe.Nothing) (Maybe.Nothing)
+              (Maybe.Just type)
+                (Maybe.Just
+                  (EditingDescription.init @(ResolvedSourceUse.span &use)
+                                           (String.concat
+                                             &[@(ResolvedSourceUse.name &use)
+                                               @" : "
+                                               type]))))))))
