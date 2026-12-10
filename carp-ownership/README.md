@@ -8,11 +8,14 @@ backend consumes to emit managed c.
 ## type classification
 
 types are classified as unmanaged, owned, or borrowed from declared semantics,
-never from source spelling: a type is owned when a `delete` implementation
-exists for it (string, managed `deftype`s, the heap `Array`), references are
-borrowed, and everything else is unmanaged. `OwnershipClassify.facts-from-module`
-derives the fact table from a resolved module by matching the `delete` interface
-by identity.
+never from source spelling: a type is owned when a `delete` is declared for it
+(string, the heap `Array`, `Box`) or when one of its fields is owned, references
+are borrowed, and everything else is unmanaged.
+`OwnershipClassify.facts-from-module` derives the fact table from a resolved
+module by matching the `delete` interface by identity, and keeps the
+constructors for the fields. the classifier lives in `classify.carp`, which
+specialization loads too: the array templates ask it whether an element needs a
+deleter.
 
 ## borrow checking
 

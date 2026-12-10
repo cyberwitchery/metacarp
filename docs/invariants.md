@@ -169,33 +169,44 @@ signature is not concrete", at a distance.
 
 **enforced by.** code, and the higher-order and `copy-map` fixtures.
 
-### 9. derived deleters carry a `CoreSignature`; derived copiers must not [implementation]
+### 9. a signature on a deleter declares its type owned; the deleter of a generic type and derived copiers carry none [implementation]
 
-**invariant.** `Derive.deletes` attaches a `CoreSignature (Fn [T] Unit)` to
-each generated deleter, because `OwnershipClassify.signature-arg0` reads
-signatures and builtins to build the owned-facts table. `Derive.copies`
-attaches none: a generated signature would pin a concrete reference lifetime
-that cannot unify with the lifetime variable of the `copy` interface. the
-instance is pinned by a `(the (Ref T))`-style `Annotation` on the match
+**invariant.** `OwnershipClassify.facts-from-module` reads the signatures and
+builtins of the `delete` implementations (`signature-arg0`) and records each
+type they name as owned, a generic one for all its instances. `classify` asks
+those keys first and then the fields: a declared type owns memory if one of its
+fields does. `Derive.deletes` attaches a `CoreSignature (Fn [T] Unit)` to the
+deleter of each concrete type. the deleter it derives for a generic type has
+none, because whether an instance owns memory depends on its arguments. that
+deleter takes each constructor apart and binds no field, ownership planning
+deletes the owned fields in each specialization, and specialization makes the
+instances on demand, so no instance needs a deleter of its own. `Derive.copies`
+attaches none either: a generated signature would pin a concrete reference
+lifetime that cannot unify with the lifetime variable of the `copy` interface.
+the instance is pinned by a `(the (Ref T))`-style `Annotation` on the match
 scrutinee instead.
 
-**failure mode, in both directions.** with a signature on copiers, every
-generic copier fails with "cannot unify x with reference". without the
-deleters' signature, the facts table stops seeing derived deleters, the types
-classify as unmanaged, and the program leaks with no diagnostic.
+**failure mode.** with a signature on the deleter of a generic type, every
+instance classifies as owned, `(Pair Int Bool)` included. with a signature on
+copiers, every generic copier fails with "cannot unify x with reference". a
+type that owns memory its fields do not show, as `Box` does, depends on its
+declared deleter's signature: without it the type classifies as unmanaged and
+the program leaks with no diagnostic.
 
-**enforced by.** nothing mechanical. `derives-generic-deftype-copier?` and
-`derives-generic-deftype-deleter?` fail on the loud direction. the leak
-direction only trips the memory suites.
+**enforced by.** `carp-llvm-backend/test/memory/generic-instance.carp` for
+instances that only generic code makes. `derives-generic-deftype-copier?`,
+`derives-generic-deftype-deleter?` and `deletes-generically-declared-owners?`
+for the rest. the leak direction only trips the memory suites.
 
 **before changing.** the sources `signature-arg0` reads (builtins and
-signatures), `infer-annotation`, and the `Annotation` case of
-`managed-renderable?` in the backend.
+signatures), `owns-through-fields?`, `Derive.generic-delete-keys`,
+`infer-annotation`, and the `Annotation` case of `managed-renderable?` in the
+backend.
 
 ### 10. the main inference builds on the one `close-generics` ran; that holds only while `close-generics` only adds [implementation]
 
 `close-generics` infers the module to discover the generic instances it needs,
-then adds per-instance copies, deletes and strs. it hands that inference back
+then adds per-instance copies and strs. it hands that inference back
 (`Infer.module-resumable`, an `InferenceBase`) beside the module, and the
 frontend (`infer-owned-base`) infers only the additions on top of it with
 `Infer.module-from-base`. this is sound only while everything `close-generics`
@@ -290,7 +301,10 @@ deduplication by abi key, and the queue order of deleters, copiers and seeds.
 the `__carp_array_free` sentinel, a shallow `CARP_FREE(data)`, is used only on
 a miss. this is sound because the ownership fixed point demands an
 `ArrayDelete` instance for every array type with managed elements, so the
-table always hits for those.
+table always hits for those. the array templates ask
+`OwnershipClassify.classify` whether the element owns memory, not whether a
+`delete` implementation fits it: the deleter of a generic type fits every
+instance, plain ones included.
 
 **failure mode.** a miss for `(Array String)` frees the array shallowly and
 every element leaks, with no diagnostic.
