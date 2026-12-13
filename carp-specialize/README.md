@@ -33,12 +33,10 @@ and does not call ownership. existing specialization entry points keep their
 arguments and results.
 
 each materialization call owns a separate `SpecializeWork`: instance buckets,
-owner-local expression positions, an indexed copy of its module substitution,
-normalized node types, and exact-type
+the expression positions of the owner it is looking at, and exact-type
 interface dispatch results. it releases that work before ownership planning.
-named and echo queries allocate no trace memo. materialization allocates empty
-optional slots on its first expression query and boxes only normalized types
-it actually visits. no boxed `Unit` placeholders are allocated.
+inference hands over trace types with no substitution left to apply, so
+specialization reads them as they are.
 
 call and expression ids repeat across owners. expression positions are rebuilt
 per owner; indexed hits still check the complete reference identity. dispatch

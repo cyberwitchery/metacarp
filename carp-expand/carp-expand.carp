@@ -13,7 +13,7 @@ one.")
   [name String
    parameters MacroParameters
    body (Box SurfaceNode)
-   code Int
+   code (Rc CtCode)
    defining-frame FrameId
    file String])
 
@@ -36,26 +36,44 @@ frame. `imports` holds the frames of the modules it uses.")
 modules that every module sees, after its own imports and before the root.")
 (deftype ExpandConfig [preludes (Array String)])
 
-(doc ExpandSnapshot "is the compile-time environment after expanding a base
-module, to expand later sources against. `scope` is the root scope. `macros`
-holds the macros. `state` is the compile-time state. `modules` holds the module
-frames. `config` is the configuration and `preludes` the prelude frames. `meta`
-holds the metadata that `meta` reads, and `typing-forms` the forms that `type`
-infers against. Expanding against it copies it and leaves it unchanged.")
-(deftype ExpandSnapshot
+(doc ExpandEnvironment "is what top-level forms are expanded in. `scope` is
+the root scope, `macros` holds the macros, `state` is the compile-time state,
+`modules` holds the module frames, `config` is the configuration and `preludes`
+the prelude frames. While forms expand, the metadata, the typing forms, the
+project configuration and the build flags that compile-time code reads and
+writes live in the evaluator's globals.")
+(deftype ExpandEnvironment
   [scope ExpandScope
    macros (Array ExpandMacro)
    state CtState
    modules (Array ExpandModuleFrame)
    config ExpandConfig
-   preludes (Array FrameId)
-   meta (Array (Pair String (Box SurfaceNode)))
-   typing-forms (Array (Box SurfaceNode))])
+   preludes (Array FrameId)])
 
-(doc PreparedExpansion "is an expanded module with the snapshot after expanding
-it. `module` is the expanded forms and `snapshot` the environment.")
-(deftype PreparedExpansion [module SurfaceModule
-                            snapshot ExpandSnapshot])
+(doc ExpandSnapshot "is an expansion environment set aside, with the globals
+of the evaluator that belong to it: `meta` holds the metadata that `meta` reads,
+`typing-forms` the forms that `type` infers against, `project` the project
+configuration, and `cflags`, `libflags` and `pkgconfig` the build flags. Forms
+expanded after `MacroExpand.resume` do not change it.")
+(deftype ExpandSnapshot
+  [environment ExpandEnvironment
+   meta (Array (Pair String (Box SurfaceNode)))
+   typing-forms (Array (Box SurfaceNode))
+   project (Array (Pair String (Box SurfaceNode)))
+   cflags (Array String)
+   libflags (Array String)
+   pkgconfig (Array String)])
+
+(doc ExpandedForm "is a top-level form after expansion. `forms` holds the
+top-level forms it yields, none if it only runs at compile time. `includes`
+holds the `system-include` forms its compile-time code ran. `macros` holds the
+names of the macros it defines, in order. `error` is why it failed, if it did;
+a form that fails yields no forms.")
+(deftype ExpandedForm
+  [forms (Array (Box SurfaceNode))
+   includes (Array SurfaceNode)
+   macros (Array String)
+   error (Maybe CtError)])
 
 (doc MacroLookup "is the result of looking up a macro. `Missing` means there is
 none. `Found` holds the macro. `Ambiguous` means more than one imported module
@@ -65,9 +83,6 @@ defines it.")
   (Found [ExpandMacro])
   (Ambiguous []))
 
-(doc *expand-recovering* "is whether expansion goes on after an error, for
-`observe-module-against`.")
-(def *expand-recovering* false)
 (doc *expand-in-definition* "is whether the body of a runtime definition, a
 `defn` or `def`, is being expanded. Only there is a call to a `defndynamic`
 function evaluated at compile time. At the top level the form is compile-time
@@ -79,29 +94,23 @@ expanded inside a definition: parameters and `let`, `fn` and `match` bindings.
 A local shadows a `defndynamic` function of the same name, as in the
 reference.")
 (def *expand-locals* (the (Array String) []))
-(doc *expand-recovery-errors* "holds the errors met while recovering.")
-(def *expand-recovery-errors* (the (Array CtError) []))
-(doc ObservedExpansion "is the result of `observe-module-against`. `result` is
-the expanded module or the first error. `errors` holds the errors met while
-recovering.")
-(deftype ObservedExpansion
-  [result (Result SurfaceModule CtError)
-   errors (Array CtError)])
 
 (doc MacroExpand "expands macros and runs compile-time definitions, in source
 order.")
 (defmodule MacroExpand
-  (private editing-items)
-  (hidden editing-items)
-  (defn editing-items [node items count]
+  (private padded-items)
+  (hidden padded-items)
+  (doc padded-items "returns `items`, the items of `node`, with a missing
+expression for each of the first `count` that is not written, so that what is
+written can still be lowered. The definition is still rejected.")
+  (defn padded-items [node items count]
     (do
-      (when *source-observing*
-        (while-do (Int.< (Array.length &items) count)
-          (Array.push-back! &items
-                            (Box.init
-                              (SurfaceNode.init
-                                (SurfaceSpan.missing-at-end (SurfaceNode.span node))
-                                (SurfaceForm.Invalid @"missing expression"))))))
+      (while-do (Int.< (Array.length &items) count)
+        (Array.push-back! &items
+                          (Box.init
+                            (SurfaceNode.init
+                              (SurfaceSpan.missing-at-end (SurfaceNode.span node))
+                              (SurfaceForm.Invalid @"missing expression")))))
       items))
 
   (private symbol-name)
@@ -132,11 +141,9 @@ order.")
   (private named?)
   (hidden named?)
   (defn named? [node name]
-    (let-do [matches (match (symbol-name node)
-               (Maybe.Just found) (String.= &found &name)
-               (Maybe.Nothing) false)]
-      (when matches (SourceObservations.record! node &name "syntax"))
-      matches))
+    (match (symbol-name node)
+      (Maybe.Just found) (String.= &found &name)
+      (Maybe.Nothing) false))
 
   (private error-at)
   (hidden error-at)
@@ -204,89 +211,83 @@ order.")
 
   (private parse-definition)
   (hidden parse-definition)
-  (defn parse-definition [node frame state]
-    (do
-      (CtEval.observe-environment! node state frame)
-      (match-ref (SurfaceNode.form node)
-        (SurfaceForm.List raw-items)
-          (let [written (semantic-items raw-items)
-                written-count (Array.length &written)
-                items (editing-items node written 4)]
-            (if (Int.= 4 (Array.length &items))
-              (let [head (Box.peek (Array.unsafe-nth &items 0))
-                    name-node (Box.peek (Array.unsafe-nth &items 1))
-                    parameters (Box.peek (Array.unsafe-nth &items 2))
-                    body (Box.peek (Array.unsafe-nth &items 3))]
-                (if (named? head @"defmacro")
-                  (match (symbol-name name-node)
-                    (Maybe.Just name)
-                      (match (parameter-names parameters)
-                        (Result.Success macro-parameters)
-                          (let [partial (ExpandMacro.init name
-                                                          @&macro-parameters
+  (defn parse-definition [node frame]
+    (match-ref (SurfaceNode.form node)
+      (SurfaceForm.List raw-items)
+        (let [written (semantic-items raw-items)
+              written-count (Array.length &written)
+              items (padded-items node written 4)]
+          (if (Int.= 4 (Array.length &items))
+            (let [head (Box.peek (Array.unsafe-nth &items 0))
+                  name-node (Box.peek (Array.unsafe-nth &items 1))
+                  parameters (Box.peek (Array.unsafe-nth &items 2))
+                  body (Box.peek (Array.unsafe-nth &items 3))]
+              (if (named? head @"defmacro")
+                (match (symbol-name name-node)
+                  (Maybe.Just name)
+                    (match (parameter-names parameters)
+                      (Result.Success macro-parameters)
+                        (let [partial (ExpandMacro.init name
+                                                        @&macro-parameters
+                                                        (Box.init (SurfaceNode.copy body))
+                                                        (CtLower.lower-macro-proto-at
+                                                          @(MacroParameters.fixed &macro-parameters)
+                                                          @(MacroParameters.rest &macro-parameters)
                                                           (Box.init (SurfaceNode.copy body))
-                                                          (CtLower.lower-macro-proto-at
-                                                            @(MacroParameters.fixed &macro-parameters)
-                                                            @(MacroParameters.rest &macro-parameters)
-                                                            (Box.init (SurfaceNode.copy body))
-                                                            parameters)
-                                                          @frame
-                                                          (CtEval.definition-file))]
-                            (if (Int.< written-count 4)
-                              (Result.Error
-                                (error-at node
-                                          @"defmacro expects a name, parameter array, and body"))
-                              (Result.Success partial)))
-                        (Result.Error error) (Result.Error error))
-                    (Maybe.Nothing)
-                      (Result.Error
-                        (error-at name-node
-                                  @"defmacro name must be an unqualified symbol")))
-                  (Result.Error (error-at node @"expected defmacro"))))
-              (Result.Error
-                (error-at node
-                          @"defmacro expects a name, parameter array, and body"))))
-        _ (Result.Error (error-at node @"defmacro must be a list")))))
+                                                          parameters)
+                                                        @frame
+                                                        (CtEval.definition-file))]
+                          (if (Int.< written-count 4)
+                            (Result.Error
+                              (error-at node
+                                        @"defmacro expects a name, parameter array, and body"))
+                            (Result.Success partial)))
+                      (Result.Error error) (Result.Error error))
+                  (Maybe.Nothing)
+                    (Result.Error
+                      (error-at name-node
+                                @"defmacro name must be an unqualified symbol")))
+                (Result.Error (error-at node @"expected defmacro"))))
+            (Result.Error
+              (error-at node
+                        @"defmacro expects a name, parameter array, and body"))))
+      _ (Result.Error (error-at node @"defmacro must be a list"))))
 
   (private parse-dynamic-definition)
   (hidden parse-dynamic-definition)
-  (defn parse-dynamic-definition [node frame state]
-    (do
-      (CtEval.observe-environment! node state frame)
-      (match-ref (SurfaceNode.form node)
-        (SurfaceForm.List raw-items)
-          (let [written (semantic-items raw-items)
-                written-count (Array.length &written)
-                items (editing-items node written 4)]
-            (if (Int.= 4 (Array.length &items))
-              (let [head (Box.peek (Array.unsafe-nth &items 0))
-                    name-node (Box.peek (Array.unsafe-nth &items 1))
-                    parameters (Box.peek (Array.unsafe-nth &items 2))
-                    body (Box.peek (Array.unsafe-nth &items 3))]
-                (if (named? head @"defndynamic")
-                  (match (symbol-name name-node)
-                    (Maybe.Just name)
-                      (match (CtEval.define-dynamic-function parameters
-                                                             body
-                                                             frame)
-                        (Result.Success function)
-                          (let [partial (ExpandDynamic.init name
-                                                            (Box.init function))]
-                            (if (Int.< written-count 4)
-                              (Result.Error
-                                (error-at node
-                                          @"defndynamic expects a name, parameter array, and body"))
-                              (Result.Success partial)))
-                        (Result.Error error) (Result.Error error))
-                    (Maybe.Nothing)
-                      (Result.Error
-                        (error-at name-node
-                                  @"defndynamic name must be an unqualified symbol")))
-                  (Result.Error (error-at node @"expected defndynamic"))))
-              (Result.Error
-                (error-at node
-                          @"defndynamic expects a name, parameter array, and body"))))
-        _ (Result.Error (error-at node @"defndynamic must be a list")))))
+  (defn parse-dynamic-definition [node frame]
+    (match-ref (SurfaceNode.form node)
+      (SurfaceForm.List raw-items)
+        (let [written (semantic-items raw-items)
+              written-count (Array.length &written)
+              items (padded-items node written 4)]
+          (if (Int.= 4 (Array.length &items))
+            (let [head (Box.peek (Array.unsafe-nth &items 0))
+                  name-node (Box.peek (Array.unsafe-nth &items 1))
+                  parameters (Box.peek (Array.unsafe-nth &items 2))
+                  body (Box.peek (Array.unsafe-nth &items 3))]
+              (if (named? head @"defndynamic")
+                (match (symbol-name name-node)
+                  (Maybe.Just name)
+                    (match (CtEval.define-dynamic-function parameters body frame)
+                      (Result.Success function)
+                        (let [partial (ExpandDynamic.init name
+                                                          (Box.init function))]
+                          (if (Int.< written-count 4)
+                            (Result.Error
+                              (error-at node
+                                        @"defndynamic expects a name, parameter array, and body"))
+                            (Result.Success partial)))
+                      (Result.Error error) (Result.Error error))
+                  (Maybe.Nothing)
+                    (Result.Error
+                      (error-at name-node
+                                @"defndynamic name must be an unqualified symbol")))
+                (Result.Error (error-at node @"expected defndynamic"))))
+            (Result.Error
+              (error-at node
+                        @"defndynamic expects a name, parameter array, and body"))))
+      _ (Result.Error (error-at node @"defndynamic must be a list"))))
 
   (private parse-dynamic-value)
   (hidden parse-dynamic-value)
@@ -317,8 +318,7 @@ order.")
 
   (private same-frame?)
   (hidden same-frame?)
-  (defn same-frame? [left right]
-    (Int.= @(FrameId.index left) @(FrameId.index right)))
+  (defn same-frame? [left right] (Int.= @(FrameId.id left) @(FrameId.id right)))
 
   (private macro-in-frame)
   (hidden macro-in-frame)
@@ -534,7 +534,7 @@ it report the macro's own file, under the call.")
                                                 (Box.peek (ExpandMacro.body macro))
                                                 state
                                                 frame
-                                                @(FrameId.index (ExpandMacro.defining-frame macro)))
+                                                @(FrameId.id (ExpandMacro.defining-frame macro)))
              _popped (CtEval.pop-step-file!)
              _left (CtEval.leave-call!)]
       result))
@@ -590,7 +590,7 @@ it report the macro's own file, under the call.")
   (doc expand-node "expands the macro calls in `node`, recursively. Quoted forms
 are not expanded. While recovering, a node that fails becomes `Invalid`, and so
 does every node after the first error.")
-  (defn expand-node-strict [node macros state modules preludes scope]
+  (defn expand-node [node macros state modules preludes scope]
     (if (WorkBudget.consume! 1)
       (match-ref (SurfaceNode.form node)
         (SurfaceForm.List items)
@@ -600,17 +600,15 @@ does every node after the first error.")
               (if (named? head @"quote")
                 (do
                   (when (Int.> (Array.length items) 1)
-                    (SourceObservations.opaque! (Box.peek (Array.unsafe-nth items
-                                                                            1))))
+                    (CtLower.record-use! (Box.peek (Array.unsafe-nth items 1))
+                                         "quoted"))
                   (Result.Success (SurfaceNode.copy node)))
                 (match (symbol-key head)
                   (Maybe.Just name)
                     (match (macro-by-name macros modules preludes scope head)
                       (MacroLookup.Found macro)
                       (let [arguments (call-arguments items)
-                            _observed (SourceObservations.record! head
-                                                                  (ExpandMacro.name &macro)
-                                                                  "macro")]
+                            _use (CtLower.record-use! head "macro")]
                         (match (bindings-for node &macro state &arguments)
                           (Result.Success frame)
                             (match (expand-macro-template node
@@ -816,24 +814,6 @@ does every node after the first error.")
               (Result.Error error) (Result.Error error)))
         _ (Result.Success (SurfaceNode.copy node)))
       (Result.Error (error-at node (WorkBudget.reason)))))
-  (private expand-node-strict)
-  (hidden expand-node-strict)
-  (defn expand-node [node macros state modules preludes scope]
-    (if (and *expand-recovering* (not (Array.empty? &*expand-recovery-errors*)))
-      (Result.Success
-        (SurfaceNode.init @(SurfaceNode.span node)
-                          (SurfaceForm.Invalid @"unexpanded after failure")))
-      (match (expand-node-strict node macros state modules preludes scope)
-        (Result.Success expanded) (Result.Success expanded)
-        (Result.Error error)
-          (if *expand-recovering*
-            (do
-              (Array.push-back! &*expand-recovery-errors* error)
-              (Result.Success
-                (SurfaceNode.init @(SurfaceNode.span node)
-                                  (SurfaceForm.Invalid @"failed expansion"))))
-            (Result.Error error)))))
-
   (private expand-node-1)
   (hidden expand-node-1)
   (doc expand-node-1 "expands the outermost macro call of `node`. It returns
@@ -849,17 +829,15 @@ expands to the same form.")
               (if (named? head @"quote")
                 (do
                   (when (Int.> (Array.length items) 1)
-                    (SourceObservations.opaque! (Box.peek (Array.unsafe-nth items
-                                                                            1))))
+                    (CtLower.record-use! (Box.peek (Array.unsafe-nth items 1))
+                                         "quoted"))
                   (Result.Success (Maybe.Nothing)))
                 (match (symbol-key head)
                   (Maybe.Just name)
                     (match (macro-by-name macros modules preludes scope head)
                       (MacroLookup.Found macro)
                         (let [arguments (call-arguments items)
-                              _observed (SourceObservations.record! head
-                                                                    (ExpandMacro.name &macro)
-                                                                    "macro")]
+                              _use (CtLower.record-use! head "macro")]
                           (match (bindings-for node &macro state &arguments)
                             (Result.Success frame)
                               (match (expand-macro-template node
@@ -976,15 +954,18 @@ expands to the same form.")
                                     (Maybe.Nothing))]
                               (match folded
                                 (Maybe.Just condition)
-                                  (expand-top-level
-                                    (Box.peek
-                                      (Array.unsafe-nth &items
-                                                        (if condition 2 3)))
-                                    macros
-                                    state
-                                    modules
-                                    preludes
-                                    scope)
+                                  (do
+                                    ;; the folded `if` is still written as one
+                                    (CtLower.record-use! head "syntax")
+                                    (expand-top-level
+                                      (Box.peek
+                                        (Array.unsafe-nth &items
+                                                          (if condition 2 3)))
+                                      macros
+                                      state
+                                      modules
+                                      preludes
+                                      scope))
                                 (Maybe.Nothing)
                                   (match (expand-node node
                                                       macros
@@ -1391,6 +1372,8 @@ is the root. Forms inside modules are kept as part of their module.")
 
   (private expand-module-form)
   (hidden expand-module-form)
+  (private expand-one)
+  (hidden expand-one)
   (private expand-body)
   (hidden expand-body)
   (defn expand-module-form [node
@@ -1583,7 +1566,7 @@ form itself is not changed.")
       (defmacro? form)
         (do
           (register-source-expressions! state form scope)
-          (match (parse-definition form (ExpandScope.frame scope) state)
+          (match (parse-definition form (ExpandScope.frame scope))
             (Result.Success macro)
               (do
                 (CtEval.register-compiled-macro! state
@@ -1597,7 +1580,7 @@ form itself is not changed.")
       (defndynamic? form)
         (do
           (register-source-expressions! state form scope)
-          (match (parse-dynamic-definition form &(CtEval.root state) state)
+          (match (parse-dynamic-definition form &(CtEval.root state))
             (Result.Success dynamic)
               (do (register-dynamic! state scope &dynamic) (Result.Success ()))
             (Result.Error error) (Result.Error error)))
@@ -1614,60 +1597,6 @@ form itself is not changed.")
           (register-deftype-members! state form scope)
           (Result.Success ()))
       (Result.Success ())))
-
-  (doc expand-module-1-against "expands the outermost macro call of each
-top-level form of `module` by one step, against a copy of `snapshot`.
-Definitions earlier in `module` are seen by the forms after them. It returns
-`Nothing` if no top-level form is a macro call.")
-  (sig expand-module-1-against
-       (Fn
-         [(Ref SurfaceModule) (Ref ExpandSnapshot)]
-         (Result (Maybe SurfaceModule) CtError)))
-  (defn expand-module-1-against [module snapshot]
-    (let-do [_ignored-stack (CtEval.reset-load-stack!)
-             _ignored-typing (set! *ct-typing-forms*
-                                   (Array.copy (ExpandSnapshot.typing-forms snapshot)))
-             _ignored-meta (set! *ct-meta*
-                                 (Array.copy (ExpandSnapshot.meta snapshot)))
-             scope (ExpandScope.copy (ExpandSnapshot.scope snapshot))
-             macros (Array.copy (ExpandSnapshot.macros snapshot))
-             state (CtState.copy (ExpandSnapshot.state snapshot))
-             modules (Array.copy (ExpandSnapshot.modules snapshot))
-             preludes (Array.copy (ExpandSnapshot.preludes snapshot))
-             forms (SurfaceModule.forms module)
-             expanded (the (Array (Box SurfaceNode)) [])
-             changed false
-             failure (the (Maybe CtError) (Maybe.Nothing))]
-      (for [i 0 (Array.length forms)]
-        (match-ref &failure
-          (Maybe.Just _) ()
-          (Maybe.Nothing)
-            (let [form (Box.peek (Array.unsafe-nth forms i))]
-              (match (seed-transient-definition! form &scope &macros &state)
-                (Result.Error error) (set! failure (Maybe.Just error))
-                (Result.Success _)
-                  (match (expand-node-1 form
-                                        &macros
-                                        &state
-                                        &modules
-                                        &preludes
-                                        &scope)
-                    (Result.Success maybe-expanded)
-                      (match maybe-expanded
-                        (Maybe.Just next)
-                          (do
-                            (set! changed true)
-                            (Array.push-back! &expanded (Box.init next)))
-                        (Maybe.Nothing)
-                          (Array.push-back! &expanded
-                                            (Box.init (SurfaceNode.copy form))))
-                    (Result.Error error) (set! failure (Maybe.Just error)))))))
-      (match failure
-        (Maybe.Just error) (Result.Error error)
-        (Maybe.Nothing)
-          (if changed
-            (Result.Success (Maybe.Just (SurfaceModule.init expanded)))
-            (Result.Success (Maybe.Nothing))))))
 
   (defn delete-implementation-type-name [node]
     (match (symbol-key node)
@@ -1785,6 +1714,174 @@ reference REPL prints for it. A literal is kept as it is.")
         _ [(Box.init (SurfaceNode.copy expanded))])
       [(Box.init (SurfaceNode.copy expanded))]))
 
+  (private held-frames)
+  (hidden held-frames)
+  (doc held-frames "returns the frames expansion holds outside the
+compile-time environment: those of `scope` and its imports, of `modules`, of
+`preludes` and the ones `macros` were defined in.")
+  (defn held-frames [scope macros modules preludes]
+    (let-do [frames @(ExpandScope.imports scope)]
+      (Array.push-back! &frames @(ExpandScope.frame scope))
+      (for [i 0 (Array.length modules)]
+        (Array.push-back! &frames
+                          @(ExpandModuleFrame.frame (Array.unsafe-nth modules i))))
+      (for [i 0 (Array.length preludes)]
+        (Array.push-back! &frames @(Array.unsafe-nth preludes i)))
+      (for [i 0 (Array.length macros)]
+        (Array.push-back! &frames
+                          @(ExpandMacro.defining-frame (Array.unsafe-nth macros
+                                                                         i))))
+      frames))
+
+  (doc expand-one "expands the form `form` of a body in the scope `current`,
+which a `use` extends, and returns the forms it yields.")
+  (defn expand-one [form current macros state modules config preludes runtime]
+    (let-do [expanded-forms (the (Array (Box SurfaceNode)) [])
+             failure (the (Maybe CtError) (Maybe.Nothing))]
+      (cond
+        (defmacro? form)
+          (do
+            (register-source-expressions! state form current)
+            (match (parse-definition form (ExpandScope.frame current))
+              (Result.Success macro)
+                (do
+                  ; the evaluator can then expand the macro when it
+                  ; meets it inside another macro's body
+                  (CtEval.register-compiled-macro! state
+                                                   (ExpandScope.frame current)
+                                                   (ExpandMacro.name &macro)
+                                                   @(ExpandMacro.code &macro)
+                                                   @(ExpandMacro.defining-frame &macro))
+                  (Array.push-back! macros macro))
+              (Result.Error error) (set! failure (Maybe.Just error))))
+        (defndynamic? form)
+          (do
+            (register-source-expressions! state form current)
+            ; a dynamic function resolves bare names at the root, as
+            ; in the reference: `(defndynamic bb [] (aa))` next to
+            ; `aa` fails, and `map` inside `Dynamic.Map` is the
+            ; generic map. the module frame binds the unqualified
+            ; name and the root the qualified one.
+            (match (parse-dynamic-definition form &(CtEval.root state))
+              (Result.Success dynamic)
+                (register-dynamic! state current &dynamic)
+              (Result.Error error) (set! failure (Maybe.Just error))))
+        (defdynamic? form)
+          (do
+            (register-source-expressions! state form current)
+            (match (parse-dynamic-value form state (ExpandScope.frame current))
+              (Result.Success dynamic)
+                (register-dynamic! state current &dynamic)
+              (Result.Error error) (set! failure (Maybe.Just error))))
+        (defmodule? form)
+          (do
+            (register-source-expressions! state form current)
+            (match (expand-module-form form
+                                       current
+                                       macros
+                                       state
+                                       modules
+                                       config
+                                       preludes
+                                       runtime)
+              (Result.Success expanded)
+                (do
+                  (record-typing-form! &expanded current)
+                  (set! expanded-forms
+                        (Array.push-back expanded-forms (Box.init expanded))))
+              (Result.Error error) (set! failure (Maybe.Just error))))
+        (deftype? form)
+          (do
+            ;; record members for `(members T)`, then pass the deftype on
+            ;; unchanged so resolution still sees it.
+            (register-source-expressions! state form current)
+            (register-deftype-members! state form current)
+            (record-typing-form! form current)
+            (set! expanded-forms
+                  (Array.push-back expanded-forms
+                                   (Box.init (SurfaceNode.copy form)))))
+        (load-stack-marker-head? form "Unsafe.load-stack-push!")
+          (match (load-stack-marker-file form)
+            (Maybe.Just file) (CtEval.push-load-file! &file)
+            (Maybe.Nothing) ())
+        (load-stack-marker-head? form "Unsafe.load-stack-pop!")
+          (CtEval.pop-load-file!)
+        (compile-time-command? form) (record-command-flag! form)
+        (let [imports (use-targets form)]
+          (cond
+            (Int.> (Array.length &imports) 0)
+              (do
+                (for [ii 0 (Array.length &imports)]
+                  (match (module-frame modules (Array.unsafe-nth &imports ii))
+                    (Maybe.Just imported)
+                      (do
+                        (ignore
+                          (CtEval.import! state
+                                          (ExpandScope.frame current)
+                                          &imported))
+                        (Array.push-back! (ExpandScope.imports current) imported))
+                    (Maybe.Nothing) ()))
+                (record-typing-form! form current)
+                (set! expanded-forms
+                      (Array.push-back expanded-forms
+                                       (Box.init (SurfaceNode.copy form)))))
+            (opaque-top-level? form)
+              (do
+                (register-source-expressions! state form current)
+                (register-managed-implementation! state form)
+                (record-metadata! form current)
+                (record-typing-form! form current)
+                (set! expanded-forms
+                      (Array.push-back expanded-forms
+                                       (Box.init (SurfaceNode.copy form)))))
+            (match (if runtime
+                (match (expand-node form macros state modules preludes current)
+                  (Result.Error error) (Result.Error error)
+                  (Result.Success expanded)
+                    (Result.Success
+                      (Maybe.Just
+                        (if (dynamic-value-call? form
+                                                 macros
+                                                 modules
+                                                 preludes
+                                                 current)
+                          (displayed-value &expanded)
+                          expanded))))
+                (expand-top-level form macros state modules preludes current))
+              (Result.Success maybe-expanded)
+                (match maybe-expanded
+                  (Maybe.Just expanded)
+                    (if (top-level-again? form &expanded)
+                      (match (expand-body &(top-level-forms &expanded)
+                                          0
+                                          @current
+                                          macros
+                                          state
+                                          modules
+                                          config
+                                          preludes
+                                          runtime)
+                        (Result.Success more)
+                          (for [k 0 (Array.length &more)]
+                            (set! expanded-forms
+                                  (Array.push-back expanded-forms
+                                                   @(Array.unsafe-nth &more k))))
+                        (Result.Error error) (set! failure (Maybe.Just error)))
+                      (set! expanded-forms
+                            (do
+                              (register-source-expressions! state
+                                                            &expanded
+                                                            current)
+                              (record-metadata! &expanded current)
+                              (record-typing-form! &expanded current)
+                              (Array.push-back expanded-forms
+                                               (Box.init expanded)))))
+                  (Maybe.Nothing) ())
+              (Result.Error error) (set! failure (Maybe.Just error))))))
+      (match failure
+        (Maybe.Nothing) (Result.Success expanded-forms)
+        (Maybe.Just error) (Result.Error error))))
+
   (defn expand-body [forms
                      start
                      scope
@@ -1799,326 +1896,147 @@ reference REPL prints for it. A literal is kept as it is.")
              failure (the (Maybe CtError) (Maybe.Nothing))
              n (Array.length forms)]
       (for [i start n]
-        (when (or (not *expand-recovering*)
-                  (Array.empty? &*expand-recovery-errors*))
-          (match-ref &failure
-            (Maybe.Nothing)
-              (let [form (Box.peek (Array.unsafe-nth forms i))]
-                (cond
-                  (defmacro? form)
-                    (do
-                      (register-source-expressions! state form &current-scope)
-                      (match (parse-definition form
-                                               (ExpandScope.frame &current-scope)
-                                               state)
-                        (Result.Success macro)
-                          (do
-                            ; the evaluator can then expand the macro when it
-                            ; meets it inside another macro's body
-                            (CtEval.register-compiled-macro! state
-                                                             (ExpandScope.frame &current-scope)
-                                                             (ExpandMacro.name &macro)
-                                                             @(ExpandMacro.code &macro)
-                                                             @(ExpandMacro.defining-frame &macro))
-                            (Array.push-back! macros macro))
-                        (Result.Error error) (set! failure (Maybe.Just error))))
-                  (defndynamic? form)
-                    (do
-                      (register-source-expressions! state form &current-scope)
-                      ; a dynamic function resolves bare names at the root, as
-                      ; in the reference: `(defndynamic bb [] (aa))` next to
-                      ; `aa` fails, and `map` inside `Dynamic.Map` is the
-                      ; generic map. the module frame binds the unqualified
-                      ; name and the root the qualified one.
-                      (match (parse-dynamic-definition form
-                                                       &(CtEval.root state)
-                                                       state)
-                        (Result.Success dynamic)
-                          (register-dynamic! state &current-scope &dynamic)
-                        (Result.Error error) (set! failure (Maybe.Just error))))
-                  (defdynamic? form)
-                    (do
-                      (register-source-expressions! state form &current-scope)
-                      (match (parse-dynamic-value form
-                                                  state
-                                                  (ExpandScope.frame &current-scope))
-                        (Result.Success dynamic)
-                          (register-dynamic! state &current-scope &dynamic)
-                        (Result.Error error) (set! failure (Maybe.Just error))))
-                  (defmodule? form)
-                    (do
-                      (register-source-expressions! state form &current-scope)
-                      (match (expand-module-form form
-                                                 &current-scope
-                                                 macros
-                                                 state
-                                                 modules
-                                                 config
-                                                 preludes
-                                                 runtime)
-                        (Result.Success expanded)
-                          (do
-                            (record-typing-form! &expanded &current-scope)
-                            (set! expanded-forms
-                                  (Array.push-back expanded-forms
-                                                   (Box.init expanded))))
-                        (Result.Error error) (set! failure (Maybe.Just error))))
-                  (deftype? form)
-                    (do
-                      ;; record members for `(members T)`, then pass the deftype on
-                      ;; unchanged so resolution still sees it.
-                      (register-source-expressions! state form &current-scope)
-                      (register-deftype-members! state form &current-scope)
-                      (record-typing-form! form &current-scope)
-                      (set! expanded-forms
-                            (Array.push-back expanded-forms
-                                             (Box.init (SurfaceNode.copy form)))))
-                  (load-stack-marker-head? form "Unsafe.load-stack-push!")
-                    (match (load-stack-marker-file form)
-                      (Maybe.Just file) (CtEval.push-load-file! &file)
-                      (Maybe.Nothing) ())
-                  (load-stack-marker-head? form "Unsafe.load-stack-pop!")
-                    (CtEval.pop-load-file!)
-                  (compile-time-command? form) (record-command-flag! form)
-                  (let [imports (use-targets form)]
-                    (cond
-                      (Int.> (Array.length &imports) 0)
-                        (do
-                          (for [ii 0 (Array.length &imports)]
-                            (match (module-frame modules
-                                                 (Array.unsafe-nth &imports ii))
-                              (Maybe.Just imported)
-                                (do
-                                  (ignore
-                                    (CtEval.import! state
-                                                    (ExpandScope.frame &current-scope)
-                                                    &imported))
-                                  (Array.push-back! (ExpandScope.imports &current-scope)
-                                                    imported))
-                              (Maybe.Nothing) ()))
-                          (record-typing-form! form &current-scope)
-                          (set! expanded-forms
-                                (Array.push-back expanded-forms
-                                                 (Box.init (SurfaceNode.copy form)))))
-                      (opaque-top-level? form)
-                        (do
-                          (register-source-expressions! state
-                                                        form
-                                                        &current-scope)
-                          (register-managed-implementation! state form)
-                          (record-metadata! form &current-scope)
-                          (record-typing-form! form &current-scope)
-                          (set! expanded-forms
-                                (Array.push-back expanded-forms
-                                                 (Box.init (SurfaceNode.copy form)))))
-                      (match (if runtime
-                          (match (expand-node form
-                                              macros
-                                              state
-                                              modules
-                                              preludes
-                                              &current-scope)
-                            (Result.Error error) (Result.Error error)
-                            (Result.Success expanded)
-                              (Result.Success
-                                (Maybe.Just
-                                  (if (dynamic-value-call? form
-                                                           macros
-                                                           modules
-                                                           preludes
-                                                           &current-scope)
-                                    (displayed-value &expanded)
-                                    expanded))))
-                          (expand-top-level form
-                                            macros
-                                            state
-                                            modules
-                                            preludes
-                                            &current-scope))
-                        (Result.Success maybe-expanded)
-                          (match maybe-expanded
-                            (Maybe.Just expanded)
-                              (if (top-level-again? form &expanded)
-                                (match (expand-body &(top-level-forms &expanded)
-                                                    0
-                                                    @&current-scope
-                                                    macros
-                                                    state
-                                                    modules
-                                                    config
-                                                    preludes
-                                                    runtime)
-                                  (Result.Success more)
-                                    (for [k 0 (Array.length &more)]
-                                      (set! expanded-forms
-                                            (Array.push-back expanded-forms
-                                                             @(Array.unsafe-nth &more
-                                                                                k))))
-                                  (Result.Error error)
-                                    (set! failure (Maybe.Just error)))
-                                (set! expanded-forms
-                                      (do
-                                        (register-source-expressions! state
-                                                                      &expanded
-                                                                      &current-scope)
-                                        (record-metadata! &expanded
-                                                          &current-scope)
-                                        (record-typing-form! &expanded
-                                                             &current-scope)
-                                        (Array.push-back expanded-forms
-                                                         (Box.init expanded)))))
-                            (Maybe.Nothing) ())
-                        (Result.Error error) (set! failure (Maybe.Just error)))))))
-            (Maybe.Just _) ())))
+        (match-ref &failure
+          (Maybe.Nothing)
+            (match (expand-one (Box.peek (Array.unsafe-nth forms i))
+                               &current-scope
+                               macros
+                               state
+                               modules
+                               config
+                               preludes
+                               runtime)
+              (Result.Success more)
+                (for [k 0 (Array.length &more)]
+                  (Array.push-back! &expanded-forms @(Array.unsafe-nth &more k)))
+              (Result.Error error) (set! failure (Maybe.Just error)))
+          (Maybe.Just _) ()))
       (match failure
         (Maybe.Nothing) (Result.Success expanded-forms)
-        (Maybe.Just error)
-          (if *expand-recovering*
-            (do
-              (Array.push-back! &*expand-recovery-errors* error)
-              (Result.Success expanded-forms))
-            (Result.Error error)))))
+        (Maybe.Just error) (Result.Error error))))
 
-  (doc prepare-module-with "expands `module` with `config` and returns the
-result with its snapshot.")
-  (defn prepare-module-with [module config]
-    ;; one expansion is one compile-time session: the forms `type` infers
-    ;; against, and the metadata `meta` reads back, belong to this run of it
-    ;; and not to whichever one came before.
-    (let-do [_ignored-stack (CtEval.reset-load-stack!)
-             _ignored-typing (CtEval.reset-typing-forms!)
-             _ignored-meta (CtEval.reset-meta!)
+  (doc environment "returns an environment to expand a program in, with
+`config`. It empties the globals of the evaluator that belong to an expansion.")
+  (defn environment [config]
+    (let-do [_ignored-reset (CtEval.reset-expansion-globals!)
              state (CtEval.state)
-             root (CtEval.root &state)
-             scope (ExpandScope.init @"" root [])
-             macros (the (Array ExpandMacro) [])
-             modules [(ExpandModuleFrame.init @"" @(ExpandScope.frame &scope))]
-             preludes (the (Array FrameId) [])]
-      (match (expand-body (SurfaceModule.forms module)
-                          0
-                          (ExpandScope.copy &scope)
-                          &macros
-                          &state
-                          &modules
-                          config
-                          &preludes
-                          false)
-        (Result.Success forms)
-          (let-do [snapshot-root (CtEval.root &state)
-                   snapshot-scope (ExpandScope.init @""
-                                                    (FrameId.copy &snapshot-root)
-                                                    (CtEnv.imports (CtState.environment &state)
-                                                                   &snapshot-root))
-                   ; system includes added during compile-time evaluation
-                   ; become top-level forms, so resolution collects them like
-                   ; written ones
-                   drained (CtEval.drain-pending-includes!)
-                   all-forms forms]
-            (for [di 0 (Array.length &drained)]
-              (set! all-forms
-                    (Array.push-back all-forms
-                                     (Box.init @(Array.unsafe-nth &drained di)))))
-            (Result.Success
-              (PreparedExpansion.init (SurfaceModule.init all-forms)
-                                      (ExpandSnapshot.init snapshot-scope
-                                                           macros
-                                                           state
-                                                           modules
-                                                           (ExpandConfig.copy config)
-                                                           preludes
-                                                           (Array.copy &*ct-meta*)
-                                                           (Array.copy &*ct-typing-forms*)))))
-        (Result.Error error) (Result.Error error))))
+             root (CtEval.root &state)]
+      (ExpandEnvironment.init
+        (ExpandScope.init @"" (FrameId.copy &root) [])
+        []
+        state
+        [(ExpandModuleFrame.init @"" root)]
+        @config
+        [])))
 
-  (doc expand-module-with
-    "expands `module` with `config`. The compile-time state
-of the expansion ends here, and so does the code it made: the code tables are
-left as they were found.")
+  (doc expand-form! "expands the top-level `form` in `environment`, which it
+changes. `files` is the load stack: the file the form is written in last, after
+the files that load it. If `runtime` is true, top-level forms are kept as
+runtime code: top-level `eval`, `set!`, `Project.config` and string commands
+are not run, and a top-level `if` is not folded. What compile-time calls leave
+behind, and nothing refers to, goes before the next form.")
+  (defn expand-form! [environment form files runtime]
+    (let-do [_ignored-files (CtEval.set-load-stack! files)
+             known (Array.length (ExpandEnvironment.macros environment))
+             result (expand-one form
+                                (ExpandEnvironment.scope environment)
+                                (ExpandEnvironment.macros environment)
+                                (ExpandEnvironment.state environment)
+                                (ExpandEnvironment.modules environment)
+                                (ExpandEnvironment.config environment)
+                                (ExpandEnvironment.preludes environment)
+                                runtime)
+             includes (CtEval.drain-pending-includes!)]
+      (CtEval.collect! (ExpandEnvironment.state environment)
+                       &(held-frames (ExpandEnvironment.scope environment)
+                                     (ExpandEnvironment.macros environment)
+                                     (ExpandEnvironment.modules environment)
+                                     (ExpandEnvironment.preludes environment)))
+      (let-do [macros (the (Array String) [])
+               defined (ExpandEnvironment.macros environment)]
+        ;; a macro is defined by appending it
+        (for [i known (Array.length defined)]
+          (Array.push-back! &macros
+                            @(ExpandMacro.name (Array.unsafe-nth defined i))))
+        (match result
+          (Result.Success forms)
+            (ExpandedForm.init forms includes macros (Maybe.Nothing))
+          (Result.Error error)
+            (ExpandedForm.init [] includes macros (Maybe.Just error))))))
+
+  (doc snapshot "sets `environment` aside with the globals of the evaluator
+that belong to it.")
+  (defn snapshot [environment]
+    (ExpandSnapshot.init @environment
+                         (Array.copy &*ct-meta*)
+                         (Array.copy &*ct-typing-forms*)
+                         (Array.copy &*ct-project-config*)
+                         (Array.copy &*ct-collected-cflags*)
+                         (Array.copy &*ct-collected-libflags*)
+                         (Array.copy &*ct-pkgconfig-flags*)))
+
+  (doc resume "returns the environment of `snapshot` and puts its globals back
+in the evaluator, to expand more forms in.")
+  (defn resume [snapshot]
+    (do
+      (CtEval.reset-expansion-globals!)
+      (set! *ct-meta* (Array.copy (ExpandSnapshot.meta snapshot)))
+      (set! *ct-typing-forms*
+            (Array.copy (ExpandSnapshot.typing-forms snapshot)))
+      (set! *ct-project-config* (Array.copy (ExpandSnapshot.project snapshot)))
+      (set! *ct-collected-cflags* (Array.copy (ExpandSnapshot.cflags snapshot)))
+      (set! *ct-collected-libflags*
+            (Array.copy (ExpandSnapshot.libflags snapshot)))
+      (set! *ct-pkgconfig-flags*
+            (Array.copy (ExpandSnapshot.pkgconfig snapshot)))
+      @(ExpandSnapshot.environment snapshot)))
+
+  (doc expand-forms
+    "expands `forms` in `environment`, in order, as `expand-form!`
+does. It stops at the first form that fails and returns its error. System
+includes that compile-time code adds are appended to the result.")
+  (defn expand-forms [environment forms runtime]
+    (let-do [expanded (the (Array (Box SurfaceNode)) [])
+             includes (the (Array SurfaceNode) [])
+             failure (the (Maybe CtError) (Maybe.Nothing))
+             files (the (Array String) [])]
+      (for [i 0 (Array.length forms)]
+        (when (Maybe.nothing? &failure)
+          (let [form (Box.peek (Array.unsafe-nth forms i))]
+            (cond
+              (load-stack-marker-head? form "Unsafe.load-stack-push!")
+                (match (load-stack-marker-file form)
+                  (Maybe.Just file) (Array.push-back! &files file)
+                  (Maybe.Nothing) ())
+              (load-stack-marker-head? form "Unsafe.load-stack-pop!")
+                (ignore (Array.pop-back! &files))
+              (let-do [result (expand-form! environment form &files runtime)]
+                (for [k 0 (Array.length (ExpandedForm.forms &result))]
+                  (Array.push-back! &expanded
+                                    @(Array.unsafe-nth (ExpandedForm.forms &result)
+                                                       k)))
+                (for [k 0 (Array.length (ExpandedForm.includes &result))]
+                  (Array.push-back! &includes
+                                    @(Array.unsafe-nth (ExpandedForm.includes &result)
+                                                       k)))
+                (set! failure @(ExpandedForm.error &result)))))))
+      (for [k 0 (Array.length &includes)]
+        (Array.push-back! &expanded (Box.init @(Array.unsafe-nth &includes k))))
+      (match failure
+        (Maybe.Nothing) (Result.Success (SurfaceModule.init expanded))
+        (Maybe.Just error) (Result.Error error))))
+
+  (doc expand-module-with "expands `module` with `config`, as `expand-forms`
+does.")
   (defn expand-module-with [module config]
-    (let-do [code (CtEval.checkpoint-code)
-             result (match (prepare-module-with module config)
-               (Result.Success prepared)
-                 (Result.Success @(PreparedExpansion.module &prepared))
-               (Result.Error error) (Result.Error error))]
+    (let-do [environment (environment config)
+             result (expand-forms &environment
+                                  (SurfaceModule.forms module)
+                                  false)]
       (match (IO.getenv "CARP_DEBUG_CT")
         (Maybe.Just _) (IO.errorln &(CtIRStore.report))
         (Maybe.Nothing) ())
-      (CtEval.restore-code! code)
       result))
-
-  (sig prepare-module-against
-       (Fn
-         [(Ref SurfaceModule) (Ref ExpandSnapshot)]
-         (Result PreparedExpansion CtError)))
-  (defn- prepare-module-against-with-policy [module snapshot runtime]
-    (let-do [_ignored-stack (CtEval.reset-load-stack!)
-             _ignored-typing (set! *ct-typing-forms*
-                                   (Array.copy (ExpandSnapshot.typing-forms snapshot)))
-             _ignored-meta (set! *ct-meta*
-                                 (Array.copy (ExpandSnapshot.meta snapshot)))
-             scope (ExpandScope.copy (ExpandSnapshot.scope snapshot))
-             macros (Array.copy (ExpandSnapshot.macros snapshot))
-             state (CtState.copy (ExpandSnapshot.state snapshot))
-             modules (Array.copy (ExpandSnapshot.modules snapshot))
-             config (ExpandConfig.copy (ExpandSnapshot.config snapshot))
-             preludes (Array.copy (ExpandSnapshot.preludes snapshot))]
-      (match (expand-body (SurfaceModule.forms module)
-                          0
-                          scope
-                          &macros
-                          &state
-                          &modules
-                          &config
-                          &preludes
-                          runtime)
-        (Result.Success forms)
-          (let-do [snapshot-root (CtEval.root &state)
-                   snapshot-scope (ExpandScope.init @""
-                                                    (FrameId.copy &snapshot-root)
-                                                    (CtEnv.imports (CtState.environment &state)
-                                                                   &snapshot-root))
-                   ; system includes added during compile-time evaluation
-                   ; become top-level forms, so resolution collects them like
-                   ; written ones
-                   drained (CtEval.drain-pending-includes!)
-                   all-forms forms]
-            (for [di 0 (Array.length &drained)]
-              (set! all-forms
-                    (Array.push-back all-forms
-                                     (Box.init @(Array.unsafe-nth &drained di)))))
-            (Result.Success
-              (PreparedExpansion.init (SurfaceModule.init all-forms)
-                                      (ExpandSnapshot.init snapshot-scope
-                                                           macros
-                                                           state
-                                                           modules
-                                                           config
-                                                           preludes
-                                                           (Array.copy &*ct-meta*)
-                                                           (Array.copy &*ct-typing-forms*)))))
-        (Result.Error error) (Result.Error error))))
-
-  (doc prepare-module-against "expands `module` against a copy of `snapshot` and
-returns the result with the new snapshot. Compile-time effects also go to global
-state, such as metadata, typing forms and build flags. To discard them, take a
-`CtEval.checkpoint` first and restore it.")
-  (defn prepare-module-against [module snapshot]
-    (prepare-module-against-with-policy module snapshot false))
-
-  (doc prepare-submission-against "expands `module` as `prepare-module-against`
-does, but keeps top-level forms as runtime code. Top-level `eval`, `set!`,
-`Project.config` and string commands are not run, and a top-level `if` is not
-folded.")
-  (defn prepare-submission-against [module snapshot]
-    (prepare-module-against-with-policy module snapshot true))
-
-  (doc expand-module-against "expands `module` against a copy of `snapshot`. It
-changes global compile-time state as `prepare-module-against` does.")
-  (defn expand-module-against [module snapshot]
-    (match (prepare-module-against module snapshot)
-      (Result.Success prepared)
-        (Result.Success @(PreparedExpansion.module &prepared))
-      (Result.Error error) (Result.Error error)))
 
   (doc expand-module "expands `module` in source order, nested modules included.
 Macro and dynamic definitions are left out of the result. Top-level `eval`,
@@ -2127,20 +2045,52 @@ expansion, a top-level `if` with a constant condition is replaced by its branch,
 and build commands are recorded instead of returned. System includes added
 during expansion are appended to the result.")
   (defn expand-module [module]
-    (let [config (ExpandConfig.init [])] (expand-module-with module &config))))
+    (let [config (ExpandConfig.init [])] (expand-module-with module &config)))
 
-(defmodule MacroExpand
-  (doc observe-module-against "expands `module` against `snapshot` and goes on
-after an error. Nodes that fail, and nodes after the first error, become
-`Invalid`, and top-level forms after it are dropped. The result is for editing
-analysis, not for committing.")
-  (defn observe-module-against [module snapshot]
-    (let-do [saved *expand-recovering*
-             saved-errors (Array.copy &*expand-recovery-errors*)
-             _begin (set! *expand-recovering* true)
-             _clear (set! *expand-recovery-errors* [])
-             result (expand-module-against module snapshot)
-             errors (Array.copy &*expand-recovery-errors*)
-             _restore (set! *expand-recovering* saved)
-             _errors (set! *expand-recovery-errors* saved-errors)]
-      (ObservedExpansion.init result errors))))
+  (doc expand-module-1-against "expands the outermost macro call of each
+top-level form of `module` by one step, against a copy of `snapshot`.
+Definitions earlier in `module` are seen by the forms after them. It returns
+`Nothing` if no top-level form is a macro call.")
+  (sig expand-module-1-against
+       (Fn
+         [(Ref SurfaceModule) (Ref ExpandSnapshot)]
+         (Result (Maybe SurfaceModule) CtError)))
+  (defn expand-module-1-against [module snapshot]
+    (let-do [environment (resume snapshot)
+             forms (SurfaceModule.forms module)
+             expanded (the (Array (Box SurfaceNode)) [])
+             changed false
+             failure (the (Maybe CtError) (Maybe.Nothing))]
+      (for [i 0 (Array.length forms)]
+        (match-ref &failure
+          (Maybe.Just _) ()
+          (Maybe.Nothing)
+            (let [form (Box.peek (Array.unsafe-nth forms i))]
+              (match (seed-transient-definition! form
+                                                 (ExpandEnvironment.scope &environment)
+                                                 (ExpandEnvironment.macros &environment)
+                                                 (ExpandEnvironment.state &environment))
+                (Result.Error error) (set! failure (Maybe.Just error))
+                (Result.Success _)
+                  (match (expand-node-1 form
+                                        (ExpandEnvironment.macros &environment)
+                                        (ExpandEnvironment.state &environment)
+                                        (ExpandEnvironment.modules &environment)
+                                        (ExpandEnvironment.preludes &environment)
+                                        (ExpandEnvironment.scope &environment))
+                    (Result.Success maybe-expanded)
+                      (match maybe-expanded
+                        (Maybe.Just next)
+                          (do
+                            (set! changed true)
+                            (Array.push-back! &expanded (Box.init next)))
+                        (Maybe.Nothing)
+                          (Array.push-back! &expanded
+                                            (Box.init (SurfaceNode.copy form))))
+                    (Result.Error error) (set! failure (Maybe.Just error)))))))
+      (match failure
+        (Maybe.Just error) (Result.Error error)
+        (Maybe.Nothing)
+          (if changed
+            (Result.Success (Maybe.Just (SurfaceModule.init expanded)))
+            (Result.Success (Maybe.Nothing)))))))

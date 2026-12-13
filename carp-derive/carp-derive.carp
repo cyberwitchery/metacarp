@@ -1,33 +1,14 @@
 (load "../carp-ownership/carp-ownership.carp")
-(load "../carp-types/core-instantiation.carp")
-
-(doc DeriveContext "is the state of one derivation run.
-`preserve-expression-ids` is whether expression ids are kept, as a session
-needs, instead of renumbered. `fallback-str-ids` holds the ids of the field-less
-`str` functions derived for generic types, which per-instance derivation may
-replace.")
-(deftype DeriveContext
-  [preserve-expression-ids Bool
-   fallback-str-ids (Array Int)])
 
 (doc Derive "derives functions that the reference compiler derives for types:
 `delete` and `copy` for types that own memory through their fields, `str` and
 `prn`, and record accessors, setters and updaters. It also gives
 `Pair.init-from-refs` and registered C types their bodies. Each derived function
 is a core IR function added before inference, so the normal pipeline handles it.
-Generic instances are found from inference and closed over the instances nested
-in them.")
+A generic type gets one of each, which specialization makes at every instance it
+is used at.")
 
 (defmodule Derive
-  (private finish-indexing)
-  (hidden finish-indexing)
-  (doc finish-indexing "renumbers the call sites of `core`, unless `context`
-keeps expression ids.")
-  (defn finish-indexing [context core]
-    (if @(DeriveContext.preserve-expression-ids context)
-      core
-      (CoreIR.index-call-sites core)))
-
   (private contains-key?)
   (hidden contains-key?)
   (defn contains-key? [keys key]
@@ -39,103 +20,6 @@ keeps expression ids.")
           (set! found true)
           (set! i (Int.inc i))))
       found))
-
-  (private subst-lookup)
-  (hidden subst-lookup)
-  (defn subst-lookup [subst var]
-    (let-do [result (MonoType.Variable 0)
-             found false
-             i 0
-             n (Array.length subst)]
-      (while (and (Int.< i n) (not found))
-        (let [entry (Array.unsafe-nth subst i)]
-          (if (String.= (Pair.a entry) var)
-            (do (set! result (MonoType.copy (Pair.b entry))) (set! found true))
-            (set! i (Int.inc i)))))
-      (Result.Success result)))
-
-  (private core->mono)
-  (hidden core->mono)
-
-  (sig core->mono
-       (Fn [(Ref CoreType) (Ref (Array (Pair String MonoType)))] MonoType))
-
-  (doc core->mono "returns the field type `core-type` with the type variables in
-`subst` replaced by concrete types.")
-  (defn core->mono [core-type subst]
-    (Result.from-success
-      (CoreInstantiation.type-with core-type subst &subst-lookup)
-      (MonoType.Variable 0)))
-
-  (private managed-mono?)
-  (hidden managed-mono?)
-  (private managed-instance?)
-  (hidden managed-instance?)
-  (sig managed-mono?
-       (Fn
-         [(Ref MonoType)
-          (Ref (Array CoreConstructorDeclaration))
-          (Ref (Array String))]
-         Bool))
-  (sig managed-instance?
-       (Fn
-         [(Ref MonoType)
-          (Ref (Array CoreConstructorDeclaration))
-          (Ref (Array String))]
-         Bool))
-
-  (doc managed-mono? "checks whether the concrete type `mono` owns memory:
-strings, functions, arrays, types in `base-managed`, types with a deleter for
-all their instances, and generic instances with a managed field.")
-  (defn managed-mono? [mono constructors base-managed]
-    (match-ref mono
-      (MonoType.String) true
-      (MonoType.Function _ _) true
-      (MonoType.Named name args)
-        (cond
-          (contains-key? base-managed &(CAbi.type-key mono))
-          true
-          ;; a deleter declared once for every instance of a type — core's
-          ;; `(sig delete (Fn [(Box a)] ()))` — is keyed generically. Without
-          ;; this, `(Box Int)` owns a heap cell no field of it accounts for
-          ;; and nothing ever frees it. Only an application can carry one, and
-          ;; the key allocates, so plain names skip the question.
-          (and (Int.> (Array.length args) 0)
-               (contains-key? base-managed &(CAbi.generic-key mono)))
-          true
-          ;; builtin containers own heap storage at every instantiation but
-          ;; have no constructor declarations to classify through.
-          (or (String.= name "Array") (String.= name "StaticArray"))
-          true
-          (Int.> (Array.length args) 0)
-          (managed-instance? mono constructors base-managed)
-          false)
-      _ false))
-
-  (defn managed-instance? [mono constructors base-managed]
-    (match-ref mono
-      (MonoType.Named name _)
-        (let-do [found false
-                 n (Array.length constructors)]
-          (for [i 0 n]
-            (let [c (Array.unsafe-nth constructors i)]
-              (match-ref (Box.peek (CoreConstructorDeclaration.result c))
-                (CoreType.Named rname _)
-                  (when (String.= rname name)
-                    (let-do [subst (PatternTyping.instance-bindings
-                               (Box.peek (CoreConstructorDeclaration.result c))
-                               mono)
-                             fields (CoreConstructorDeclaration.arguments c)]
-                      (for [fi 0 (Array.length fields)]
-                        (when (managed-mono?
-                            &(core->mono (Box.peek (Array.unsafe-nth fields fi))
-                                         &subst)
-                            constructors
-                            base-managed)
-                          (set! found true)))))
-                _ ())))
-          found)
-      _ false))
 
   (doc core-type-key "returns the ABI key of a field or result type: for a
 string or a named type without arguments. Other types give `Nothing`.")
@@ -178,12 +62,10 @@ string or a named type without arguments. Other types give `Nothing`.")
   ; shallow copier. `Ptr` is an unmanaged raw pointer.
   (defn field-managed? [field-type managed]
     (match-ref field-type
-      ; Strings own storage even when a session delta omits Core's deleters.
       (CoreType.String)
       true
       ;; a function value may carry a heap-allocated closure environment, so a
-      ;; field holding one makes its type managed. `managed-mono?` applies the
-      ;; same rule on the per-instance path generic types take.
+      ;; field holding one makes its type managed
       (CoreType.Function _ _)
       true
       (CoreType.Named name arguments)
@@ -253,146 +135,9 @@ type variables are.")
                     (set! managed (Array.push-back managed rkey))
                     (set! changed true)))
               (Maybe.Nothing) ()))))
-      managed))
-
-  (doc derive-target-keys "returns the keys of the concrete types that need a
-derived deleter: they own memory through their fields and have no deleter of
-their own.")
-  (defn derive-target-keys [core]
-    (let-do [facts (OwnershipClassify.facts-from-module core)
-             owned (OwnershipTypeFacts.owned &facts)
-             managed (managed-keys core owned)
-             result (the (Array String) [])
-             constructors (CoreModule.constructors core)
-             n (Array.length constructors)]
-      (for [i 0 n]
-        (let [c (Array.unsafe-nth constructors i)]
-          (match (core-type-key (Box.peek (CoreConstructorDeclaration.result c)))
-            (Maybe.Just rkey)
-              (unless-do (or (contains-key? owned &rkey)
-                             (contains-key? &result &rkey))
-                (when (contains-key? &managed &rkey)
-                  (set! result (Array.push-back result rkey))))
-            (Maybe.Nothing) ())))
-      result))
-
-  (private record-declaration?)
-  (hidden record-declaration?)
-  ;; a record declares its members; a sum type carries its data in its
-  ;; constructors and declares none.
-  (defn record-declaration? [declarations name]
-    (let-do [found false
-             n (Array.length declarations)]
-      (for [i 0 n]
-        (let [declaration (Array.unsafe-nth declarations i)]
-          (when (and
-              (String.= (CoreTypeDeclaration.name declaration) name)
-              (Int.> (Array.length (CoreTypeDeclaration.members declaration)) 0))
-            (set! found true))))
-      found))
-
-  (doc sum-keys "returns the keys of the types that `copies` derives a `copy`
-for besides the managed ones: types with more than one constructor, and concrete
-unmanaged types with one constructor and no fields that are not records.")
-  (defn sum-keys [core managed]
-    (let-do [constructors (CoreModule.constructors core)
-             declarations (CoreModule.type-declarations core)
-             result (the (Array String) [])
-             n (Array.length constructors)]
-      (for [i 0 n]
-        (let [c (Array.unsafe-nth constructors i)]
-          (match-ref (Box.peek (CoreConstructorDeclaration.result c))
-            (CoreType.Named name arguments)
-              (match (core-base-type-key
-                  (Box.peek (CoreConstructorDeclaration.result c)))
-                (Maybe.Just rkey)
-                  (unless (contains-key? &result &rkey)
-                    (when (or
-                        (Int.> @(CoreConstructorDeclaration.tag c) 0)
-                        (and (Int.= 0 (Array.length arguments))
-                             (and
-                               (not (record-declaration? declarations name))
-                               (not (contains-key? managed &rkey)))))
-                      (set! result (Array.push-back result rkey))))
-                (Maybe.Nothing) ())
-            _ ())))
-      result)))
+      managed)))
 
 (defmodule Derive
-  (private next-id!)
-  (hidden next-id!)
-  (defn next-id! [cell]
-    (let-do [value @(Array.unsafe-nth cell 0)]
-      (Array.aset! cell 0 (Int.inc value))
-      value))
-
-  (private deftype-name)
-  (hidden deftype-name)
-  (defn deftype-name [constructors key]
-    (let-do [result (String.copy "")
-             n (Array.length constructors)]
-      (for [i 0 n]
-        (match-ref (Box.peek
-            (CoreConstructorDeclaration.result (Array.unsafe-nth constructors i)))
-          (CoreType.Named name arguments)
-            (when (String.=
-                &(CAbi.type-key &(MonoType.Named (String.copy name) []))
-                key)
-              (set! result (String.copy name)))
-          _ ()))
-      result))
-
-  (private constructor-of?)
-  (hidden constructor-of?)
-  (defn constructor-of? [constructor key]
-    (match (core-base-type-key
-        (Box.peek (CoreConstructorDeclaration.result constructor)))
-      (Maybe.Just candidate) (String.= &candidate key)
-      (Maybe.Nothing) false))
-
-  (private function-named?)
-  (hidden function-named?)
-  (defn function-named? [functions name]
-    (let-do [found false
-             n (Array.length functions)]
-      (for [i 0 n]
-        (when (String.=
-            (CoreRef.name
-              (CoreFunction.reference (Array.unsafe-nth functions i)))
-            name)
-          (set! found true)))
-      found))
-
-  (private generic-delete-keys)
-  (hidden generic-delete-keys)
-  (doc generic-delete-keys "returns the base keys of the generic types that get
-a derived deleter: those without a `<type>.delete` and without a deleter
-declared for all their instances, in `owned`.")
-  (defn generic-delete-keys [core owned]
-    (let-do [result (the (Array String) [])
-             constructors (CoreModule.constructors core)]
-      (for [i 0 (Array.length constructors)]
-        (let [declared (Box.peek
-                (CoreConstructorDeclaration.result (Array.unsafe-nth constructors
-                                                                     i)))]
-          (match-ref declared
-            (CoreType.Named name arguments)
-              (when (Int.> (Array.length arguments) 0)
-                (match (core-base-type-key declared)
-                  (Maybe.Just key)
-                    (unless (or (contains-key? &result &key)
-                                (or
-                                  (contains-key? owned
-                                                 &(core-generic-key name
-                                                                    (Array.length arguments)))
-                                  (function-named? (CoreModule.functions core)
-                                                   &(String.concat &[(String.copy name)
-                                                                     @".delete"]))))
-                      (set! result (Array.push-back result key)))
-                  (Maybe.Nothing) ()))
-            _ ())))
-      result))
-
   (private generic-delete-branch)
   (hidden generic-delete-branch)
   (doc generic-delete-branch "returns a match branch of the `delete` of a
@@ -415,7 +160,7 @@ specialization.")
 
   (private delete-branch)
   (hidden delete-branch)
-  (defn delete-branch [constructor managed delete-ref cell]
+  (defn delete-branch [constructor managed delete-ref]
     (let-do [fields (CoreConstructorDeclaration.arguments constructor)
              nf (Array.length fields)
              patterns (the (Array (Box CorePattern)) [])
@@ -425,7 +170,7 @@ specialization.")
         ;; unmanaged fields have nothing to delete: an `Ignore` slot instead
         ;; of an unused binding keeps the emitted C warning-free.
         (if (field-managed? (Box.peek (Array.unsafe-nth fields fi)) managed)
-          (let-do [fref (CoreRef.init (next-id! cell)
+          (let-do [fref (CoreRef.init (CoreIR.fresh-id!)
                                       (String.concat &[@"field" (Int.str fi)])
                                       false)]
             (set! patterns
@@ -452,476 +197,9 @@ specialization.")
         (Box.init
           (if (Int.= 0 (Array.length &body-exprs))
             (CoreExpr.UnitLit -1)
-            (CoreExpr.Do -1 body-exprs))))))
-
-  (doc deletes "returns `core` with a derived `delete` for every concrete type
-that owns memory through its fields and has no deleter of its own, and one for
-every generic type without one. The first kind matches over the constructors and
-deletes every managed field. The second kind has no signature and deletes what
-the instance it is specialized for owns, so an instance needs no deleter of its
-own.")
-  (defn deletes [context core]
-    (let-do [targets (derive-target-keys core)
-             facts (OwnershipClassify.facts-from-module core)
-             managed (managed-keys core (OwnershipTypeFacts.owned &facts))
-             constructors (CoreModule.constructors core)
-             new-functions (Array.copy (CoreModule.functions core))
-             new-impls (Array.copy (CoreModule.implementations core))
-             new-signatures (Array.copy (CoreModule.signatures core))
-             delete-ref (PrimitiveRegistry.delete-reference)
-             cell (the (Array Int)
-                       [(Int.inc (CoreIR.max-declared-global-id core))])]
-      (for [t 0 (Array.length &targets)]
-        (let-do [tkey (Array.unsafe-nth &targets t)
-                 type-name (deftype-name constructors tkey)
-                 fn-ref (CoreRef.init (next-id! &cell)
-                                      (String.concat &[(String.copy &type-name)
-                                                       @".delete"])
-                                      true)
-                 param-ref (CoreRef.init (next-id! &cell) @"x" false)
-                 branches (the (Array CoreMatchBranch) [])
-                 cn (Array.length constructors)]
-          (for [ci 0 cn]
-            (let [c (Array.unsafe-nth constructors ci)]
-              (when (constructor-of? c tkey)
-                (set! branches
-                      (Array.push-back branches
-                                       (delete-branch c
-                                                      &managed
-                                                      &delete-ref
-                                                      &cell))))))
-          (set! new-functions
-                (Array.push-back new-functions
-                                 (CoreFunction.init (CoreRef.copy &fn-ref)
-                                                    [(CoreRef.copy &param-ref)]
-                                                    (Box.init
-                                                      (CoreExpr.Match -1
-                                                                      false
-                                                                      (Box.init
-                                                                        (CoreExpr.Reference -1
-                                                                                            (CoreRef.copy &param-ref)))
-                                                                      branches)))))
-          (set! new-impls
-                (Array.push-back new-impls
-                                 (CoreImplementation.init (CoreRef.copy &delete-ref)
-                                                          (CoreRef.copy &fn-ref))))
-          (set! new-signatures
-                (Array.push-back new-signatures
-                                 (CoreSignature.init (CoreRef.copy &fn-ref)
-                                                     (Box.init
-                                                       (CoreType.Function
-                                                         [(Box.init
-                                                            (CoreType.Named (String.copy &type-name)
-                                                                            []))]
-                                                         (Box.init (CoreType.Unit)))))))))
-      (let [generic (generic-delete-keys core (OwnershipTypeFacts.owned &facts))]
-        (for [t 0 (Array.length &generic)]
-          (let-do [tkey (Array.unsafe-nth &generic t)
-                   fn-ref (CoreRef.init (next-id! &cell)
-                                        (String.concat
-                                          &[(deftype-name constructors tkey)
-                                            @".delete"])
-                                        true)
-                   param-ref (CoreRef.init (next-id! &cell) @"x" false)
-                   branches (the (Array CoreMatchBranch) [])]
-            (for [ci 0 (Array.length constructors)]
-              (let [c (Array.unsafe-nth constructors ci)]
-                (when (constructor-of? c tkey)
-                  (set! branches
-                        (Array.push-back branches (generic-delete-branch c))))))
-            (set! new-functions
-                  (Array.push-back new-functions
-                                   (CoreFunction.init (CoreRef.copy &fn-ref)
-                                                      [(CoreRef.copy &param-ref)]
-                                                      (Box.init
-                                                        (CoreExpr.Match -1
-                                                                        false
-                                                                        (Box.init
-                                                                          (CoreExpr.Reference -1
-                                                                                              (CoreRef.copy &param-ref)))
-                                                                        branches)))))
-            (set! new-impls
-                  (Array.push-back new-impls
-                                   (CoreImplementation.init (CoreRef.copy &delete-ref)
-                                                            (CoreRef.copy &fn-ref)))))))
-      (finish-indexing context
-                       (CoreModule.init new-functions
-                                        @(CoreModule.values core)
-                                        @(CoreModule.builtins core)
-                                        @(CoreModule.builtin-sources core)
-                                        new-signatures
-                                        @(CoreModule.type-declarations core)
-                                        @(CoreModule.constructors core)
-                                        @(CoreModule.recursive-types core)
-                                        @(CoreModule.interfaces core)
-                                        new-impls
-                                        @(CoreModule.overloads core)
-                                        @(CoreModule.system-includes core)
-                                        @(CoreModule.expressions core))))))
+            (CoreExpr.Do -1 body-exprs)))))))
 
 (defmodule Derive
-  (private mono->core)
-  (hidden mono->core)
-  (private map-mono->core)
-  (hidden map-mono->core)
-  (sig mono->core (Fn [(Ref MonoType)] CoreType))
-  (sig map-mono->core (Fn [(Ref (Array (Box MonoType)))] (Array (Box CoreType))))
-  (defn map-mono->core [args]
-    (let-do [result (the (Array (Box CoreType)) [])
-             n (Array.length args)]
-      (for [i 0 n]
-        (set! result
-              (Array.push-back result
-                               (Box.init
-                                 (mono->core (Box.peek (Array.unsafe-nth args i)))))))
-      result))
-
-  (doc mono->core "returns `mono` as a core type, for the signatures of
-per-instance functions. Every type variable becomes `a`.")
-  (defn mono->core [mono]
-    (match-ref mono
-      (MonoType.Integer) (CoreType.Integer)
-      (MonoType.String) (CoreType.String)
-      (MonoType.Boolean) (CoreType.Boolean)
-      (MonoType.Unit) (CoreType.Unit)
-      (MonoType.Named n args)
-        (CoreType.Named (String.copy n) (map-mono->core args))
-      (MonoType.Reference inner _)
-        (CoreType.Reference (Box.init (mono->core (Box.peek inner)))
-                            (CoreLifetime.Static))
-      (MonoType.Function args ret)
-        (CoreType.Function (map-mono->core args)
-                           (Box.init (mono->core (Box.peek ret))))
-      (MonoType.Variable _) (CoreType.Variable (String.copy "a"))))
-
-  (private generic-instance?)
-  (hidden generic-instance?)
-  (defn generic-instance? [mono]
-    (match-ref mono
-      (MonoType.Named _ args) (Int.> (Array.length args) 0)
-      _ false))
-
-  (private instance-listed?)
-  (hidden instance-listed?)
-  (defn instance-listed? [instances mono]
-    (let-do [found false
-             key (CAbi.type-key mono)
-             n (Array.length instances)]
-      (for [i 0 n]
-        (when (String.= &(CAbi.type-key (Array.unsafe-nth instances i)) &key)
-          (set! found true)))
-      found))
-
-  (private constructors-declared?)
-  (hidden constructors-declared?)
-  (defn constructors-declared? [constructors name]
-    (let-do [found false
-             n (Array.length constructors)]
-      (for [i 0 n]
-        (match-ref (Box.peek
-            (CoreConstructorDeclaration.result (Array.unsafe-nth constructors i)))
-          (CoreType.Named rname _)
-            (when (String.= rname name) (set! found true))
-          _ ()))
-      found))
-
-  (private declared-type-names)
-  (hidden declared-type-names)
-  (doc declared-type-names "returns the names of the types that `constructors`
-declare.")
-  (defn declared-type-names [constructors]
-    (let-do [names (the (Set String) (Set.create))]
-      (for [i 0 (Array.length constructors)]
-        (match-ref (Box.peek
-            (CoreConstructorDeclaration.result (Array.unsafe-nth constructors i)))
-          (CoreType.Named name _) (Set.put! &names name)
-          _ ()))
-      names))
-
-  (private extract-instances!)
-  (hidden extract-instances!)
-  (sig extract-instances!
-       (Fn
-         [(Ref MonoType)
-          (Ref (Array CoreConstructorDeclaration))
-          (Ref (Set String))
-          (Ref (Array String))
-          (Ref (Set String))
-          (Ref (Array MonoType))]
-         ()))
-  (defn extract-instances! [type constructors declared base-managed keys acc]
-    (match-ref type
-      (MonoType.Named name args)
-        (do
-          ; only declared types are derived: Array and StaticArray have no
-          ; constructors and use template copy and delete
-          ;; `keys` holds every instance already classified, managed or
-          ;; not: whether one is managed depends only on the type
-          (when (and (Int.> (Array.length args) 0) (Set.contains? declared name))
-            (let [key (CAbi.type-key type)]
-              (unless-do (Set.contains? keys &key)
-                (Set.put! keys &key)
-                (when (managed-mono? type constructors base-managed)
-                  (Array.push-back! acc (MonoType.copy type))))))
-          (for [i 0 (Array.length args)]
-            (extract-instances! (Box.peek (Array.unsafe-nth args i))
-                                constructors
-                                declared
-                                base-managed
-                                keys
-                                acc)))
-      (MonoType.Reference inner _)
-        (extract-instances! (Box.peek inner)
-                            constructors
-                            declared
-                            base-managed
-                            keys
-                            acc)
-      (MonoType.Function args ret)
-        (do
-          (for [i 0 (Array.length args)]
-            (extract-instances! (Box.peek (Array.unsafe-nth args i))
-                                constructors
-                                declared
-                                base-managed
-                                keys
-                                acc))
-          (extract-instances! (Box.peek ret)
-                              constructors
-                              declared
-                              base-managed
-                              keys
-                              acc))
-      _ ()))
-
-  (doc discover "returns the concrete instances of managed generic types that
-the program uses, read from the inferred node types. It runs before the derived
-functions those instances need exist.")
-  (defn discover [inferred constructors base-managed]
-    (let-do [instances (the (Array MonoType) [])
-             keys (the (Set String) (Set.create))
-             declared (declared-type-names constructors)
-             node-types (InferredModule.node-types inferred)
-             solver (Type.solver-from-substitution (InferredModule.substitution inferred))]
-      (for [i 0 (Array.length node-types)]
-        (extract-instances!
-          &(Type.solver-apply &solver
-                              (Box.peek
-                                (InferredNodeType.type (Array.unsafe-nth node-types
-                                                                         i))))
-          constructors
-          &declared
-          base-managed
-          &keys
-          &instances))
-      instances))
-
-  (private extract-any-instances!)
-  (hidden extract-any-instances!)
-  (sig extract-any-instances!
-       (Fn
-         [(Ref MonoType)
-          (Ref (Set String))
-          (Ref (Set String))
-          (Ref (Array MonoType))]
-         ()))
-  (defn extract-any-instances! [type declared keys acc]
-    (match-ref type
-      (MonoType.Named name args)
-        (do
-          (when (and (Int.> (Array.length args) 0) (Set.contains? declared name))
-            (let [key (CAbi.type-key type)]
-              (unless-do (Set.contains? keys &key)
-                (Set.put! keys &key)
-                (Array.push-back! acc (MonoType.copy type)))))
-          (for [i 0 (Array.length args)]
-            (extract-any-instances! (Box.peek (Array.unsafe-nth args i))
-                                    declared
-                                    keys
-                                    acc)))
-      (MonoType.Reference inner _)
-        (extract-any-instances! (Box.peek inner) declared keys acc)
-      (MonoType.Function args ret)
-        (do
-          (for [i 0 (Array.length args)]
-            (extract-any-instances! (Box.peek (Array.unsafe-nth args i))
-                                    declared
-                                    keys
-                                    acc))
-          (extract-any-instances! (Box.peek ret) declared keys acc))
-      _ ()))
-
-  (doc discover-any "returns every concrete instance of a generic type that the
-program uses, managed or not, for `str`.")
-  (private discover-any)
-  (hidden discover-any)
-  (defn discover-any [inferred constructors]
-    (let-do [instances (the (Array MonoType) [])
-             keys (the (Set String) (Set.create))
-             declared (declared-type-names constructors)
-             node-types (InferredModule.node-types inferred)
-             solver (Type.solver-from-substitution (InferredModule.substitution inferred))]
-      (for [i 0 (Array.length node-types)]
-        (extract-any-instances!
-          &(Type.solver-apply &solver
-                              (Box.peek
-                                (InferredNodeType.type (Array.unsafe-nth node-types
-                                                                         i))))
-          &declared
-          &keys
-          &instances))
-      instances))
-
-  (private constructor-base-is?)
-  (hidden constructor-base-is?)
-  (defn constructor-base-is? [constructor base-name]
-    (match-ref (Box.peek (CoreConstructorDeclaration.result constructor))
-      (CoreType.Named rname _) (String.= rname base-name)
-      _ false))
-
-  (private queue-instances!)
-  (hidden queue-instances!)
-  (sig queue-instances!
-       (Fn
-         [(Ref MonoType)
-          (Ref (Array CoreConstructorDeclaration))
-          (Ref (Array String))
-          (Ref (Array MonoType))]
-         ()))
-  (doc queue-instances! "adds to the worklist each managed generic instance that
-`type` holds, nested ones included, such as the element of `(Array (Bucket
-String Int))`. Function types are not searched.")
-  (defn queue-instances! [type constructors base-managed acc]
-    (match-ref type
-      (MonoType.Named _ arguments)
-        (do
-          ;; only what owns memory: an instance that owns nothing —
-          ;; `(Pair Bool Double)` — needs no copier of its own
-          (when (and
-              (managed-mono? type constructors base-managed)
-              (and (generic-instance? type) (not (instance-listed? acc type))))
-            (Array.push-back! acc (MonoType.copy type)))
-          (for [i 0 (Array.length arguments)]
-            (queue-instances!
-              (Box.peek (Array.unsafe-nth arguments i))
-              constructors
-              base-managed
-              acc)))
-      (MonoType.Reference inner _)
-        (queue-instances! (Box.peek inner) constructors base-managed acc)
-      _ ()))
-
-  (private field-instances)
-  (hidden field-instances)
-  (doc field-instances "returns the managed generic instances that the managed
-fields of the generic instance `inst` hold, nested ones included.")
-  (defn field-instances [inst constructors base-managed]
-    (let-do [result (the (Array MonoType) [])]
-      (match-ref inst
-        (MonoType.Named base-name _)
-          (for [i 0 (Array.length constructors)]
-            (let [constructor (Array.unsafe-nth constructors i)]
-              (when (constructor-base-is? constructor base-name)
-                (let [subst (PatternTyping.instance-bindings
-                        (Box.peek
-                          (CoreConstructorDeclaration.result constructor))
-                        inst)
-                      fields (CoreConstructorDeclaration.arguments constructor)]
-                  (for [j 0 (Array.length fields)]
-                    (let [field (core->mono (Box.peek (Array.unsafe-nth fields j))
-                                            &subst)]
-                      (when (managed-mono? &field constructors base-managed)
-                        (queue-instances! &field
-                                          constructors
-                                          base-managed
-                                          &result))))))))
-        _ ())
-      result))
-
-  (private generic-copy-branch)
-  (hidden generic-copy-branch)
-  (doc generic-copy-branch "returns a match branch of a per-instance `copy`: it
-binds every field by reference and builds a new value, copying managed fields
-and blitting the rest. Managed generic fields are added to the worklist.")
-  (defn generic-copy-branch [constructor
-                             inst
-                             constructors
-                             base-managed
-                             copy-ref
-                             deref-ref
-                             cell
-                             new-insts]
-    (let-do [subst (PatternTyping.instance-bindings
-               (Box.peek (CoreConstructorDeclaration.result constructor))
-               inst)
-             fields (CoreConstructorDeclaration.arguments constructor)
-             nf (Array.length fields)
-             patterns (the (Array (Box CorePattern)) [])
-             bindings (the (Array CoreRef) [])
-             args (the (Array (Box CoreExpr)) [])]
-      (for [fi 0 nf]
-        (let-do [fref (CoreRef.init (next-id! cell)
-                                    (String.concat &[@"field" (Int.str fi)])
-                                    false)
-                 field-mono (core->mono (Box.peek (Array.unsafe-nth fields fi))
-                                        &subst)
-                 managed (managed-mono? &field-mono constructors base-managed)]
-          (set! patterns
-                (Array.push-back patterns
-                                 (Box.init (CorePattern.Bind (CoreRef.copy &fref)))))
-          (set! bindings (Array.push-back bindings (CoreRef.copy &fref)))
-          (set! args
-                (Array.push-back args
-                                 (Box.init
-                                   (CoreExpr.Call -1
-                                                  (Box.init
-                                                    (CoreExpr.Reference -1
-                                                                        (if managed
-                                                                          (CoreRef.copy copy-ref)
-                                                                          (CoreRef.copy deref-ref))))
-                                                  [(Box.init
-                                                     (CoreExpr.Reference -1
-                                                                         (CoreRef.copy &fref)))]))))
-          (when (and managed
-                     (and (generic-instance? &field-mono)
-                          (not (instance-listed? new-insts &field-mono))))
-            (Array.push-back! new-insts (MonoType.copy &field-mono)))))
-      (CoreMatchBranch.init
-        (CorePattern.Constructor
-          (CoreRef.copy (CoreConstructorDeclaration.reference constructor))
-          patterns)
-        bindings
-        (Box.init
-          (CoreExpr.Call -1
-                         (Box.init
-                           (CoreExpr.Reference -1
-                                               (CoreRef.copy
-                                                 (CoreConstructorDeclaration.reference constructor))))
-                         args)))))
-
-  (private builtin-ref-by-name)
-  (hidden builtin-ref-by-name)
-  (defn builtin-ref-by-name [builtins name]
-    (let-do [result (the (Maybe CoreRef) (Maybe.Nothing))
-             n (Array.length builtins)]
-      (for [i 0 n]
-        (let [reference (CoreBuiltin.reference (Array.unsafe-nth builtins i))]
-          (when (String.= (CoreRef.name reference) name)
-            (set! result (Maybe.Just (CoreRef.copy reference))))))
-      result))
-
-  (private builtins-except)
-  (hidden builtins-except)
-  (defn builtins-except [builtins names]
-    (let-do [result (the (Array CoreBuiltin) [])
-             n (Array.length builtins)]
-      (for [i 0 n]
-        (let [builtin (Array.unsafe-nth builtins i)]
-          (unless (contains-key? names
-                                 (CoreRef.name (CoreBuiltin.reference builtin)))
-            (Array.push-back! &result (CoreBuiltin.copy builtin)))))
-      result))
-
   (private implementation-exists?)
   (hidden implementation-exists?)
   (defn implementation-exists? [implementations interface implementation]
@@ -938,527 +216,6 @@ and blitting the rest. Managed generic fields are added to the worklist.")
             (set! found true))))
       found))
 
-  (private instance-copier!)
-  (hidden instance-copier!)
-  (doc instance-copier! "adds the `copy` of the managed generic instance `inst`,
-with its implementation and a signature for the instance, and returns the
-generic instances its managed fields hold.")
-  (defn instance-copier! [inst
-                          constructors
-                          base-managed
-                          copy-ref
-                          deref-ref
-                          cell
-                          functions
-                          impls
-                          sigs
-                          builtins
-                          removed]
-    (match-ref inst
-      (MonoType.Named base-name _)
-        (let-do [fn-name (String.concat &[(String.copy base-name) @".copy"])
-                 builtin (if (contains-key? removed &fn-name)
-                   (the (Maybe CoreRef) (Maybe.Nothing))
-                   (builtin-ref-by-name builtins &fn-name))
-                 fn-ref (match-ref &builtin
-                   (Maybe.Just reference) (CoreRef.copy reference)
-                   (Maybe.Nothing)
-                     (CoreRef.init (next-id! cell) (String.copy &fn-name) true))
-                 param-ref (CoreRef.init (next-id! cell) @"ref" false)
-                 branches (the (Array CoreMatchBranch) [])
-                 new-insts (the (Array MonoType) [])
-                 cn (Array.length constructors)]
-          (for [ci 0 cn]
-            (let [c (Array.unsafe-nth constructors ci)]
-              (when (constructor-base-is? c base-name)
-                (set! branches
-                      (Array.push-back branches
-                                       (generic-copy-branch c
-                                                            inst
-                                                            constructors
-                                                            base-managed
-                                                            copy-ref
-                                                            deref-ref
-                                                            cell
-                                                            &new-insts))))))
-          (Array.push-back! functions
-                            (CoreFunction.init (CoreRef.copy &fn-ref)
-                                               [(CoreRef.copy &param-ref)]
-                                               (Box.init
-                                                 (CoreExpr.Match -1
-                                                                 true
-                                                                 (Box.init
-                                                                   (CoreExpr.Annotation -1
-                                                                                        (Box.init
-                                                                                          (CoreExpr.Reference -1
-                                                                                                              (CoreRef.copy &param-ref)))
-                                                                                        (Box.init
-                                                                                          (CoreType.Reference (Box.init (mono->core inst))
-                                                                                                              (CoreLifetime.Inferred 0)))))
-                                                                 branches))))
-          (match-ref &builtin
-            (Maybe.Just _) (Array.push-back! removed (String.copy &fn-name))
-            (Maybe.Nothing) ())
-          (unless (implementation-exists? impls copy-ref &fn-ref)
-            (Array.push-back! impls
-                              (CoreImplementation.init (CoreRef.copy copy-ref)
-                                                       (CoreRef.copy &fn-ref))))
-          ;; Unlike the generic source-level fallback, this function is a
-          ;; single concrete instance. Pinning its scheme keeps inference and
-          ;; specialization on the same reference; without it a call can be
-          ;; assigned the concrete `Maybe.copy` symbol while the generated body
-          ;; remains polymorphic and is never emitted.
-          (Array.push-back! sigs
-                            (CoreSignature.init (CoreRef.copy &fn-ref)
-                                                (Box.init
-                                                  (CoreType.Function
-                                                    [(Box.init
-                                                       (CoreType.Reference (Box.init (mono->core inst))
-                                                                           (CoreLifetime.Inferred 0)))]
-                                                    (Box.init (mono->core inst))))))
-          new-insts)
-      _ (the (Array MonoType) [])))
-
-  (private value-str-convention?)
-  (hidden value-str-convention?)
-  ;; whether `str` for this concrete type takes its argument by value
-  ;; (primitives and register-backed numerics) rather than by reference.
-  (defn value-str-convention? [mono]
-    (match-ref mono
-      (MonoType.Integer) true
-      (MonoType.Boolean) true
-      (MonoType.Named name args)
-        (and (Int.= 0 (Array.length args))
-             (contains-key?
-               &[@"Int"
-                 @"Long"
-                 @"Bool"
-                 @"Float"
-                 @"Double"
-                 @"Byte"
-                 @"Char"
-                 @"Int8"
-                 @"Int16"
-                 @"Int32"
-                 @"Int64"
-                 @"Uint8"
-                 @"Uint16"
-                 @"Uint32"
-                 @"Uint64"]
-               name))
-      _ false))
-
-  (private constructor-local-name)
-  (hidden constructor-local-name)
-  (defn constructor-local-name [name]
-    (let [segments (String.split-by name &[\.])]
-      @(Array.unsafe-nth &segments (Int.dec (Array.length &segments)))))
-
-  (private instance-str-branch)
-  (hidden instance-str-branch)
-  (doc instance-str-branch "returns a match branch of a per-instance `str`:
-`(Ctor field..)`, with each field rendered through `prn`. Generic fields are
-added to the worklist.")
-  (defn instance-str-branch [constructor
-                             inst
-                             cell
-                             -str-ref
-                             deref-ref
-                             copy-ref
-                             ref-ref
-                             concat-ref
-                             new-insts]
-    (let-do [subst (PatternTyping.instance-bindings
-               (Box.peek (CoreConstructorDeclaration.result constructor))
-               inst)
-             fields (CoreConstructorDeclaration.arguments constructor)
-             nf (Array.length fields)
-             patterns (the (Array (Box CorePattern)) [])
-             bindings (the (Array CoreRef) [])
-             parts (the (Array (Box CoreExpr)) [])
-             ;; a record's constructor is `Type.init`, displayed as the type
-             ;; name; a sum's constructor keeps its own (local) name.
-             ctor-name (CoreRef.name
-               (CoreConstructorDeclaration.reference constructor))
-             local-name (if (String.ends-with? ctor-name ".init")
-               (match-ref (Box.peek
-                   (CoreConstructorDeclaration.result constructor))
-                 (CoreType.Named name _) (String.copy name)
-                 _ (constructor-local-name ctor-name))
-               (constructor-local-name ctor-name))]
-      (Array.push-back! &parts
-                        (Box.init
-                          (CoreExpr.Call -1
-                                         (Box.init
-                                           (CoreExpr.Reference -1
-                                                               (CoreRef.copy copy-ref)))
-                                         [(Box.init
-                                            (CoreExpr.StringLit -1
-                                                                (String.concat &[@"("
-                                                                                 (String.copy &local-name)])))])))
-      (for [fi 0 nf]
-        (let-do [fref (CoreRef.init (next-id! cell)
-                                    (String.concat &[@"field" (Int.str fi)])
-                                    false)
-                 field-mono (core->mono (Box.peek (Array.unsafe-nth fields fi))
-                                        &subst)]
-          (Array.push-back! &patterns
-                            (Box.init (CorePattern.Bind (CoreRef.copy &fref))))
-          (Array.push-back! &bindings (CoreRef.copy &fref))
-          (Array.push-back! &parts
-                            (Box.init
-                              (CoreExpr.Call -1
-                                             (Box.init
-                                               (CoreExpr.Reference -1
-                                                                   (CoreRef.copy copy-ref)))
-                                             [(Box.init (CoreExpr.StringLit -1
-                                                                            @" "))])))
-          (Array.push-back! &parts
-                            (Box.init
-                              (CoreExpr.Call -1
-                                             (Box.init
-                                               (CoreExpr.Reference -1
-                                                                   ;; the reference renders members through `prn`
-                                                                   ;; (StructUtils.memberPrn), so String fields
-                                                                   ;; show as @"..." literals.
-                                                                   (PrimitiveRegistry.reference 2
-                                                                                                "prn")))
-                                             [(Box.init
-                                                (if (value-str-convention? &field-mono)
-                                                  (CoreExpr.Call -1
-                                                                 (Box.init
-                                                                   (CoreExpr.Reference -1
-                                                                                       (CoreRef.copy deref-ref)))
-                                                                 [(Box.init
-                                                                    (CoreExpr.Reference -1
-                                                                                        (CoreRef.copy &fref)))])
-                                                  (CoreExpr.Reference -1
-                                                                      (CoreRef.copy &fref))))])))
-          (when (and (generic-instance? &field-mono)
-                     (not (instance-listed? new-insts &field-mono)))
-            (Array.push-back! new-insts (MonoType.copy &field-mono)))))
-      (Array.push-back! &parts
-                        (Box.init
-                          (CoreExpr.Call -1
-                                         (Box.init
-                                           (CoreExpr.Reference -1
-                                                               (CoreRef.copy copy-ref)))
-                                         [(Box.init (CoreExpr.StringLit -1 @")"))])))
-      (CoreMatchBranch.init
-        (CorePattern.Constructor
-          (CoreRef.copy (CoreConstructorDeclaration.reference constructor))
-          patterns)
-        bindings
-        (Box.init
-          (CoreExpr.Call -1
-                         (Box.init
-                           (CoreExpr.Reference -1 (CoreRef.copy concat-ref)))
-                         [(Box.init
-                            (CoreExpr.Call -1
-                                           (Box.init
-                                             (CoreExpr.Reference -1
-                                                                 (CoreRef.copy ref-ref)))
-                                           [(Box.init (CoreExpr.ArrayLit -1
-                                                                         parts))]))])))))
-
-  (private instance-strfn!)
-  (hidden instance-strfn!)
-  (doc instance-strfn! "adds the `str` of the generic instance `instance`, and
-registers it as the `str` and `prn` implementations the user did not write. It
-returns the generic instances nested in its fields.")
-  (defn instance-strfn! [context
-                         inst
-                         constructors
-                         cell
-                         functions
-                         impls
-                         concat-ref
-                         derive-str?
-                         derive-prn?]
-    (let-do [str-ref (PrimitiveRegistry.reference 1 "str")
-             deref-ref (PrimitiveRegistry.reference 6 "deref")
-             copy-ref (PrimitiveRegistry.reference 0 "copy")
-             ref-ref (PrimitiveRegistry.reference 5 "ref")
-             new-insts (the (Array MonoType) [])]
-      (match-ref inst
-        (MonoType.Named base-name _)
-          (let-do [fn-ref (CoreRef.init (next-id! cell)
-                                        (String.concat
-                                          &[(String.copy base-name)
-                                            (if derive-str? @".str" @".prn")])
-                                        true)
-                   ;; a per-instance str is derived, not user-written: record
-                   ;; it so later instances of the same base are still derived.
-                   _ignored-provenance (Array.push-back! (DeriveContext.fallback-str-ids context)
-                                                         @(CoreRef.id &fn-ref))
-                   param-ref (CoreRef.init (next-id! cell) @"self" false)
-                   branches (the (Array CoreMatchBranch) [])
-                   cn (Array.length constructors)]
-            (for [ci 0 cn]
-              (let [c (Array.unsafe-nth constructors ci)]
-                (when (constructor-base-is? c base-name)
-                  (set! branches
-                        (Array.push-back branches
-                                         (instance-str-branch c
-                                                              inst
-                                                              cell
-                                                              &str-ref
-                                                              &deref-ref
-                                                              &copy-ref
-                                                              &ref-ref
-                                                              concat-ref
-                                                              &new-insts))))))
-            (Array.push-back! functions
-                              (CoreFunction.init (CoreRef.copy &fn-ref)
-                                                 [(CoreRef.copy &param-ref)]
-                                                 (Box.init
-                                                   (CoreExpr.Match -1
-                                                                   true
-                                                                   (Box.init
-                                                                     (CoreExpr.Annotation -1
-                                                                                          (Box.init
-                                                                                            (CoreExpr.Reference -1
-                                                                                                                (CoreRef.copy &param-ref)))
-                                                                                          (Box.init
-                                                                                            (CoreType.Reference (Box.init (mono->core inst))
-                                                                                                                (CoreLifetime.Inferred 0)))))
-                                                                   branches))))
-            (when derive-str?
-              (Array.push-back! impls
-                                (CoreImplementation.init (CoreRef.copy &str-ref)
-                                                         (CoreRef.copy &fn-ref))))
-            ;; the reference derives both a `str` and a `prn` binder per deftype
-            ;; (Deftype.binderForStrOrPrn), with identical bodies for non-strings,
-            ;; and a user-written one replaces only its own.
-            (when derive-prn?
-              (Array.push-back! impls
-                                (CoreImplementation.init (PrimitiveRegistry.reference 2
-                                                                                      "prn")
-                                                         (CoreRef.copy &fn-ref)))))
-        _ ())
-      new-insts))
-
-  (private fallback-str-id?)
-  (hidden fallback-str-id?)
-  (defn fallback-str-id? [context id]
-    (let-do [found false]
-      (for [i 0 (Array.length (DeriveContext.fallback-str-ids context))]
-        (when (Int.=
-            @(Array.unsafe-nth (DeriveContext.fallback-str-ids context) i)
-            id)
-          (set! found true)))
-      found))
-
-  (private user-member-defined?)
-  (hidden user-member-defined?)
-  ;; a `<T>.str` or `<T>.prn` that is NOT one of the recorded derived ones is
-  ;; user-written (or accessor-adopted): instance derivation must not
-  ;; override it.
-  (defn user-member-defined? [context functions base-name member]
-    (let-do [found false
-             target (String.concat &[(String.copy base-name) @"." @member])]
-      (for [i 0 (Array.length functions)]
-        (let [reference (CoreFunction.reference (Array.unsafe-nth functions i))]
-          (when (and
-              (String.= (CoreRef.name reference) &target)
-              (not (fallback-str-id? context @(CoreRef.id reference))))
-            (set! found true))))
-      found))
-
-  (private derive-instance-strs)
-  (hidden derive-instance-strs)
-  (doc derive-instance-strs "returns `core` with a `str` for every concrete
-generic instance the program uses, as the reference derives `str` per instance.
-Types with a `str` of their own keep it. Without `String.concat`, it returns
-`core` unchanged.")
-  (defn derive-instance-strs [context core inferred]
-    (let-do [functions (Array.copy (CoreModule.functions core))
-             impls (Array.copy (CoreModule.implementations core))
-             constructors (CoreModule.constructors core)
-             concat-found (the (Maybe CoreRef) (Maybe.Nothing))]
-      (for [i 0 (Array.length &functions)]
-        (let [reference (CoreFunction.reference (Array.unsafe-nth &functions i))]
-          (when (String.= (CoreRef.name reference) "String.concat")
-            (set! concat-found (Maybe.Just (CoreRef.copy reference))))))
-      (match concat-found
-        (Maybe.Nothing) @core
-        (Maybe.Just concat-ref)
-          (let-do [pending (discover-any inferred constructors)
-                   done (the (Array String) [])
-                   cell (the (Array Int)
-                             [(Int.inc (CoreIR.max-declared-global-id core))])
-                   cursor 0]
-            (while-do (Int.< cursor (Array.length &pending))
-              (let-do [inst (Array.unsafe-nth &pending cursor)
-                       key (CAbi.type-key inst)
-                       skip (or (contains-key? &done &key)
-                                (or
-                                  (not
-                                    (match-ref inst
-                                      (MonoType.Named base-name _)
-                                        (constructors-declared? constructors
-                                                                base-name)
-                                      _ false))
-                                  (match-ref inst
-                                    (MonoType.Named base-name _)
-                                      (and
-                                        (user-member-defined? context
-                                                              &functions
-                                                              base-name
-                                                              "str")
-                                        (user-member-defined? context
-                                                              &functions
-                                                              base-name
-                                                              "prn"))
-                                    _ true)))]
-                (unless-do skip
-                  (set! done (Array.push-back done key))
-                  (let [base (match-ref inst
-                          (MonoType.Named base-name _) @base-name
-                          _ @"")
-                        new-insts (instance-strfn! context
-                                                   inst
-                                                   constructors
-                                                   &cell
-                                                   &functions
-                                                   &impls
-                                                   &concat-ref
-                                                   (not
-                                                     (user-member-defined? context
-                                                                           &functions
-                                                                           &base
-                                                                           "str"))
-                                                   (not
-                                                     (user-member-defined? context
-                                                                           &functions
-                                                                           &base
-                                                                           "prn")))]
-                    (for [i 0 (Array.length &new-insts)]
-                      (set! pending
-                            (Array.push-back pending
-                                             @(Array.unsafe-nth &new-insts i))))))
-                (set! cursor (Int.inc cursor))))
-            (finish-indexing context
-                             (CoreModule.init functions
-                                              @(CoreModule.values core)
-                                              @(CoreModule.builtins core)
-                                              @(CoreModule.builtin-sources core)
-                                              @(CoreModule.signatures core)
-                                              @(CoreModule.type-declarations core)
-                                              @(CoreModule.constructors core)
-                                              @(CoreModule.recursive-types core)
-                                              @(CoreModule.interfaces core)
-                                              impls
-                                              @(CoreModule.overloads core)
-                                              @(CoreModule.system-includes core)
-                                              @(CoreModule.expressions core)))))))
-
-  (private worklist-generate)
-  (hidden worklist-generate)
-  (private polymorphic-core-type?)
-  (hidden polymorphic-core-type?)
-  (doc worklist-generate "returns `core` with a `copy` for each generic instance
-in `worklist` and each one their fields hold, unless the module has a `copy`
-for all instances of the type.")
-  (defn worklist-generate [context core worklist base-managed]
-    (let-do [functions (Array.copy (CoreModule.functions core))
-             impls (Array.copy (CoreModule.implementations core))
-             sigs (Array.copy (CoreModule.signatures core))
-             constructors (CoreModule.constructors core)
-             builtins (CoreModule.builtins core)
-             copy-ref (PrimitiveRegistry.reference 0 "copy")
-             deref-ref (PrimitiveRegistry.reference 6 "deref")
-             cell (the (Array Int)
-                       [(Int.inc (CoreIR.max-declared-global-id core))])
-             pending (Array.copy worklist)
-             done (the (Array String) [])
-             removed (the (Array String) [])
-             cursor 0]
-      (while-do (Int.< cursor (Array.length &pending))
-        (let-do [inst (Array.unsafe-nth &pending cursor)
-                 key (CAbi.type-key inst)]
-          (unless-do (or (contains-key? &done &key)
-                         (not
-                           (match-ref inst
-                             (MonoType.Named base-name _)
-                               (constructors-declared? constructors base-name)
-                             _ false)))
-            (set! done (Array.push-back done key))
-            (let-do [new-insts (field-instances inst constructors &base-managed)
-                     copy-name (match-ref inst
-                       (MonoType.Named base-name _)
-                         (String.concat &[(String.copy base-name) @".copy"])
-                       _ (String.copy ""))]
-              ; a generic derived/accessor copier specializes correctly for
-              ; every instance and must remain the sole implementation. only
-              ; synthesize a concrete copier when the module has no such body.
-              ; look in the module as it came in: `functions` also holds the
-              ; copiers this loop pinned to earlier instances.
-              (unless (function-named? (CoreModule.functions core) &copy-name)
-                (ignore
-                  (instance-copier! inst
-                                    constructors
-                                    &base-managed
-                                    &copy-ref
-                                    &deref-ref
-                                    &cell
-                                    &functions
-                                    &impls
-                                    &sigs
-                                    builtins
-                                    &removed)))
-              (for [i 0 (Array.length &new-insts)]
-                (set! pending
-                      (Array.push-back pending @(Array.unsafe-nth &new-insts i))))))
-          (set! cursor (Int.inc cursor))))
-      (finish-indexing context
-                       (CoreModule.init functions
-                                        @(CoreModule.values core)
-                                        (builtins-except builtins &removed)
-                                        @(CoreModule.builtin-sources core)
-                                        sigs
-                                        @(CoreModule.type-declarations core)
-                                        @(CoreModule.constructors core)
-                                        @(CoreModule.recursive-types core)
-                                        @(CoreModule.interfaces core)
-                                        impls
-                                        @(CoreModule.overloads core)
-                                        @(CoreModule.system-includes core)
-                                        @(CoreModule.expressions core)))))
-
-  (doc close-generics-owned-with "derives as `close-generics` does and passes
-the result and the inference base to `finish`. If inference fails, `finish` gets
-`core` unchanged and `Nothing`.")
-  (defn close-generics-owned-with [context core finish]
-    (match (Infer.module-resumable &core)
-      (Result.Success base)
-        (let-do [inf (InferenceBase.inferred &base)
-                 facts (OwnershipClassify.facts-from-module &core)
-                 base-managed (managed-keys &core
-                                            (OwnershipTypeFacts.owned &facts))]
-          (set! core
-                (derive-instance-strs context
-                                      &(worklist-generate context
-                                                          &core
-                                                          &(discover inf
-                                                                     (CoreModule.constructors &core)
-                                                                     &base-managed)
-                                                          base-managed)
-                                      inf))
-          (~finish core (Maybe.Just base)))
-      (Result.Error _)
-        (~finish core (the (Maybe InferenceBase) (Maybe.Nothing)))))
-
-  (doc close-generics "returns `core` with a `copy`, `str` and `prn` for every
-concrete managed generic instance the program uses, and the inference
-base, as a pair. It infers `core` to find the instances. The derived functions
-take over builtin declarations under their ids, so `Infer.module-from-base` can
-infer the result from the base. If inference fails, it returns `core` unchanged
-and `Nothing`.")
-  (defn close-generics [context core]
-    (close-generics-owned-with context @core &Pair.init)))
-
-(defmodule Derive
   (private copy-branch)
   (hidden copy-branch)
   (defn polymorphic-core-type? [type]
@@ -1481,16 +238,18 @@ and `Nothing`.")
           found)
       _ false))
   (doc copy-branch "returns a match branch of a derived `copy`: it binds every
-field by reference and builds a new value, copying managed and polymorphic
-fields and blitting the rest.")
-  (defn copy-branch [constructor managed copy-ref deref-ref cell]
-    (let-do [fields (CoreConstructorDeclaration.arguments constructor)
+field by reference and builds a new value, copying managed fields, blitting
+the fields that own nothing, and leaving each polymorphic field to `member-copy`,
+which decides for each instance.")
+  (defn copy-branch [constructor managed copy-ref deref-ref]
+    (let-do [member-copy-ref (PrimitiveRegistry.named "member-copy")
+             fields (CoreConstructorDeclaration.arguments constructor)
              nf (Array.length fields)
              patterns (the (Array (Box CorePattern)) [])
              bindings (the (Array CoreRef) [])
              args (the (Array (Box CoreExpr)) [])]
       (for [fi 0 nf]
-        (let-do [fref (CoreRef.init (next-id! cell)
+        (let-do [fref (CoreRef.init (CoreIR.fresh-id!)
                                     (String.concat &[@"field" (Int.str fi)])
                                     false)]
           (set! patterns
@@ -1503,14 +262,15 @@ fields and blitting the rest.")
                                    (CoreExpr.Call -1
                                                   (Box.init
                                                     (CoreExpr.Reference -1
-                                                                        (if (or
-                                                                            (field-managed? (Box.peek (Array.unsafe-nth fields
-                                                                                                                        fi))
+                                                                        (let [field (Box.peek (Array.unsafe-nth fields
+                                                                                                                fi))]
+                                                                          (cond
+                                                                            (field-managed? field
                                                                                             managed)
-                                                                            (polymorphic-core-type? (Box.peek (Array.unsafe-nth fields
-                                                                                                                                fi))))
-                                                                          (CoreRef.copy copy-ref)
-                                                                          (CoreRef.copy deref-ref))))
+                                                                              (CoreRef.copy copy-ref)
+                                                                            (polymorphic-core-type? field)
+                                                                              (CoreRef.copy &member-copy-ref)
+                                                                            (CoreRef.copy deref-ref)))))
                                                   [(Box.init
                                                      (CoreExpr.Reference -1
                                                                          (CoreRef.copy &fref)))]))))))
@@ -1532,16 +292,6 @@ fields and blitting the rest.")
   (defn named-type-name [ct]
     (match-ref ct (CoreType.Named name _) (String.copy name) _ (String.copy "")))
 
-  (private builtin-by-name)
-  (hidden builtin-by-name)
-  (defn builtin-by-name [builtins name]
-    (let-do [result (the (Maybe CoreBuiltin) (Maybe.Nothing))]
-      (for [i 0 (Array.length builtins)]
-        (let [builtin (Array.unsafe-nth builtins i)]
-          (when (String.= (CoreRef.name (CoreBuiltin.reference builtin)) name)
-            (set! result (Maybe.Just @builtin)))))
-      result))
-
   ; builds a record accessor by kind: 0 getter `(match-ref self (Ctor f..) fN)`,
   ; 1 setter `(match self (Ctor f..) (Ctor f0 .. value .. fk))`, 2 updater with
   ; `(f fN)` at the target, 3 copy `(match-ref self (Ctor f..) (Ctor (copy f0)
@@ -1549,18 +299,18 @@ fields and blitting the rest.")
   ; the value and build a new one.
   (private make-field-fn)
   (hidden make-field-fn)
-  (defn make-field-fn [fref decl-ref result-type nf fi kind cell]
-    (let-do [self-ref (CoreRef.init (next-id! cell) @"self" false)
-             extra-ref (CoreRef.init (next-id! cell) @"arg" false)
-             deref-ref (PrimitiveRegistry.reference 6 "deref")
-             copy-ref (PrimitiveRegistry.reference 0 "copy")
+  (defn make-field-fn [fref decl-ref result-type nf fi kind]
+    (let-do [self-ref (CoreRef.init (CoreIR.fresh-id!) @"self" false)
+             extra-ref (CoreRef.init (CoreIR.fresh-id!) @"arg" false)
+             deref-ref (PrimitiveRegistry.named "deref")
+             copy-ref (PrimitiveRegistry.named "copy")
              by-ref (or (Int.= kind 0) (Int.= kind 3))
              patterns (the (Array (Box CorePattern)) [])
              bindings (the (Array CoreRef) [])
              args (the (Array (Box CoreExpr)) [])
              target (CoreRef.init 0 @"" false)]
       (for [k 0 nf]
-        (let-do [bref (CoreRef.init (next-id! cell)
+        (let-do [bref (CoreRef.init (CoreIR.fresh-id!)
                                     (String.concat &[@"f" (Int.str k)])
                                     false)]
           ;; the getter (kind 0) reads one field: binding the others only
@@ -1639,10 +389,10 @@ fields and blitting the rest.")
   ;; field-set! intrinsic, not a reconstructing match.
   (private make-mutator-fn)
   (hidden make-mutator-fn)
-  (defn make-mutator-fn [fref result-type fi cell]
-    (let-do [self-ref (CoreRef.init (next-id! cell) @"self" false)
-             value-ref (CoreRef.init (next-id! cell) @"value" false)
-             field-set-ref (PrimitiveRegistry.reference 49 "field-set!")
+  (defn make-mutator-fn [fref result-type fi]
+    (let-do [self-ref (CoreRef.init (CoreIR.fresh-id!) @"self" false)
+             value-ref (CoreRef.init (CoreIR.fresh-id!) @"value" false)
+             field-set-ref (PrimitiveRegistry.named "field-set!")
              self-ann (CoreType.Reference (Box.init (CoreType.copy result-type))
                                           (CoreLifetime.Inferred 0))]
       (CoreFunction.init (CoreRef.copy fref)
@@ -1664,143 +414,13 @@ fields and blitting the rest.")
                                              (CoreExpr.Reference -1
                                                                  (CoreRef.copy &value-ref)))])))))
 
-  (private gen-into)
-  (hidden gen-into)
-  (defn gen-into [builtins name decl-ref result-type nf fi kind cell fns removed]
-    (match (builtin-ref-by-name builtins name)
-      (Maybe.Just fref)
-        (do
-          (Array.push-back! fns
-                            (make-field-fn &fref
-                                           decl-ref
-                                           result-type
-                                           nf
-                                           fi
-                                           kind
-                                           cell))
-          (Array.push-back! removed @name))
-      (Maybe.Nothing) ()))
-
-  (doc accessors "returns `core` with bodies for the record accessors that
-resolution declared: getters, setters, updaters, mutating setters and
-`<T>.copy`. Each replaces the declared builtin under the same reference.")
-  (defn accessors [context core]
-    (let-do [constructors (CoreModule.constructors core)
-             builtins (CoreModule.builtins core)
-             new-functions (Array.copy (CoreModule.functions core))
-             new-impls (Array.copy (CoreModule.implementations core))
-             new-signatures (Array.copy (CoreModule.signatures core))
-             removed (the (Array String) [])
-             cell (the (Array Int)
-                       [(Int.inc (CoreIR.max-declared-global-id core))])
-             cn (Array.length constructors)]
-      (for [ci 0 cn]
-        (let [c (Array.unsafe-nth constructors ci)
-              fnames (CoreConstructorDeclaration.field-names c)]
-          (when (Int.> (Array.length fnames) 0)
-            (let-do [decl-ref (CoreConstructorDeclaration.reference c)
-                     result-type (Box.peek (CoreConstructorDeclaration.result c))
-                     type-name (named-type-name result-type)
-                     nf (Array.length fnames)]
-              (for [fi 0 nf]
-                (let-do [field (Array.unsafe-nth fnames fi)
-                         base (String.concat &[(String.copy &type-name) @"."])]
-                  (gen-into builtins
-                            &(String.concat &[(String.copy &base) @field])
-                            decl-ref
-                            result-type
-                            nf
-                            fi
-                            0
-                            &cell
-                            &new-functions
-                            &removed)
-                  (gen-into builtins
-                            &(String.concat &[(String.copy &base) @"set-" @field])
-                            decl-ref
-                            result-type
-                            nf
-                            fi
-                            1
-                            &cell
-                            &new-functions
-                            &removed)
-                  (gen-into builtins
-                            &(String.concat &[(String.copy &base)
-                                              @"update-"
-                                              @field])
-                            decl-ref
-                            result-type
-                            nf
-                            fi
-                            2
-                            &cell
-                            &new-functions
-                            &removed)
-                  (let [mut-name (String.concat
-                          &[(String.copy &base) @"set-" @field @"!"])]
-                    (match (builtin-by-name builtins &mut-name)
-                      (Maybe.Just builtin)
-                        (do
-                          (Array.push-back! &new-functions
-                                            (make-mutator-fn (CoreBuiltin.reference &builtin)
-                                                             result-type
-                                                             fi
-                                                             &cell))
-                          ;; the body writes through `field-set!`, which
-                          ;; takes any value, so only the declared signature
-                          ;; ties the value to the field: keep it, as the
-                          ;; reference's setter is typed by its field
-                          (Array.push-back! &new-signatures
-                                            (CoreSignature.init @(CoreBuiltin.reference &builtin)
-                                                                @(CoreBuiltin.signature &builtin)))
-                          (Array.push-back! &removed @&mut-name))
-                      (Maybe.Nothing) ()))))
-              ;; copy is dispatched through the `copy` interface, so besides the
-              ;; body it needs an implementation registration.
-              (let [copy-name (String.concat &[(String.copy &type-name) @".copy"])]
-                (match (builtin-ref-by-name builtins &copy-name)
-                  (Maybe.Just cref)
-                    (do
-                      (Array.push-back! &new-functions
-                                        (make-field-fn &cref
-                                                       decl-ref
-                                                       result-type
-                                                       nf
-                                                       0
-                                                       3
-                                                       &cell))
-                      (Array.push-back! &new-impls
-                                        (CoreImplementation.init (PrimitiveRegistry.reference 0
-                                                                                              "copy")
-                                                                 (CoreRef.copy &cref)))
-                      (Array.push-back! &removed @&copy-name))
-                  (Maybe.Nothing) ()))))))
-      (finish-indexing context
-                       (CoreModule.init new-functions
-                                        @(CoreModule.values core)
-                                        (builtins-except builtins &removed)
-                                        @(CoreModule.builtin-sources core)
-                                        new-signatures
-                                        @(CoreModule.type-declarations core)
-                                        @(CoreModule.constructors core)
-                                        @(CoreModule.recursive-types core)
-                                        @(CoreModule.interfaces core)
-                                        new-impls
-                                        @(CoreModule.overloads core)
-                                        @(CoreModule.system-includes core)
-                                        @(CoreModule.expressions core)))))
-
-  ;; `Pair.init-from-refs` is registered as a body-less builtin (id 31) but is a
-  ;; real Core function `(init (copy a) (copy b))`. Give it that body so it emits
-  ;; and links; specialization monomorphizes it per concrete `Pair`.
   (private make-init-from-refs)
   (hidden make-init-from-refs)
-  (defn make-init-from-refs [fref cell]
-    (let-do [a-ref (CoreRef.init (next-id! cell) @"a" false)
-             b-ref (CoreRef.init (next-id! cell) @"b" false)
-             init-ref (PrimitiveRegistry.reference 38 "Pair.init")
-             copy-ref (PrimitiveRegistry.reference 0 "copy")]
+  (defn make-init-from-refs [fref]
+    (let-do [a-ref (CoreRef.init (CoreIR.fresh-id!) @"a" false)
+             b-ref (CoreRef.init (CoreIR.fresh-id!) @"b" false)
+             init-ref (PrimitiveRegistry.named "Pair.init")
+             copy-ref (PrimitiveRegistry.named "copy")]
       (CoreFunction.init (CoreRef.copy fref)
                          [(CoreRef.copy &a-ref) (CoreRef.copy &b-ref)]
                          (Box.init
@@ -1825,38 +445,6 @@ resolution declared: getters, setters, updaters, mutating setters and
                                                                (CoreExpr.Reference -1
                                                                                    (CoreRef.copy &b-ref)))]))])))))
 
-  (doc pair-refs "returns `core` with a body for the builtin
-`Pair.init-from-refs`, if it is declared.")
-  (defn pair-refs [context core]
-    (let-do [builtins (CoreModule.builtins core)
-             new-functions (Array.copy (CoreModule.functions core))
-             removed (the (Array String) [])
-             cell (the (Array Int)
-                       [(Int.inc (CoreIR.max-declared-global-id core))])]
-      (match (builtin-ref-by-name builtins "Pair.init-from-refs")
-        (Maybe.Just fref)
-          (do
-            (Array.push-back! &new-functions (make-init-from-refs &fref &cell))
-            (Array.push-back! &removed @"Pair.init-from-refs"))
-        (Maybe.Nothing) ())
-      (finish-indexing context
-                       (CoreModule.init new-functions
-                                        @(CoreModule.values core)
-                                        (builtins-except builtins &removed)
-                                        @(CoreModule.builtin-sources core)
-                                        @(CoreModule.signatures core)
-                                        @(CoreModule.type-declarations core)
-                                        @(CoreModule.constructors core)
-                                        @(CoreModule.recursive-types core)
-                                        @(CoreModule.interfaces core)
-                                        @(CoreModule.implementations core)
-                                        @(CoreModule.overloads core)
-                                        @(CoreModule.system-includes core)
-                                        @(CoreModule.expressions core)))))
-
-  ;; whether a deftype declaration is generic (its result type carries type
-  ;; arguments). A generic type's fallback `str` must stay field-less so it
-  ;; unifies at every instance; per-instance strs render the fields.
   (private generic-constructor?)
   (hidden generic-constructor?)
   (defn generic-constructor? [c]
@@ -1864,22 +452,151 @@ resolution declared: getters, setters, updaters, mutating setters and
       (CoreType.Named _ args) (Int.> (Array.length args) 0)
       _ false))
 
-  (private concat-reference)
-  (hidden concat-reference)
-  (defn concat-reference [core]
-    (let-do [found (the (Maybe CoreRef) (Maybe.Nothing))
-             functions (CoreModule.functions core)]
-      (for [i 0 (Array.length functions)]
-        (let [reference (CoreFunction.reference (Array.unsafe-nth functions i))]
-          (when (String.= (CoreRef.name reference) "String.concat")
-            (set! found (Maybe.Just (CoreRef.copy reference))))))
-      found))
+  (private value-str-convention?)
+  (hidden value-str-convention?)
+  (doc value-str-convention? "checks whether the `str` of the field type `type`
+takes its argument by value, as those of the primitives and numbers do, rather
+than by reference.")
+  (defn value-str-convention? [type]
+    (match-ref type
+      (CoreType.Integer) true
+      (CoreType.Boolean) true
+      (CoreType.Named name arguments)
+        (and (Array.empty? arguments)
+             (contains-key?
+               &[@"Int"
+                 @"Long"
+                 @"Bool"
+                 @"Float"
+                 @"Double"
+                 @"Byte"
+                 @"Char"
+                 @"Int8"
+                 @"Int16"
+                 @"Int32"
+                 @"Int64"
+                 @"Uint8"
+                 @"Uint16"
+                 @"Uint32"
+                 @"Uint64"]
+               name))
+      _ false))
+
+  (private variable-type?)
+  (hidden variable-type?)
+  (defn variable-type? [type]
+    (match-ref type (CoreType.Variable _) true _ false))
+
+  (private constructor-local-name)
+  (hidden constructor-local-name)
+  (defn constructor-local-name [name]
+    (let [segments (String.split-by name &[\.])]
+      @(Array.unsafe-nth &segments (Int.dec (Array.length &segments)))))
+
+  (private fields-str-branch)
+  (hidden fields-str-branch)
+  (doc fields-str-branch "returns a match branch of a `str`: `(Ctor field..)`,
+with each field rendered through `prn`. A field of a type variable is rendered
+through `member-prn`, which specialization turns into the `prn` of the type the
+variable stands for, so one `str` serves every instance of a generic type.")
+  (defn fields-str-branch [constructor deref-ref copy-ref ref-ref concat-ref]
+    (let-do [fields (CoreConstructorDeclaration.arguments constructor)
+             nf (Array.length fields)
+             patterns (the (Array (Box CorePattern)) [])
+             bindings (the (Array CoreRef) [])
+             parts (the (Array (Box CoreExpr)) [])
+             ;; a record's constructor is `Type.init`, displayed as the type
+             ;; name; a sum's constructor keeps its own (local) name.
+             ctor-name (CoreRef.name
+               (CoreConstructorDeclaration.reference constructor))
+             local-name (if (String.ends-with? ctor-name ".init")
+               (match-ref (Box.peek
+                   (CoreConstructorDeclaration.result constructor))
+                 (CoreType.Named name _) (String.copy name)
+                 _ (constructor-local-name ctor-name))
+               (constructor-local-name ctor-name))]
+      (Array.push-back! &parts
+                        (Box.init
+                          (CoreExpr.Call -1
+                                         (Box.init
+                                           (CoreExpr.Reference -1
+                                                               (CoreRef.copy copy-ref)))
+                                         [(Box.init
+                                            (CoreExpr.StringLit -1
+                                                                (String.concat &[@"("
+                                                                                 (String.copy &local-name)])))])))
+      (for [fi 0 nf]
+        (let-do [fref (CoreRef.init (CoreIR.fresh-id!)
+                                    (String.concat &[@"field" (Int.str fi)])
+                                    false)]
+          (Array.push-back! &patterns
+                            (Box.init (CorePattern.Bind (CoreRef.copy &fref))))
+          (Array.push-back! &bindings (CoreRef.copy &fref))
+          (Array.push-back! &parts
+                            (Box.init
+                              (CoreExpr.Call -1
+                                             (Box.init
+                                               (CoreExpr.Reference -1
+                                                                   (CoreRef.copy copy-ref)))
+                                             [(Box.init (CoreExpr.StringLit -1
+                                                                            @" "))])))
+          (Array.push-back! &parts
+                            (Box.init
+                              (CoreExpr.Call -1
+                                             (Box.init
+                                               (CoreExpr.Reference -1
+                                                                   ;; the reference renders members through `prn`
+                                                                   ;; (StructUtils.memberPrn), so String fields
+                                                                   ;; show as @"..." literals. a field of a type
+                                                                   ;; variable is rendered by the convention of the
+                                                                   ;; type it stands for, which only specialization
+                                                                   ;; knows
+                                                                   (PrimitiveRegistry.named
+                                                                     (if (variable-type? (Box.peek (Array.unsafe-nth fields
+                                                                                                                     fi)))
+                                                                       "member-prn"
+                                                                       "prn"))))
+                                             [(Box.init
+                                                (if (value-str-convention? (Box.peek (Array.unsafe-nth fields
+                                                                                                       fi)))
+                                                  (CoreExpr.Call -1
+                                                                 (Box.init
+                                                                   (CoreExpr.Reference -1
+                                                                                       (CoreRef.copy deref-ref)))
+                                                                 [(Box.init
+                                                                    (CoreExpr.Reference -1
+                                                                                        (CoreRef.copy &fref)))])
+                                                  (CoreExpr.Reference -1
+                                                                      (CoreRef.copy &fref))))])))))
+      (Array.push-back! &parts
+                        (Box.init
+                          (CoreExpr.Call -1
+                                         (Box.init
+                                           (CoreExpr.Reference -1
+                                                               (CoreRef.copy copy-ref)))
+                                         [(Box.init (CoreExpr.StringLit -1 @")"))])))
+      (CoreMatchBranch.init
+        (CorePattern.Constructor
+          (CoreRef.copy (CoreConstructorDeclaration.reference constructor))
+          patterns)
+        bindings
+        (Box.init
+          (CoreExpr.Call -1
+                         (Box.init
+                           (CoreExpr.Reference -1 (CoreRef.copy concat-ref)))
+                         [(Box.init
+                            (CoreExpr.Call -1
+                                           (Box.init
+                                             (CoreExpr.Reference -1
+                                                                 (CoreRef.copy ref-ref)))
+                                           [(Box.init (CoreExpr.ArrayLit -1
+                                                                         parts))]))])))))
 
   ; one match branch whose body is the constructor's name as a string, without
   ; its fields
   (private str-branch)
   (hidden str-branch)
-  (defn str-branch [c -cell]
+  (defn str-branch [c]
     (let-do [fields (CoreConstructorDeclaration.arguments c)
              nf (Array.length fields)
              patterns (the (Array (Box CorePattern)) [])
@@ -1902,306 +619,587 @@ resolution declared: getters, setters, updaters, mutating setters and
           (CoreExpr.Call -1
                          (Box.init
                            (CoreExpr.Reference -1
-                                               (PrimitiveRegistry.reference 0
-                                                                            "copy")))
-                         [(Box.init (CoreExpr.StringLit -1 formatted))])))))
+                                               (PrimitiveRegistry.named "copy")))
+                         [(Box.init (CoreExpr.StringLit -1 formatted))]))))))
 
-  (doc strs "returns `core` with a `str` and a `prn` for every type that does
-not define them. A concrete type renders its fields. A generic type gets a
-field-less fallback, `(Ctor)`, which per-instance strs replace.")
-  (defn strs [context core]
-    (let-do [_ignored-reset (DeriveContext.set-fallback-str-ids! context [])
-             constructors (CoreModule.constructors core)
-             new-functions (Array.copy (CoreModule.functions core))
-             new-impls (Array.copy (CoreModule.implementations core))
-             str-ref (PrimitiveRegistry.reference 1 "str")
-             deref-ref (PrimitiveRegistry.reference 6 "deref")
-             copy-ref (PrimitiveRegistry.reference 0 "copy")
-             ref-ref (PrimitiveRegistry.reference 5 "ref")
-             concat-found (concat-reference core)
-             builtins (CoreModule.builtins core)
-             removed (the (Array String) [])
-             ;; nested generic field instances surfaced here are discarded:
-             ;; close-generics discovers them independently from inference.
-             scratch-insts (the (Array MonoType) [])
-             seen (the (Array String) [])
-             cell (the (Array Int)
-                       [(Int.inc (CoreIR.max-declared-global-id core))])
-             cn (Array.length constructors)]
-      (for [ci 0 cn]
-        (let-do [c (Array.unsafe-nth constructors ci)
-                 result-type (Box.peek (CoreConstructorDeclaration.result c))
-                 type-name (named-type-name result-type)
-                 ;; a user-written `<T>.str` or `<T>.prn` replaces only its
-                 ;; own member: the other is still derived, as in the reference
-                 derive-str? (not
-                   (function-named? (CoreModule.functions core)
-                                    &(String.concat &[(String.copy &type-name)
-                                                      @".str"])))
-                 derive-prn? (not
-                   (function-named? (CoreModule.functions core)
-                                    &(String.concat &[(String.copy &type-name)
-                                                      @".prn"])))]
-          (unless-do (or (contains-key? &seen &type-name)
-                         (not (or derive-str? derive-prn?)))
-            (set! seen (Array.push-back seen (String.copy &type-name)))
-            (let-do [branches (the (Array CoreMatchBranch) [])
-                     fn-name (String.concat
-                       &[(String.copy &type-name)
-                         (if derive-str? @".str" @".prn")])
-                     ;; a qualified call site (`(T.str &x)`) makes resolution
-                     ;; register a body-less builtin for the name; bind the
-                     ;; derived definition to THAT reference and drop the
-                     ;; builtin, exactly as `accessors` does — otherwise the
-                     ;; call site points at a declaration with no body and the
-                     ;; program fails to link.
-                     ;; Only for concrete types: a generic type's fallback
-                     ;; keeps a fresh id recorded in the derivation context,
-                     ;; which is how per-instance derivation tells a derived
-                     ;; str from a user-written one.
-                     fn-ref (match (if (generic-constructor? c)
-                         (Maybe.Nothing)
-                         (builtin-ref-by-name builtins &fn-name))
-                       (Maybe.Just existing)
-                         (do
-                           (Array.push-back! &removed (String.copy &fn-name))
-                           existing)
-                       (Maybe.Nothing)
-                         (CoreRef.init (next-id! &cell)
-                                       (String.copy &fn-name)
-                                       true))
-                     ;; a generic type's fallback is overridable by
-                     ;; per-instance derivation: record its identity.
-                     _ignored-provenance (when (generic-constructor? c)
-                       (Array.push-back! (DeriveContext.fallback-str-ids context)
-                                         @(CoreRef.id &fn-ref)))
-                     param-ref (CoreRef.init (next-id! &cell) @"self" false)]
-              (for [cj 0 cn]
-                (let [c2 (Array.unsafe-nth constructors cj)]
-                  (when (String.=
-                      &(named-type-name
-                        (Box.peek (CoreConstructorDeclaration.result c2)))
-                      &type-name)
-                    ;; a concrete deftype's fields have no type variables, so
-                    ;; its `str` can render field values right here (matching
-                    ;; the reference, which derives str per concretization).
-                    ;; A generic type keeps the field-less fallback so it
-                    ;; unifies at every instance; per-instance strs, derived
-                    ;; later, render those fields and win dispatch.
-                    (set! branches
-                          (Array.push-back branches
-                                           (match-ref &concat-found
-                                             (Maybe.Just concat-ref)
-                                               (if (generic-constructor? c2)
-                                                 (str-branch c2 &cell)
-                                                 (instance-str-branch c2
-                                                                      &(MonoType.Named (String.copy &type-name)
-                                                                                       [])
-                                                                      &cell
-                                                                      &str-ref
-                                                                      &deref-ref
-                                                                      &copy-ref
-                                                                      &ref-ref
-                                                                      concat-ref
-                                                                      &scratch-insts))
-                                             (Maybe.Nothing)
-                                               (str-branch c2 &cell)))))))
-              (set! new-functions
-                    (Array.push-back new-functions
-                                     (CoreFunction.init (CoreRef.copy &fn-ref)
-                                                        [(CoreRef.copy &param-ref)]
-                                                        (Box.init
-                                                          (CoreExpr.Match -1
-                                                                          true
-                                                                          (Box.init
-                                                                            (CoreExpr.Annotation -1
-                                                                                                 (Box.init
-                                                                                                   (CoreExpr.Reference -1
-                                                                                                                       (CoreRef.copy &param-ref)))
-                                                                                                 (Box.init
-                                                                                                   (CoreType.Reference (Box.init (CoreType.copy result-type))
-                                                                                                                       (CoreLifetime.Inferred 0)))))
-                                                                          branches)))))
-              (when derive-str?
-                (set! new-impls
-                      (Array.push-back new-impls
-                                       (CoreImplementation.init (CoreRef.copy &str-ref)
-                                                                (CoreRef.copy &fn-ref)))))
-              (when derive-prn?
-                (set! new-impls
-                      (Array.push-back new-impls
-                                       (CoreImplementation.init (PrimitiveRegistry.reference 2
-                                                                                             "prn")
-                                                                (CoreRef.copy &fn-ref)))))))))
-      (finish-indexing context
-                       (CoreModule.init new-functions
-                                        @(CoreModule.values core)
-                                        (builtins-except builtins &removed)
-                                        @(CoreModule.builtin-sources core)
-                                        @(CoreModule.signatures core)
-                                        @(CoreModule.type-declarations core)
-                                        @(CoreModule.constructors core)
-                                        @(CoreModule.recursive-types core)
-                                        @(CoreModule.interfaces core)
-                                        new-impls
-                                        @(CoreModule.overloads core)
-                                        @(CoreModule.system-includes core)
-                                        @(CoreModule.expressions core))))))
+(doc DeriveFacts "is what deriving one type reads of the rest of the program.
+`managed` holds the keys of the types that own memory, and `owned` those of the
+types with a deleter of their own. `functions` holds the names of the functions
+the program defines and `builtins` its builtins by name. `implementations`
+holds its implementations, `records` the names of its record types, and
+`concat` is `String.concat`, if the program has it.")
+(deftype DeriveFacts
+  [managed (Array String)
+   owned (Array String)
+   functions (Set String)
+   builtins (Map String CoreBuiltin)
+   implementations (Array CoreImplementation)
+   records (Set String)
+   concat (Maybe CoreRef)])
+
+(doc DerivedDefinitions "is what deriving one type adds to a program:
+`functions` holds the derived functions, and `replaced` the derived bodies of
+functions the program defines, under their references. `implementations` and
+`signatures` hold theirs, and `removed` names the builtins the derived functions
+take the place of.")
+(deftype DerivedDefinitions
+  [functions (Array CoreFunction)
+   replaced (Array CoreFunction)
+   implementations (Array CoreImplementation)
+   signatures (Array CoreSignature)
+   removed (Array String)])
 
 (defmodule Derive
-  (private replace-function-named)
-  (hidden replace-function-named)
-  ; replaces the function in place, without copying the others
-  (defn replace-function-named [functions name parameter body]
-    (let-do [n (Array.length &functions)
-             at -1]
-      (for [i 0 n]
-        (when (and (Int.< at 0)
-                   (String.=
-                     (CoreRef.name
-                       (CoreFunction.reference (Array.unsafe-nth &functions i)))
-                     name))
-          (set! at i)))
-      (when-do (Int.>= at 0)
-        (let [replacement (CoreFunction.init
-                (CoreRef.copy
-                  (CoreFunction.reference (Array.unsafe-nth &functions at)))
-                [(CoreRef.copy parameter)]
-                (Box.init (CoreExpr.copy body)))]
-          (Array.aset! &functions at replacement)))
-      functions))
+  (doc facts "returns what deriving the types of `core` reads of the rest of
+it.")
+  (defn facts [core]
+    (let-do [owned @(OwnershipTypeFacts.owned
+               &(OwnershipClassify.facts-from-module core))
+             managed (managed-keys core &owned)
+             functions (the (Set String) (Set.create))
+             builtins (the (Map String CoreBuiltin) (Map.create))
+             records (the (Set String) (Set.create))
+             concat (the (Maybe CoreRef) (Maybe.Nothing))]
+      (for [i 0 (Array.length (CoreModule.functions core))]
+        (let-do [reference (CoreFunction.reference
+                   (Array.unsafe-nth (CoreModule.functions core) i))]
+          (Set.put! &functions (CoreRef.name reference))
+          (when (String.= (CoreRef.name reference) "String.concat")
+            (set! concat (Maybe.Just @reference)))))
+      (for [i 0 (Array.length (CoreModule.builtins core))]
+        (let [builtin (Array.unsafe-nth (CoreModule.builtins core) i)]
+          (Map.put! &builtins
+                    (CoreRef.name (CoreBuiltin.reference builtin))
+                    builtin)))
+      (for [i 0 (Array.length (CoreModule.type-declarations core))]
+        (let [declaration (Array.unsafe-nth (CoreModule.type-declarations core)
+                                            i)]
+          (when (Int.>
+              (Array.length (CoreTypeDeclaration.members declaration))
+              0)
+            (Set.put! &records (CoreTypeDeclaration.name declaration)))))
+      (DeriveFacts.init managed
+                        owned
+                        functions
+                        builtins
+                        @(CoreModule.implementations core)
+                        records
+                        concat)))
 
-  (private deftype-core-type)
-  (hidden deftype-core-type)
-  (defn deftype-core-type [constructors key]
-    (let-do [result (CoreType.Unit)
-             found false
-             n (Array.length constructors)]
-      (for [i 0 n]
-        (let [candidate (Box.peek
-                (CoreConstructorDeclaration.result (Array.unsafe-nth constructors
-                                                                     i)))]
-          (match (core-base-type-key candidate)
-            (Maybe.Just candidate-key)
-              (when-do (and (not found) (String.= &candidate-key key))
-                (set! result (CoreType.copy candidate))
+  (private builtin-reference)
+  (hidden builtin-reference)
+  (doc builtin-reference "returns the reference of the builtin `name`, if the
+program declares one.")
+  (defn builtin-reference [facts name]
+    (match (Map.get-maybe (DeriveFacts.builtins facts) name)
+      (Maybe.Just builtin) (Maybe.Just @(CoreBuiltin.reference &builtin))
+      (Maybe.Nothing) (Maybe.Nothing)))
+
+  (private defined?)
+  (hidden defined?)
+  (doc defined? "checks whether the program defines a function `name`, or
+`derived` holds one.")
+  (defn defined? [facts derived name]
+    (or
+      (Set.contains? (DeriveFacts.functions facts) name)
+      (let-do [found false]
+        (for [i 0 (Array.length (DerivedDefinitions.functions derived))]
+          (when (String.=
+              (CoreRef.name
+                (CoreFunction.reference
+                  (Array.unsafe-nth (DerivedDefinitions.functions derived) i)))
+              name)
+            (set! found true)))
+        found)))
+
+  (private replace-derived!)
+  (hidden replace-derived!)
+  (doc replace-derived! "gives the function named `name` that `derived` holds
+the body `body` with the one parameter `parameter`. It returns whether `derived`
+holds one.")
+  (defn replace-derived! [derived name parameter body]
+    (let-do [found false
+             functions (DerivedDefinitions.functions derived)]
+      (for [i 0 (Array.length functions)]
+        (let [function (Array.unsafe-nth functions i)]
+          (when-do (String.=
+              (CoreRef.name (CoreFunction.reference function))
+              name)
+            (Array.aset! functions
+                         i
+                         (CoreFunction.init @(CoreFunction.reference function)
+                                            [(CoreRef.copy parameter)]
+                                            (Box.init (CoreExpr.copy body))))
+            (set! found true))))
+      found))
+
+  (private derive-accessors!)
+  (hidden derive-accessors!)
+  (doc derive-accessors! "adds to `derived` bodies for the record accessors that
+resolution declared for the record `constructor`: getters, setters, updaters,
+mutating setters and `<T>.copy`. Each replaces the declared builtin under the
+same reference.")
+  (defn derive-accessors! [facts constructor derived]
+    (let [fnames (CoreConstructorDeclaration.field-names constructor)]
+      (when (Int.> (Array.length fnames) 0)
+        (let-do [decl-ref (CoreConstructorDeclaration.reference constructor)
+                 result-type (Box.peek
+                   (CoreConstructorDeclaration.result constructor))
+                 type-name (named-type-name result-type)
+                 base (String.append &type-name ".")
+                 nf (Array.length fnames)]
+          (for [fi 0 nf]
+            (let-do [field (Array.unsafe-nth fnames fi)]
+              (for [kind 0 3]
+                (let [name (String.concat
+                        &[@&base
+                          (cond
+                            (Int.= kind 0) @""
+                            (Int.= kind 1) @"set-"
+                            @"update-")
+                          @field])]
+                  (match (builtin-reference facts &name)
+                    (Maybe.Just fref)
+                      (do
+                        (Array.push-back! (DerivedDefinitions.functions derived)
+                                          (make-field-fn &fref
+                                                         decl-ref
+                                                         result-type
+                                                         nf
+                                                         fi
+                                                         kind))
+                        (Array.push-back! (DerivedDefinitions.removed derived)
+                                          name))
+                    (Maybe.Nothing) ())))
+              (let [mut-name (String.concat &[@&base @"set-" @field @"!"])]
+                (match (Map.get-maybe (DeriveFacts.builtins facts) &mut-name)
+                  (Maybe.Just builtin)
+                    (do
+                      (Array.push-back! (DerivedDefinitions.functions derived)
+                                        (make-mutator-fn (CoreBuiltin.reference &builtin)
+                                                         result-type
+                                                         fi))
+                      ;; the body writes through `field-set!`, which takes
+                      ;; any value, so only the declared signature ties the
+                      ;; value to the field: keep it, as the reference's setter
+                      ;; is typed by its field
+                      (Array.push-back! (DerivedDefinitions.signatures derived)
+                                        (CoreSignature.init @(CoreBuiltin.reference &builtin)
+                                                            @(CoreBuiltin.signature &builtin)))
+                      (Array.push-back! (DerivedDefinitions.removed derived)
+                                        mut-name))
+                  (Maybe.Nothing) ()))))
+          ;; copy is dispatched through the `copy` interface, so besides the
+          ;; body it needs an implementation
+          (let [copy-name (String.append &type-name ".copy")]
+            (match (builtin-reference facts &copy-name)
+              (Maybe.Just cref)
+                (do
+                  (Array.push-back! (DerivedDefinitions.functions derived)
+                                    (make-field-fn &cref
+                                                   decl-ref
+                                                   result-type
+                                                   nf
+                                                   0
+                                                   3))
+                  (Array.push-back!
+                    (DerivedDefinitions.implementations derived)
+                    (CoreImplementation.init (PrimitiveRegistry.named "copy")
+                                             (CoreRef.copy &cref)))
+                  (Array.push-back! (DerivedDefinitions.removed derived)
+                                    copy-name))
+              (Maybe.Nothing) ()))))))
+
+  (private sum-type?)
+  (hidden sum-type?)
+  (doc sum-type? "checks whether `derive-copy!` derives a `copy` for the type of
+`constructors` besides when it is managed: it has more than one constructor, or
+it is generic, or it is a concrete type that is not a record and does not own
+memory. The `copy` of a generic type copies its polymorphic fields through the
+`copy` interface, so it serves every instance.")
+  (defn sum-type? [facts constructors key]
+    (let-do [found false]
+      (for [i 0 (Array.length constructors)]
+        (let [c (Array.unsafe-nth constructors i)]
+          (match-ref (Box.peek (CoreConstructorDeclaration.result c))
+            (CoreType.Named name arguments)
+              (when (or
+                  (Int.> @(CoreConstructorDeclaration.tag c) 0)
+                  (or (Int.> (Array.length arguments) 0)
+                      (and
+                        (not (Set.contains? (DeriveFacts.records facts) name))
+                        (not (contains-key? (DeriveFacts.managed facts) key)))))
                 (set! found true))
-            (Maybe.Nothing) ())))
-      result))
+            _ ())))
+      found))
 
-  (doc copies "returns `core` with a derived `copy` for every managed type and
-the types in `sum-keys`. It copies managed and polymorphic fields and blits the
-rest. A defined `<T>.copy` gets the derived body in place.")
-  (defn copies [context core]
-    (let-do [targets (derive-target-keys core)
-             facts (OwnershipClassify.facts-from-module core)
-             managed (managed-keys core (OwnershipTypeFacts.owned &facts))
-             extra (sum-keys core &managed)
-             constructors (CoreModule.constructors core)
-             builtins (CoreModule.builtins core)
-             new-functions (Array.copy (CoreModule.functions core))
-             new-impls (Array.copy (CoreModule.implementations core))
-             new-signatures (Array.copy (CoreModule.signatures core))
-             removed (the (Array String) [])
-             copy-ref (PrimitiveRegistry.reference 0 "copy")
-             deref-ref (PrimitiveRegistry.reference 6 "deref")
-             cell (the (Array Int)
-                       [(Int.inc (CoreIR.max-declared-global-id core))])]
-      (for [e 0 (Array.length &extra)]
-        (let [key (Array.unsafe-nth &extra e)]
-          (unless (contains-key? &targets key)
-            (set! targets (Array.push-back targets @key)))))
-      (for [t 0 (Array.length &targets)]
-        (let-do [tkey (Array.unsafe-nth &targets t)
-                 type-name (deftype-name constructors tkey)
-                 result-type (deftype-core-type constructors tkey)
-                 fn-name (String.concat &[(String.copy &type-name) @".copy"])
-                 ; whether the module already defines `<T>.copy`, from
-                 ; `accessors` or the user
-                 already (function-named? (CoreModule.functions core) &fn-name)
-                 builtin (builtin-ref-by-name builtins &fn-name)
-                 fn-ref (match-ref &builtin
-                   (Maybe.Just reference) (CoreRef.copy reference)
-                   (Maybe.Nothing)
-                     (CoreRef.init (next-id! &cell) (String.copy &fn-name) true))
-                 param-ref (CoreRef.init (next-id! &cell) @"ref" false)
-                 branches (the (Array CoreMatchBranch) [])
-                 cn (Array.length constructors)]
-          (for [ci 0 cn]
+  (private derive-copy!)
+  (hidden derive-copy!)
+  (doc derive-copy! "adds to `derived` a `copy` of the type of `constructors`,
+whose result type is `result-type` and whose key is `key`, if it owns memory
+and has no deleter of its own, or is a sum. It copies managed and polymorphic
+fields and blits the rest. A `<T>.copy` the program or the accessors define gets
+the derived body in place, if the type owns memory.")
+  (defn derive-copy! [facts constructors result-type key derived]
+    (let [concrete (match (core-type-key result-type)
+            (Maybe.Just concrete-key)
+              (and
+                (contains-key? (DeriveFacts.managed facts) &concrete-key)
+                (not (contains-key? (DeriveFacts.owned facts) &concrete-key)))
+            (Maybe.Nothing) false)]
+      (when (or concrete (sum-type? facts constructors key))
+        (let-do [type-name (named-type-name result-type)
+                 fn-name (String.append &type-name ".copy")
+                 copy-ref (PrimitiveRegistry.named "copy")
+                 deref-ref (PrimitiveRegistry.named "deref")
+                 param-ref (CoreRef.init (CoreIR.fresh-id!) @"ref" false)
+                 branches (the (Array CoreMatchBranch) [])]
+          (for [ci 0 (Array.length constructors)]
+            (Array.push-back! &branches
+                              (copy-branch (Array.unsafe-nth constructors ci)
+                                           (DeriveFacts.managed facts)
+                                           &copy-ref
+                                           &deref-ref)))
+          (let [body (CoreExpr.Match -1
+                                     true
+                                     (Box.init
+                                       (CoreExpr.Reference -1
+                                                           (CoreRef.copy &param-ref)))
+                                     branches)]
+            (if (defined? facts derived &fn-name)
+              ;; a defined `<T>.copy` gets the derived body in place, under the
+              ;; same reference, so its implementation and call sites stay
+              ;; valid
+              (when (and
+                  (contains-key? (DeriveFacts.managed facts) key)
+                  (not (replace-derived! derived &fn-name &param-ref &body)))
+                (Array.push-back! (DerivedDefinitions.replaced derived)
+                                  (CoreFunction.init (CoreRef.init -1
+                                                                   @&fn-name
+                                                                   true)
+                                                     [(CoreRef.copy &param-ref)]
+                                                     (Box.init body))))
+              (let-do [builtin (builtin-reference facts &fn-name)
+                       fn-ref (match-ref &builtin
+                         (Maybe.Just reference) (CoreRef.copy reference)
+                         (Maybe.Nothing)
+                           (CoreRef.init (CoreIR.global-id "derived" &fn-name)
+                                         (String.copy &fn-name)
+                                         true))]
+                (Array.push-back! (DerivedDefinitions.functions derived)
+                                  (CoreFunction.init (CoreRef.copy &fn-ref)
+                                                     [(CoreRef.copy &param-ref)]
+                                                     (Box.init body)))
+                ;; resolution may have declared a body-less `<T>.copy` builtin
+                ;; and registered it with the interface: adopt that reference
+                ;; and drop the declaration
+                (when (Maybe.just? &builtin)
+                  (Array.push-back! (DerivedDefinitions.removed derived)
+                                    @&fn-name))
+                (unless (or
+                    (implementation-exists? (DeriveFacts.implementations facts)
+                                            &copy-ref
+                                            &fn-ref)
+                    (implementation-exists?
+                      (DerivedDefinitions.implementations derived)
+                      &copy-ref
+                      &fn-ref))
+                  (Array.push-back!
+                    (DerivedDefinitions.implementations derived)
+                    (CoreImplementation.init (CoreRef.copy &copy-ref)
+                                             (CoreRef.copy &fn-ref))))
+                ;; dropping the builtin also drops the declaration that tied
+                ;; the copier to its type: keep that as a signature, or
+                ;; inference would make every sum copier `&a -> a`
+                (Array.push-back! (DerivedDefinitions.signatures derived)
+                                  (CoreSignature.init (CoreRef.copy &fn-ref)
+                                                      (Box.init
+                                                        (CoreType.Function
+                                                          [(Box.init
+                                                             (CoreType.Reference (Box.init (CoreType.copy result-type))
+                                                                                 (CoreLifetime.Inferred 0)))]
+                                                          (Box.init (CoreType.copy result-type)))))))))))))
+
+  (private derive-delete!)
+  (hidden derive-delete!)
+  (doc derive-delete! "adds to `derived` a `delete` of the type of
+`constructors`, whose result type is `result-type`: for a concrete type that
+owns memory through its fields and has no deleter of its own, one that deletes
+every managed field; for a generic type without a `delete` of its own, one
+without a signature that deletes what the instance it is specialized for owns.")
+  (defn derive-delete! [facts constructors result-type derived]
+    (let-do [type-name (named-type-name result-type)
+             fn-name (String.append &type-name ".delete")
+             delete-ref (PrimitiveRegistry.delete-reference)
+             generic (match-ref result-type
+               (CoreType.Named name arguments)
+                 (and (Int.> (Array.length arguments) 0)
+                      (not
+                        (or
+                          (contains-key? (DeriveFacts.owned facts)
+                                         &(core-generic-key name
+                                                            (Array.length arguments)))
+                          (Set.contains? (DeriveFacts.functions facts) &fn-name))))
+               _ false)
+             concrete (match (core-type-key result-type)
+               (Maybe.Just key)
+                 (and
+                   (contains-key? (DeriveFacts.managed facts) &key)
+                   (not (contains-key? (DeriveFacts.owned facts) &key)))
+               (Maybe.Nothing) false)]
+      (when (or concrete generic)
+        (let-do [fn-ref (CoreRef.init (CoreIR.global-id "derived" &fn-name)
+                                      (String.copy &fn-name)
+                                      true)
+                 param-ref (CoreRef.init (CoreIR.fresh-id!) @"x" false)
+                 branches (the (Array CoreMatchBranch) [])]
+          (for [ci 0 (Array.length constructors)]
             (let [c (Array.unsafe-nth constructors ci)]
-              (when (constructor-of? c tkey)
-                (set! branches
-                      (Array.push-back branches
-                                       (copy-branch c
-                                                    &managed
-                                                    &copy-ref
-                                                    &deref-ref
-                                                    &cell))))))
-          (if already
-            ; a defined `<T>.copy` gets the derived body in place, under
-            ; the same reference, so its implementation and call sites stay
-            ; valid
-            (when (contains-key? &managed tkey)
-              (set! new-functions
-                    (replace-function-named new-functions
-                                            &fn-name
-                                            &param-ref
-                                            &(CoreExpr.Match -1
-                                                             true
-                                                             (Box.init
-                                                               (CoreExpr.Reference -1
-                                                                                   (CoreRef.copy &param-ref)))
-                                                             branches))))
-            (do
-              (set! new-functions
-                    (Array.push-back new-functions
-                                     (CoreFunction.init (CoreRef.copy &fn-ref)
-                                                        [(CoreRef.copy &param-ref)]
-                                                        (Box.init
-                                                          (CoreExpr.Match -1
-                                                                          true
-                                                                          (Box.init
-                                                                            (CoreExpr.Reference -1
-                                                                                                (CoreRef.copy &param-ref)))
-                                                                          branches)))))
-              ;; Core's deftype expansion may already have declared a body-less
-              ;; `<T>.copy` builtin and registered it with the interface. Adopt
-              ;; that exact reference, remove the builtin declaration, and
-              ;; attach the derived body so existing call sites materialize it.
-              (match-ref &builtin
-                (Maybe.Just _)
-                  (Array.push-back! &removed (String.copy &fn-name))
-                (Maybe.Nothing) ())
-              (unless (implementation-exists? &new-impls &copy-ref &fn-ref)
-                (set! new-impls
-                      (Array.push-back new-impls
-                                       (CoreImplementation.init (CoreRef.copy &copy-ref)
-                                                                (CoreRef.copy &fn-ref)))))
-              ;; Removing a body-less Core builtin also removes the declaration
-              ;; that constrained its nominal type. Retain that constraint as
-              ;; an explicit signature; otherwise inference generalizes every
-              ;; derived sum copier to `&a -> a` and unrelated constructors can
-              ;; steal each other's calls during interface dispatch.
-              (set! new-signatures
-                    (Array.push-back new-signatures
-                                     (CoreSignature.init (CoreRef.copy &fn-ref)
-                                                         (Box.init
-                                                           (CoreType.Function
-                                                             [(Box.init
-                                                                (CoreType.Reference (Box.init (CoreType.copy &result-type))
-                                                                                    (CoreLifetime.Inferred 0)))]
-                                                             (Box.init (CoreType.copy &result-type)))))))))))
-      (finish-indexing context
-                       (CoreModule.init new-functions
-                                        @(CoreModule.values core)
-                                        (builtins-except builtins &removed)
-                                        @(CoreModule.builtin-sources core)
-                                        new-signatures
-                                        @(CoreModule.type-declarations core)
-                                        @(CoreModule.constructors core)
-                                        @(CoreModule.recursive-types core)
-                                        @(CoreModule.interfaces core)
-                                        new-impls
-                                        @(CoreModule.overloads core)
-                                        @(CoreModule.system-includes core)
-                                        @(CoreModule.expressions core))))))
+              (Array.push-back! &branches
+                                (if concrete
+                                  (delete-branch c
+                                                 (DeriveFacts.managed facts)
+                                                 &delete-ref)
+                                  (generic-delete-branch c)))))
+          (Array.push-back! (DerivedDefinitions.functions derived)
+                            (CoreFunction.init (CoreRef.copy &fn-ref)
+                                               [(CoreRef.copy &param-ref)]
+                                               (Box.init
+                                                 (CoreExpr.Match -1
+                                                                 false
+                                                                 (Box.init
+                                                                   (CoreExpr.Reference -1
+                                                                                       (CoreRef.copy &param-ref)))
+                                                                 branches))))
+          (Array.push-back!
+            (DerivedDefinitions.implementations derived)
+            (CoreImplementation.init (CoreRef.copy &delete-ref)
+                                     (CoreRef.copy &fn-ref)))
+          (when concrete
+            (Array.push-back! (DerivedDefinitions.signatures derived)
+                              (CoreSignature.init (CoreRef.copy &fn-ref)
+                                                  (Box.init
+                                                    (CoreType.Function
+                                                      [(Box.init
+                                                         (CoreType.Named (String.copy &type-name)
+                                                                         []))]
+                                                      (Box.init (CoreType.Unit)))))))))))
+
+  (private derive-str!)
+  (hidden derive-str!)
+  (doc derive-str! "adds to `derived` a `str` and a `prn` for the type of
+`constructors`, whose result type is `result-type`, unless the program defines
+them. They render the constructor and its fields. A user-written `<T>.str` or
+`<T>.prn` replaces only its own member, as in the reference. The one `str` of a
+generic type serves all its instances.")
+  (defn derive-str! [facts constructors result-type derived]
+    (let-do [type-name (named-type-name result-type)
+             derive-str? (not
+               (Set.contains? (DeriveFacts.functions facts)
+                              &(String.append &type-name ".str")))
+             derive-prn? (not
+               (Set.contains? (DeriveFacts.functions facts)
+                              &(String.append &type-name ".prn")))]
+      (when (or derive-str? derive-prn?)
+        (let-do [fn-name (String.append &type-name
+                                        (if derive-str? ".str" ".prn"))
+                 ;; a qualified call site (`(T.str &x)`) makes resolution
+                 ;; declare a body-less builtin for the name: bind the derived
+                 ;; definition to that reference and drop the builtin
+                 fn-ref (match (builtin-reference facts &fn-name)
+                   (Maybe.Just existing)
+                     (do
+                       (Array.push-back! (DerivedDefinitions.removed derived)
+                                         (String.copy &fn-name))
+                       existing)
+                   (Maybe.Nothing)
+                     (CoreRef.init (CoreIR.global-id "derived" &fn-name)
+                                   (String.copy &fn-name)
+                                   true))
+                 param-ref (CoreRef.init (CoreIR.fresh-id!) @"self" false)
+                 deref-ref (PrimitiveRegistry.named "deref")
+                 copy-ref (PrimitiveRegistry.named "copy")
+                 ref-ref (PrimitiveRegistry.named "ref")
+                 branches (the (Array CoreMatchBranch) [])]
+          (for [ci 0 (Array.length constructors)]
+            (let [c (Array.unsafe-nth constructors ci)]
+              ;; without `String.concat` to join them, the fields are left
+              ;; out and only the constructor is shown
+              (Array.push-back! &branches
+                                (match-ref (DeriveFacts.concat facts)
+                                  (Maybe.Just concat-ref)
+                                    (fields-str-branch c
+                                                       &deref-ref
+                                                       &copy-ref
+                                                       &ref-ref
+                                                       concat-ref)
+                                  (Maybe.Nothing) (str-branch c)))))
+          (Array.push-back! (DerivedDefinitions.functions derived)
+                            (CoreFunction.init (CoreRef.copy &fn-ref)
+                                               [(CoreRef.copy &param-ref)]
+                                               (Box.init
+                                                 (CoreExpr.Match -1
+                                                                 true
+                                                                 (Box.init
+                                                                   (CoreExpr.Annotation -1
+                                                                                        (Box.init
+                                                                                          (CoreExpr.Reference -1
+                                                                                                              (CoreRef.copy &param-ref)))
+                                                                                        (Box.init
+                                                                                          (CoreType.Reference (Box.init (CoreType.copy result-type))
+                                                                                                              (CoreLifetime.Inferred 0)))))
+                                                                 branches))))
+          (when derive-str?
+            (Array.push-back!
+              (DerivedDefinitions.implementations derived)
+              (CoreImplementation.init (PrimitiveRegistry.str-reference)
+                                       (CoreRef.copy &fn-ref))))
+          (when derive-prn?
+            (Array.push-back!
+              (DerivedDefinitions.implementations derived)
+              (CoreImplementation.init (PrimitiveRegistry.named "prn")
+                                       (CoreRef.copy &fn-ref))))))))
+
+  (private identified)
+  (hidden identified)
+  (doc identified "returns `derived` with every node of its functions that has
+the id -1 given a fresh id.")
+  (defn identified [derived]
+    (DerivedDefinitions.init
+      (Array.copy-map &CoreIR.identified-function
+                      (DerivedDefinitions.functions &derived))
+      (Array.copy-map &CoreIR.identified-function
+                      (DerivedDefinitions.replaced &derived))
+      @(DerivedDefinitions.implementations &derived)
+      @(DerivedDefinitions.signatures &derived)
+      @(DerivedDefinitions.removed &derived)))
+
+  (doc type-definitions "returns what the program derives for the type whose
+constructors are `constructors`, in their order, given `facts`: its record
+accessors, its `copy`, its `delete`, its `str` and its `prn`.")
+  (defn type-definitions [facts constructors]
+    (let-do [derived (DerivedDefinitions.init [] [] [] [] [])]
+      (unless (Array.empty? constructors)
+        (let-do [first (Array.unsafe-nth constructors 0)
+                 result-type (Box.peek (CoreConstructorDeclaration.result first))]
+          (match (core-base-type-key result-type)
+            (Maybe.Just key)
+              (do
+                (for [i 0 (Array.length constructors)]
+                  (derive-accessors! facts
+                                     (Array.unsafe-nth constructors i)
+                                     &derived))
+                (derive-copy! facts constructors result-type &key &derived)
+                (derive-delete! facts constructors result-type &derived)
+                (derive-str! facts constructors result-type &derived))
+            (Maybe.Nothing) ())))
+      (identified derived)))
+
+  (doc pair-definitions "returns the body of `Pair.init-from-refs`, if the
+program declares it as a builtin: it is a Core function `(init (copy a) (copy
+b))`, given its body so it emits and links.")
+  (defn pair-definitions [facts]
+    (match (builtin-reference facts "Pair.init-from-refs")
+      (Maybe.Just reference)
+        (identified
+          (DerivedDefinitions.init [(make-init-from-refs &reference)]
+                                   []
+                                   []
+                                   []
+                                   [@"Pair.init-from-refs"]))
+      (Maybe.Nothing) (DerivedDefinitions.init [] [] [] [] [])))
+
+  (doc types "returns the constructors of `core` grouped by their type, in the
+order of each type's first constructor.")
+  (defn types [core]
+    (let-do [groups (the (Array (Array CoreConstructorDeclaration)) [])
+             keys (the (Array String) [])
+             constructors (CoreModule.constructors core)]
+      (for [i 0 (Array.length constructors)]
+        (let [c (Array.unsafe-nth constructors i)]
+          (match (core-base-type-key
+              (Box.peek (CoreConstructorDeclaration.result c)))
+            (Maybe.Just key)
+              (let-do [at -1]
+                (for [j 0 (Array.length &keys)]
+                  (when (String.= (Array.unsafe-nth &keys j) &key) (set! at j)))
+                (if (Int.< at 0)
+                  (do
+                    (Array.push-back! &keys key)
+                    (Array.push-back! &groups [@c]))
+                  (Array.push-back! (Array.unsafe-nth &groups at) @c)))
+            (Maybe.Nothing) ())))
+      groups))
+
+  (doc with-derived "returns `core` with what each of `derived` adds: their
+functions, their implementations and signatures, the bodies they give functions
+`core` defines, and without the builtins they replace.")
+  (defn with-derived [core derived]
+    (let-do [functions (Array.copy (CoreModule.functions core))
+             implementations (Array.copy (CoreModule.implementations core))
+             signatures (Array.copy (CoreModule.signatures core))
+             removed (the (Set String) (Set.create))
+             builtins (the (Array CoreBuiltin) [])]
+      (for [i 0 (Array.length derived)]
+        (let-do [found (Array.unsafe-nth derived i)]
+          (for [j 0 (Array.length (DerivedDefinitions.functions found))]
+            (Array.push-back! &functions
+                              @(Array.unsafe-nth (DerivedDefinitions.functions found)
+                                                 j)))
+          (for [j 0 (Array.length (DerivedDefinitions.replaced found))]
+            (let [replacement (Array.unsafe-nth (DerivedDefinitions.replaced found)
+                                                j)
+                  name (CoreRef.name (CoreFunction.reference replacement))]
+              (for [k 0 (Array.length &functions)]
+                (let [function (Array.unsafe-nth &functions k)]
+                  (when (String.=
+                      (CoreRef.name (CoreFunction.reference function))
+                      name)
+                    (Array.aset! &functions
+                                 k
+                                 (CoreFunction.init @(CoreFunction.reference function)
+                                                    @(CoreFunction.parameters replacement)
+                                                    @(CoreFunction.body replacement))))))))
+          (for [j 0 (Array.length (DerivedDefinitions.implementations found))]
+            (Array.push-back! &implementations
+                              @(Array.unsafe-nth
+                                (DerivedDefinitions.implementations found)
+                                j)))
+          (for [j 0 (Array.length (DerivedDefinitions.signatures found))]
+            (Array.push-back! &signatures
+                              @(Array.unsafe-nth (DerivedDefinitions.signatures found)
+                                                 j)))
+          (for [j 0 (Array.length (DerivedDefinitions.removed found))]
+            (Set.put! &removed
+                      (Array.unsafe-nth (DerivedDefinitions.removed found) j)))))
+      (for [i 0 (Array.length (CoreModule.builtins core))]
+        (let [builtin (Array.unsafe-nth (CoreModule.builtins core) i)
+              name (CoreRef.name (CoreBuiltin.reference builtin))]
+          (unless (Set.contains? &removed name)
+            (Array.push-back! &builtins @builtin))))
+      (CoreModule.init functions
+                       @(CoreModule.values core)
+                       builtins
+                       @(CoreModule.builtin-sources core)
+                       signatures
+                       @(CoreModule.type-declarations core)
+                       @(CoreModule.constructors core)
+                       @(CoreModule.recursive-types core)
+                       @(CoreModule.interfaces core)
+                       implementations
+                       @(CoreModule.overloads core)
+                       @(CoreModule.system-includes core)
+                       @(CoreModule.expressions core))))
+
+  (doc module "returns `core` with the functions the compiler derives for its
+types: record accessors, copies, deletes, strs and prns, one type at a time,
+and the body of `Pair.init-from-refs`.")
+  (defn module [core]
+    (let-do [facts (facts core)
+             groups (types core)
+             derived (the (Array DerivedDefinitions) [])]
+      (for [i 0 (Array.length &groups)]
+        (Array.push-back! &derived
+                          (type-definitions &facts (Array.unsafe-nth &groups i))))
+      (Array.push-back! &derived (pair-definitions &facts))
+      (with-derived core &derived))))

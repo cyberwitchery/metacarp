@@ -316,7 +316,8 @@ pty carries native stdin and terminal output; separately redirected stderr is
 preserved. a stable wake descriptor covers
 protocol replies, pty output, and worker exit across process replacement.
 `service.carp` serializes compiler access inside that process; `language.carp` adapts
-the shared reader and compiler observations. `display.carp` renders supplied
+the shared reader and the session's analysis of the buffer (`Session.analysis`,
+`ProgramQuery`). `display.carp` renders supplied
 ranges and pairs. it does not recognize language syntax. `engine.carp` adapts
 `Session` and `SessionJit`; `values.carp` owns typed result channels;
 `journal.carp` tracks source history.

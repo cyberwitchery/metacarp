@@ -1,0 +1,192 @@
+; a session holds what the batch compiler computes for Core's files and the
+; session's inputs, in order, as one program. the expected answers are what
+; batch gives for the same inputs.
+(load "../carp-session.carp")
+(Project.no-echo)
+(load "Test.carp")
+
+(use-all Test)
+
+(deftemplate monotonic-ms (Fn [] Double) "#include <time.h>
+double $NAME(void)" "$DECL {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return ((double)now.tv_sec * 1000.0) + ((double)now.tv_nsec / 1000000.0);
+}")
+
+(defn core-dir []
+  (match (IO.getenv "CARP_DIR")
+    (Maybe.Just root)
+      (if (or (String.ends-with? &root "/core")
+              (String.ends-with? &root "/core/"))
+        root
+        (String.append &root (if (String.ends-with? &root "/") "core" "/core")))
+    (Maybe.Nothing) (String.copy "../../../carp/Carp/core")))
+
+(doc commit "commits `text` under `id` and returns what the session answered:
+`ok`, or the diagnostic.")
+(defn commit [session id text]
+  (match (Session.upsert-input session &(SourceInput.init @id @text))
+    (Result.Success _) @"ok"
+    (Result.Error diagnostic)
+      (fmt "%s: %s"
+           (Diagnostic.phase &diagnostic)
+           (Diagnostic.message &diagnostic))))
+
+(doc cell-type "returns the type of the first form of the cell `text`, or the
+diagnostic.")
+(defn cell-type [session text]
+  (match (Session.infer-cell session &(SourceInput.init @"cell" @text))
+    (Result.Success report)
+      (let [forms (CellReport.forms &report)]
+        (if (Array.empty? forms)
+          @"<no form>"
+          @(SessionTypedEntity.type (Array.unsafe-nth forms 0))))
+    (Result.Error diagnostic)
+      (fmt "%s: %s"
+           (Diagnostic.phase &diagnostic)
+           (Diagnostic.message &diagnostic))))
+
+(defn later-input [base]
+  (let-do [session @base]
+    (ignore (commit &session "a" "(defn p-f [] 1)"))
+    (ignore (commit &session "b" "(defn p-g [] (p-f))"))
+    (let [answer (commit &session "a" "(defn p-f [] 1) (defn p-k [] (p-g))")]
+      (fmt "%s, %s" &answer &(cell-type &session "(p-k)")))))
+
+(defn recursion-across-inputs [base]
+  (let-do [session @base]
+    (ignore (commit &session "a" "(defn p-ping [n] (if (Int.= n 0) 0 1))"))
+    (ignore
+      (commit &session
+              "b"
+              "(defn p-pong [n] (if (Int.= n 0) 0 (p-ping (Int.dec n))))"))
+    (let [answer (commit &session
+                         "a"
+                         "(defn p-ping [n] (if (Int.= n 0) 0 (p-pong (Int.dec n))))")]
+      (fmt "%s, %s" &answer &(cell-type &session "(p-ping 3)")))))
+
+(defn use-across-inputs [base]
+  (let-do [session @base]
+    (ignore (commit &session "a" "(defmodule PLeft (defn pick [] 1))
+(defmodule PRight (defn pick [] true))"))
+    (ignore (commit &session "b" "(use PLeft)"))
+    (let-do [left (cell-type &session "(pick)")]
+      (ignore (commit &session "b" "(use PRight)"))
+      (fmt "%s, %s" &left &(cell-type &session "(pick)")))))
+
+(defn later-definition [base]
+  (let-do [session @base]
+    (ignore (commit &session "a" "(defn p-twice [] 1)"))
+    (ignore (commit &session "b" "(defn p-reads [] (p-twice))"))
+    (let [answer (commit &session "c" "(defn p-twice [] true)")]
+      (fmt "%s, %s" &answer &(cell-type &session "(p-reads)")))))
+
+(defn later-definition-of-another-kind [base]
+  (let-do [session @base]
+    (ignore (commit &session "a" "(defn p-kind [] 1)"))
+    (ignore (commit &session "b" "(defn p-calls-kind [] (p-kind))"))
+    (let [answer (commit &session "c" "(def p-kind (fn [] true))")]
+      (fmt "%s, %s, %d"
+           &answer
+           &(cell-type &session "(p-calls-kind)")
+           (Array.length &(Session.definitions &session))))))
+
+(defn type-by-position [base]
+  (let-do [session @base]
+    (ignore (commit &session "a" "(deftype PT [x Int])"))
+    (ignore (commit &session "b" "(defn p-tx [p] @(PT.x p))"))
+    (let [answer (commit &session "c" "(deftype PT [x Int y Int])")]
+      (fmt "%s, %s" &answer &(cell-type &session "(p-tx &(PT.init 1 2))")))))
+
+(defn macro-by-position [base]
+  (let-do [session @base]
+    (ignore (commit &session "a" "(defmacro p-m [] 1)"))
+    (ignore (commit &session "b" "(defn p-ma [] (p-m))"))
+    (ignore (commit &session "c" "(defmacro p-m [] true)"))
+    (ignore (commit &session "d" "(defn p-mb [] (p-m))"))
+    (fmt "%s, %s" &(cell-type &session "(p-ma)") &(cell-type &session "(p-mb)"))))
+
+(defn value-typed-by-reader [base]
+  (let-do [session @base]
+    (ignore (commit &session "a" "(def p-v (Maybe.Nothing))"))
+    (let [answer (commit &session
+                         "b"
+                         "(defn p-vr [] (match-ref &p-v (Maybe.Just x) (Int.inc @x) _ 0))")]
+      (fmt "%s, %s" &answer &(cell-type &session "p-v")))))
+
+(defn replaced-core-callee [base]
+  (let-do [session @base]
+    (commit &session "a" "(defmodule Int (defn even? [a] 1))")))
+
+(doc commit-ms "commits the definition numbered `i` and returns how long that
+took.")
+(defn commit-ms [session i]
+  (let-do [start (monotonic-ms)]
+    (ignore
+      (commit session
+              &(fmt "cost-%d" i)
+              &(fmt "(defn p-cost-%d [x] (Int.+ x %d))" i i)))
+    (Double.- (monotonic-ms) start)))
+
+(doc commit-cost-is-flat? "commits twelve definitions that do not depend on each
+other and checks that the last costs less than four times the first two.")
+(defn commit-cost-is-flat? [base]
+  (let-do [session @base
+           first (commit-ms &session 0)
+           second (commit-ms &session 1)
+           last 0.0]
+    (for [i 2 12] (set! last (commit-ms &session i)))
+    (IO.println
+      &(fmt
+        "  commits: first %.0f ms, second %.0f ms, twelfth %.0f ms"
+        first
+        second
+        last))
+    (Double.< last (Double.* 4.0 (Double.max first second)))))
+
+(defn main []
+  (match (Session.create &(core-dir))
+    (Result.Error diagnostic)
+      (do (IO.println (Diagnostic.message &diagnostic)) 1)
+    (Result.Success base)
+      (with-test t
+        (assert-equal t
+          "ok, Int"
+          &(later-input &base)
+          "an input can call a function of a later input")
+        (assert-equal t
+          "ok, Int"
+          &(recursion-across-inputs &base)
+          "functions of two inputs can call each other")
+        (assert-equal t
+          "Int, Bool"
+          &(use-across-inputs &base)
+          "a use holds for every input")
+        (assert-equal t
+          "ok, Bool"
+          &(later-definition &base)
+          "the last definition of a name is the one every input sees")
+        (assert-equal t
+          "ok, Bool, 2"
+          &(later-definition-of-another-kind &base)
+          "a later value replaces a function of its name, as any later binding does")
+        (assert-equal t
+          "ok, infer: in call to `p-tx`: cannot unify `PT--gen1` with `PT`"
+          &(type-by-position &base)
+          "a type means the declaration in effect where it is used")
+        (assert-equal t
+          "Int, Bool"
+          &(macro-by-position &base)
+          "a macro means the definition before its use")
+        (assert-equal t
+          "ok, (Maybe Int)"
+          &(value-typed-by-reader &base)
+          "a value's open type is decided by the definitions that read it")
+        (assert-equal t
+          "infer: in function `Int.odd?`: in call to `not`: cannot unify `Bool` with `Int`"
+          &(replaced-core-callee &base)
+          "an input that replaces a Core function rebinds Core's callers")
+        (assert-true t
+          (commit-cost-is-flat? &base)
+          "the cost of a commit does not grow with the program"))))

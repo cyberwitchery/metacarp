@@ -11,16 +11,6 @@ back the same double, as the reference prints double literals.")
              "String $NAME(double x)"
              "$DECL { char b[32]; snprintf(b, sizeof(b), \"%.17g\", x); String s = CARP_MALLOC(strlen(b)+1); strcpy(s, b); return s; }")
 
-(doc *hoist-serial* "numbers the locals that hoisted array literals get. It is
-shared by all bodies, because every global initializer renders into one C
-function.")
-(def *hoist-serial* 20000000)
-
-(doc *backend-local-cell* "gives out the ids of the locals the backend makes,
-such as cleanup, drop, branch, root and echo temporaries. It counts down from
-below the module's lowest local id, so they never clash with a binder.")
-(def *backend-local-cell* (the (Array Int) [-1048577]))
-
 (doc *lift-context* "is the ownership context of the body being lambda-lifted,
 or -1 for the roots. Each `ClosureFunction` keeps it, so its planned deletes can
 be found.")
@@ -29,25 +19,13 @@ be found.")
 `roots`. Stable lambda symbols include it.")
 (def *lift-owner-symbol* @"")
 
-(doc *stable-lambda-symbols* "is whether lifted lambdas get symbols from their
-expression id, owner and type instead of a counter. A session turns it on.")
-(def *stable-lambda-symbols* false)
-(doc *lambda-symbol-salt* "is put in the symbols of lifted lambdas, so cells of
-a JIT session can reuse expression ids.")
+(doc *lambda-symbol-salt* "is put in the symbols of lifted lambdas, so that a
+JIT session can give a cell's lambdas symbols of their own.")
 (def *lambda-symbol-salt* (String.copy ""))
 
-(doc seed-backend-locals! "starts `*backend-local-cell*` below the lowest local
-id of `specialized`.")
-(defn seed-backend-locals! [specialized]
-  (Array.aset! &*backend-local-cell*
-               0
-               (Int.dec (Specialize.min-local-id specialized))))
-
-(doc next-backend-local! "returns the next id for a local the backend makes.")
-(defn next-backend-local! []
-  (let-do [value @(Array.unsafe-nth &*backend-local-cell* 0)]
-    (Array.aset! &*backend-local-cell* 0 (Int.dec value))
-    value))
+(doc next-backend-local! "returns the id of a local the backend makes, such as a
+cleanup, drop, branch, root or echo temporary.")
+(defn next-backend-local! [] (CoreIR.fresh-id!))
 
 (doc full-float-string "returns `x` with 9 significant digits, enough to read
 back the same float.")
@@ -98,41 +76,47 @@ lifted out of the roots.")
    closures (Array ClosureFunction)
    contexts (Array Int)])
 
-(doc BackendLineMap "is the source position of each expression, by expression
-id. `files`, `lines` and `columns` run parallel. An empty file or a line below 1
-means the compiler made the expression.")
-(deftype BackendLineMap
-  [files (Array String)
-   lines (Array Int)
-   columns (Array Int)])
+(doc BackendPosition "is where an expression is written: its `file`, `line`
+and byte `column`.")
+(deftype BackendPosition [file String
+                          line Int
+                          column Int])
+
+(doc BackendLineMap "is the source position of expressions, by expression id.
+An expression with no position, or one on a line below 1, was made by the
+compiler.")
+(deftype BackendLineMap [positions (Map Int BackendPosition)])
 
 (defmodule BackendLineMap
   (doc empty "returns a map with no positions.")
-  (defn empty [] (BackendLineMap.init [] [] []))
+  (defn empty [] (BackendLineMap.init (Map.create)))
 
-  (doc enabled? "checks whether `map` has a line table.")
-  (defn enabled? [map] (Int.> (Array.length (BackendLineMap.lines map)) 0))
+  (doc enabled? "checks whether `map` has any position.")
+  (defn enabled? [map] (not (Map.empty? (BackendLineMap.positions map))))
+
+  (doc put! "puts expression `id` at `line` and `column` of `file`.")
+  (defn put! [map id file line column]
+    (Map.put! (BackendLineMap.positions map)
+              &id
+              &(BackendPosition.init @file line column)))
 
   (doc line-of "returns the line of expression `id`, or -1.")
   (defn line-of [map id]
-    (let [lines (BackendLineMap.lines map)]
-      (if (and (Int.>= id 0) (Int.< id (Array.length lines)))
-        @(Array.unsafe-nth lines id)
-        -1)))
+    (match (Map.get-maybe (BackendLineMap.positions map) &id)
+      (Maybe.Just position) @(BackendPosition.line &position)
+      (Maybe.Nothing) -1))
 
   (doc column-of "returns the byte column of expression `id`, or 0.")
   (defn column-of [map id]
-    (let [columns (BackendLineMap.columns map)]
-      (if (and (Int.>= id 0) (Int.< id (Array.length columns)))
-        @(Array.unsafe-nth columns id)
-        0)))
+    (match (Map.get-maybe (BackendLineMap.positions map) &id)
+      (Maybe.Just position) @(BackendPosition.column &position)
+      (Maybe.Nothing) 0))
 
   (doc file-of "returns the file of expression `id`, or the empty string.")
   (defn file-of [map id]
-    (let [files (BackendLineMap.files map)]
-      (if (and (Int.>= id 0) (Int.< id (Array.length files)))
-        @(Array.unsafe-nth files id)
-        @""))))
+    (match (Map.get-maybe (BackendLineMap.positions map) &id)
+      (Maybe.Just position) @(BackendPosition.file &position)
+      (Maybe.Nothing) @"")))
 
 (doc BackendModule "is a module ready for a backend. `declarations` holds its
 declarations and `roots` its top-level forms. `constructors`, `system-includes`
@@ -413,54 +397,41 @@ variables are an error.")
                                   (String.copy symbol)
                                   [(Box.init argument)])))
 
-  (private next-hoist)
-  (hidden next-hoist)
-  (defn next-hoist [counter]
-    (let-do [value @(Array.unsafe-nth counter 0)]
-      (Array.aset! counter 0 (Int.inc value))
-      value))
-
   (private hoist-collect)
   (hidden hoist-collect)
   (private hoist-collect-array)
   (hidden hoist-collect-array)
   ;; forward declaration: statement-shaped arguments recurse back into
   ;; hoist-node (defined below) so literals inside them still get lifted.
-  (sig hoist-node (Fn [(Ref SpecializedExpr) (Ref (Array Int))] SpecializedExpr))
+  (sig hoist-node (Fn [(Ref SpecializedExpr)] SpecializedExpr))
   (sig hoist-collect
        (Fn
-         [(Ref SpecializedExpr)
-          (Ref (Array (Pair CoreRef SpecializedExpr)))
-          (Ref (Array Int))]
+         [(Ref SpecializedExpr) (Ref (Array (Pair CoreRef SpecializedExpr)))]
          SpecializedExpr))
   (sig hoist-collect-array
        (Fn
          [(Ref (Array (Box SpecializedExpr)))
-          (Ref (Array (Pair CoreRef SpecializedExpr)))
-          (Ref (Array Int))]
+          (Ref (Array (Pair CoreRef SpecializedExpr)))]
          (Array (Box SpecializedExpr))))
-  (defn hoist-collect-array [args cell counter]
+  (defn hoist-collect-array [args cell]
     (let-do [result (the (Array (Box SpecializedExpr)) [])]
       (for [i 0 (Array.length args)]
         (Array.push-back! &result
                           (Box.init
                             (hoist-collect (Box.peek (Array.unsafe-nth args i))
-                                           cell
-                                           counter))))
+                                           cell))))
       result))
 
   (doc hoist-collect "rewrites the value `expr`, moving each heap array literal
 into a new binding in `cell` and putting a reference to it in its place. It
 looks through calls, `ref` and annotations, and into static array literals.
 Forms that open a scope are hoisted with `hoist-node`.")
-  (defn hoist-collect [expr cell counter]
+  (defn hoist-collect [expr cell]
     (match-ref expr
       (SpecializedExpr.ArrayLit id type elements)
-      (let-do [hoisted (hoist-collect-array elements cell counter)
-               fresh-id (next-hoist counter)
-               fresh (CoreRef.init fresh-id
-                                   (String.concat &[@"_hoist" (Int.str fresh-id)])
-                                   false)]
+      (let-do [hoisted (hoist-collect-array elements cell)
+               fresh-id (CoreIR.fresh-id!)
+               fresh (CoreRef.init fresh-id @"_hoist" false)]
         (Array.push-back! cell
                           (Pair.init (CoreRef.copy &fresh)
                                      (SpecializedExpr.ArrayLit @id
@@ -472,39 +443,37 @@ Forms that open a scope are hoisted with `hoist-node`.")
       ;; statement-shaped forms in value position keep their own scopes; their
       ;; inner literals are lifted by recursing at statement level.
       (SpecializedExpr.Do _ _ _)
-      (hoist-node expr counter)
+      (hoist-node expr)
       (SpecializedExpr.Let _ _ _ _ _)
-      (hoist-node expr counter)
+      (hoist-node expr)
       (SpecializedExpr.If _ _ _ _ _)
-      (hoist-node expr counter)
+      (hoist-node expr)
       (SpecializedExpr.Match _ _ _ _ _)
-      (hoist-node expr counter)
+      (hoist-node expr)
       (SpecializedExpr.While _ _ _ _)
-      (hoist-node expr counter)
+      (hoist-node expr)
       ;; a static array literal itself is stack storage (never hoisted), but
       ;; heap-array ELEMENTS inside it must still be lifted.
       (SpecializedExpr.StaticArrayLit id type elements)
       (SpecializedExpr.StaticArrayLit @id
                                       (Box.init (MonoType.copy (Box.peek type)))
-                                      (hoist-collect-array elements cell counter))
+                                      (hoist-collect-array elements cell))
       (SpecializedExpr.GlobalCall id type reference signature symbol args)
       (SpecializedExpr.GlobalCall @id
                                   (Box.init (MonoType.copy (Box.peek type)))
                                   (CoreRef.copy reference)
                                   (Box.init (MonoType.copy (Box.peek signature)))
                                   (String.copy symbol)
-                                  (hoist-collect-array args cell counter))
+                                  (hoist-collect-array args cell))
       (SpecializedExpr.Call id type callee args)
       (SpecializedExpr.Call @id
                             (Box.init (MonoType.copy (Box.peek type)))
-                            (Box.init
-                              (hoist-collect (Box.peek callee) cell counter))
-                            (hoist-collect-array args cell counter))
+                            (Box.init (hoist-collect (Box.peek callee) cell))
+                            (hoist-collect-array args cell))
       (SpecializedExpr.Annotation id type inner annotation)
       (SpecializedExpr.Annotation @id
                                   (Box.init (MonoType.copy (Box.peek type)))
-                                  (Box.init
-                                    (hoist-collect (Box.peek inner) cell counter))
+                                  (Box.init (hoist-collect (Box.peek inner) cell))
                                   (Box.init (CoreType.copy (Box.peek annotation))))
       _
       (SpecializedExpr.copy expr)))
@@ -531,7 +500,7 @@ must be freed: neither `inner` nor another hoisted literal moves it.")
 that `hoist-freed?` allows after `inner` runs. A unit result becomes `(do inner
 frees...)`; any other result is kept in a temporary while the frees run. The
 wrappers keep the id of `inner`, so planned deletes still find it.")
-  (defn wrap-hoisted [cell inner counter]
+  (defn wrap-hoisted [cell inner]
     (if (Int.= 0 (Array.length cell))
       (SpecializedExpr.copy &inner)
       ;; Ownership planning ran before hoisting and keys every scheduled
@@ -560,11 +529,8 @@ wrappers keep the id of `inner`, so planned deletes still find it.")
                                                         &sentinel))))))
             (set! core
                   (SpecializedExpr.Do inner-id (Box.init (Type.unit)) elems)))
-          (let-do [result-id (next-hoist counter)
-                   result-ref (CoreRef.init result-id
-                                            (String.concat &[@"_hoistr"
-                                                             (Int.str result-id)])
-                                            false)
+          (let-do [result-id (CoreIR.fresh-id!)
+                   result-ref (CoreRef.init result-id @"_hoistr" false)
                    elems (the (Array (Box SpecializedExpr)) [])]
             (for [k 0 (Array.length cell)]
               (let [idx (Int.- (Int.- (Array.length cell) 1) k)
@@ -612,12 +578,10 @@ wrappers keep the id of `inner`, so planned deletes still find it.")
   (hidden hoist-node)
   (private hoist-branches)
   (hidden hoist-branches)
-  (sig hoist-node (Fn [(Ref SpecializedExpr) (Ref (Array Int))] SpecializedExpr))
+  (sig hoist-node (Fn [(Ref SpecializedExpr)] SpecializedExpr))
   (sig hoist-branches
-       (Fn
-         [(Ref (Array SpecializedMatchBranch)) (Ref (Array Int))]
-         (Array SpecializedMatchBranch)))
-  (defn hoist-branches [branches counter]
+       (Fn [(Ref (Array SpecializedMatchBranch))] (Array SpecializedMatchBranch)))
+  (defn hoist-branches [branches]
     (let-do [result (the (Array SpecializedMatchBranch) [])]
       (for [i 0 (Array.length branches)]
         (let [branch (Array.unsafe-nth branches i)]
@@ -626,13 +590,12 @@ wrappers keep the id of `inner`, so planned deletes still find it.")
                                                          @(SpecializedMatchBranch.bindings branch)
                                                          (Box.init
                                                            (hoist-node
-                                                             (Box.peek (SpecializedMatchBranch.body branch))
-                                                             counter))))))
+                                                             (Box.peek (SpecializedMatchBranch.body branch))))))))
       result))
 
   (doc hoist-node "moves heap array literals out of value positions in `expr`,
 so they only appear as `let` values, which the backend can allocate.")
-  (defn hoist-node [expr counter]
+  (defn hoist-node [expr]
     (match-ref expr
       (SpecializedExpr.Do id type elements)
         (let-do [result (the (Array (Box SpecializedExpr)) [])]
@@ -640,8 +603,7 @@ so they only appear as `let` values, which the backend can allocate.")
             (Array.push-back! &result
                               (Box.init
                                 (hoist-node (Box.peek (Array.unsafe-nth elements
-                                                                        i))
-                                            counter))))
+                                                                        i))))))
           (SpecializedExpr.Do @id
                               (Box.init (MonoType.copy (Box.peek type)))
                               result))
@@ -651,95 +613,80 @@ so they only appear as `let` values, which the backend can allocate.")
                    (SpecializedExpr.ArrayLit vid vtype velems)
                    (SpecializedExpr.ArrayLit @vid
                                              (Box.init (MonoType.copy (Box.peek vtype)))
-                                             (hoist-collect-array velems
-                                                                  &cell
-                                                                  counter))
+                                             (hoist-collect-array velems &cell))
                    ;; a binding whose value is itself a scope (as RefLift produces
                    ;; when it lifts `&(let ...)`) must be recursed into as a
                    ;; statement context so array literals nested inside it are
                    ;; hoisted; `hoist-collect` would otherwise leave them in value
                    ;; position.
                    (SpecializedExpr.Let _ _ _ _ _)
-                   (hoist-node (Box.peek value) counter)
+                   (hoist-node (Box.peek value))
                    (SpecializedExpr.Do _ _ _)
-                   (hoist-node (Box.peek value) counter)
+                   (hoist-node (Box.peek value))
                    (SpecializedExpr.If _ _ _ _ _)
-                   (hoist-node (Box.peek value) counter)
+                   (hoist-node (Box.peek value))
                    (SpecializedExpr.Match _ _ _ _ _)
-                   (hoist-node (Box.peek value) counter)
+                   (hoist-node (Box.peek value))
                    (SpecializedExpr.While _ _ _ _)
-                   (hoist-node (Box.peek value) counter)
+                   (hoist-node (Box.peek value))
                    ;; a let-bound `set!` (the `ignored-x (set! ...)` idiom) is
                    ;; statement-shaped too: its value needs the Set arm's own
                    ;; hoisting, not value-position collection.
                    (SpecializedExpr.Set _ _ _ _)
-                   (hoist-node (Box.peek value) counter)
+                   (hoist-node (Box.peek value))
                    _
-                   (hoist-collect (Box.peek value) &cell counter))]
+                   (hoist-collect (Box.peek value) &cell))]
           (wrap-hoisted &cell
                         (SpecializedExpr.Let @id
                                              (Box.init (MonoType.copy (Box.peek type)))
                                              (CoreRef.copy reference)
                                              (Box.init new-value)
-                                             (Box.init (hoist-node (Box.peek body)
-                                                                   counter)))
-                        counter))
+                                             (Box.init (hoist-node (Box.peek body))))))
       (SpecializedExpr.If id type condition then-branch else-branch)
         (let-do [cell (the (Array (Pair CoreRef SpecializedExpr)) [])
-                 new-condition (hoist-collect (Box.peek condition) &cell counter)]
+                 new-condition (hoist-collect (Box.peek condition) &cell)]
           (wrap-hoisted &cell
                         (SpecializedExpr.If @id
                                             (Box.init (MonoType.copy (Box.peek type)))
                                             (Box.init new-condition)
-                                            (Box.init
-                                              (hoist-node (Box.peek then-branch)
-                                                          counter))
-                                            (Box.init
-                                              (hoist-node (Box.peek else-branch)
-                                                          counter)))
-                        counter))
+                                            (Box.init (hoist-node (Box.peek then-branch)))
+                                            (Box.init (hoist-node (Box.peek else-branch))))))
       (SpecializedExpr.While id type condition body)
         (SpecializedExpr.While @id
                                (Box.init (MonoType.copy (Box.peek type)))
                                (Box.init
                                  (SpecializedExpr.copy (Box.peek condition)))
-                               (Box.init (hoist-node (Box.peek body) counter)))
+                               (Box.init (hoist-node (Box.peek body))))
       (SpecializedExpr.Set id type reference value)
         (let-do [cell (the (Array (Pair CoreRef SpecializedExpr)) [])
-                 new-value (hoist-collect (Box.peek value) &cell counter)]
+                 new-value (hoist-collect (Box.peek value) &cell)]
           (wrap-hoisted &cell
                         (SpecializedExpr.Set @id
                                              (Box.init (MonoType.copy (Box.peek type)))
                                              (CoreRef.copy reference)
-                                             (Box.init new-value))
-                        counter))
+                                             (Box.init new-value))))
       (SpecializedExpr.Match id type by-reference scrutinee branches)
         (let-do [cell (the (Array (Pair CoreRef SpecializedExpr)) [])
-                 new-scrutinee (hoist-collect (Box.peek scrutinee) &cell counter)]
+                 new-scrutinee (hoist-collect (Box.peek scrutinee) &cell)]
           (wrap-hoisted &cell
                         (SpecializedExpr.Match @id
                                                (Box.init (MonoType.copy (Box.peek type)))
                                                @by-reference
                                                (Box.init new-scrutinee)
-                                               (hoist-branches branches counter))
-                        counter))
+                                               (hoist-branches branches))))
       (SpecializedExpr.Lambda id type parameters body)
         (SpecializedExpr.Lambda @id
                                 (Box.init (MonoType.copy (Box.peek type)))
                                 (Array.copy parameters)
-                                (Box.init (hoist-node (Box.peek body) counter)))
+                                (Box.init (hoist-node (Box.peek body))))
       _
         (let-do [cell (the (Array (Pair CoreRef SpecializedExpr)) [])
-                 atomized (hoist-collect expr &cell counter)]
-          (wrap-hoisted &cell atomized counter))))
+                 atomized (hoist-collect expr &cell)]
+          (wrap-hoisted &cell atomized))))
 
   (doc hoist-array-literals "moves the heap array literals of one body out of
 value positions, so the backend can allocate and free them.")
-  (defn hoist-array-literals [expr]
-    (let-do [counter (the (Array Int) [*hoist-serial*])
-             lifted (hoist-node expr &counter)]
-      (set! *hoist-serial* @(Array.unsafe-nth &counter 0))
-      lifted))
+  (defn hoist-array-literals [expr] (hoist-node expr))
 
   (private lift-in-expr)
   (hidden lift-in-expr)
@@ -793,6 +740,21 @@ value positions, so the backend can allocate and free them.")
                                                              closures))))))
       result))
 
+  (private lifted-symbol)
+  (hidden lifted-symbol)
+  (doc lifted-symbol "returns the C symbol of the lambda numbered `ordinal` in
+the body being lifted, with the prefix `prefix` and the type `type`. It depends
+only on the body's symbol, the lambda's place in it and its type.")
+  (defn lifted-symbol [prefix ordinal type]
+    (String.append prefix
+                   &(CAbi.identifier
+                     &(CAbi.mangle
+                       &(fmt "%s%s_%d"
+                             &*lambda-symbol-salt*
+                             &*lift-owner-symbol*
+                             ordinal)
+                       type))))
+
   (doc lift-in-expr "replaces each lambda in `expr` with a reference to a new
 top-level function. A non-capturing lambda becomes a function value without an
 environment. A capturing one becomes a closure construction.")
@@ -805,18 +767,14 @@ environment. A capturing one becomes a closure construction.")
                                            closures)
                  captures (CaptureAnalysis.free-variables &lifted-body
                                                           parameters)
-                 fresh-id (if *stable-lambda-symbols* @id (next-hoist counter))]
+                 ordinal (let-do [next @(Array.unsafe-nth counter 0)]
+                   (Array.aset! counter 0 (Int.inc next))
+                   next)
+                 fresh-id (CoreIR.fresh-id!)]
           (if (Int.= 0 (Array.length &captures))
-            (let-do [symbol (if *stable-lambda-symbols*
-                       (String.append "_carp_lambda_"
-                                      &(CAbi.identifier
-                                        &(CAbi.mangle
-                                          &(fmt "%s%s_%d"
-                                                &*lambda-symbol-salt*
-                                                &*lift-owner-symbol*
-                                                fresh-id)
-                                          (Box.peek type))))
-                       (String.concat &[@"_carp_lambda_" (Int.str fresh-id)]))
+            (let-do [symbol (lifted-symbol "_carp_lambda_"
+                                           ordinal
+                                           (Box.peek type))
                      reference (CoreRef.init fresh-id (String.copy &symbol) true)]
               (Array.push-back! lifted
                                 (SpecializedBody.init
@@ -832,26 +790,12 @@ environment. A capturing one becomes a closure construction.")
                                            (Box.init (MonoType.copy (Box.peek type)))
                                            symbol
                                            false))
-            (let-do [lambda-symbol (if *stable-lambda-symbols*
-                       (String.append "_carp_lambda_"
-                                      &(CAbi.identifier
-                                        &(CAbi.mangle
-                                          &(fmt "%s%s_%d"
-                                                &*lambda-symbol-salt*
-                                                &*lift-owner-symbol*
-                                                fresh-id)
-                                          (Box.peek type))))
-                       (String.concat &[@"_carp_lambda_" (Int.str fresh-id)]))
-                     closure-symbol (if *stable-lambda-symbols*
-                       (String.append "_carp_closure_"
-                                      &(CAbi.identifier
-                                        &(CAbi.mangle
-                                          &(fmt "%s%s_%d"
-                                                &*lambda-symbol-salt*
-                                                &*lift-owner-symbol*
-                                                fresh-id)
-                                          (Box.peek type))))
-                       (String.concat &[@"_carp_closure_" (Int.str fresh-id)]))
+            (let-do [lambda-symbol (lifted-symbol "_carp_lambda_"
+                                                  ordinal
+                                                  (Box.peek type))
+                     closure-symbol (lifted-symbol "_carp_closure_"
+                                                   ordinal
+                                                   (Box.peek type))
                      capture-exprs (the (Array (Box SpecializedExpr)) [])]
               ;; A capture is COPIED into the environment, so the construction
               ;; only READS the captured binder — the enclosing scope keeps
@@ -1007,7 +951,7 @@ environment. A capturing one becomes a closure construction.")
 `specialized`. Non-capturing callbacks are added to the bodies and capturing
 ones become closures.")
   (defn lift-lambdas [specialized]
-    (let-do [counter (the (Array Int) [30000000])
+    (let-do [counter (the (Array Int) [0])
              lifted (the (Array SpecializedBody) [])
              lifted-contexts (the (Array Int) [])
              closures (the (Array ClosureFunction) [])
@@ -1024,6 +968,8 @@ ones become closures.")
           (Array.push-back! &contexts i)
           (set! *lift-owner-symbol*
                 @(Specialization.symbol (SpecializedBody.specialization body)))
+          ; lambdas are numbered within the body they are lifted from
+          (Array.aset! &counter 0 0)
           (Array.push-back! &new-bodies
                             (SpecializedBody.init @(SpecializedBody.specialization body)
                                                   @(SpecializedBody.parameters body)
@@ -1037,6 +983,7 @@ ones become closures.")
             (Array.push-back! &lifted-contexts i))))
       (set! *lift-context* -1)
       (set! *lift-owner-symbol* @"roots")
+      (Array.aset! &counter 0 0)
       (for [i 0 (Array.length roots)]
         (Array.push-back! &new-roots
                           (Box.init
@@ -1063,13 +1010,8 @@ ones become closures.")
         closures
         contexts)))
 
-  (doc use-stable-lambda-symbols! "makes lifted lambdas get symbols from their
-expression id, owner and type if `enabled` is true. A session turns it on.")
-  (defn use-stable-lambda-symbols! [enabled]
-    (set! *stable-lambda-symbols* enabled))
-
   (doc use-lambda-symbol-salt! "puts `salt` in the symbols of lifted lambdas. A
-JIT session sets one per cell, since cells can reuse expression ids.")
+JIT session sets one per cell.")
   (defn use-lambda-symbol-salt! [salt]
     (set! *lambda-symbol-salt* (String.copy salt)))
 
@@ -2254,7 +2196,7 @@ their results.")
              n (Array.length contexts)]
       (for [i 0 n]
         (match-ref (Array.unsafe-nth contexts i)
-          (OwnershipContext.Roots _) (set! found i)
+          (OwnershipContext.Roots) (set! found i)
           _ ()))
       found))
 
@@ -2333,8 +2275,8 @@ body. A lifted callback only matches deletes of the body it came from.")
               context (if (and (Int.>= planned 0)
                                (Int.< planned (Array.length contexts)))
                 (match-ref (Array.unsafe-nth contexts planned)
-                  (OwnershipContext.Definition _ _ _ _) planned
-                  (OwnershipContext.Roots _) -1)
+                  (OwnershipContext.Definition _ _ _) planned
+                  (OwnershipContext.Roots) -1)
                 -1)]
           (SpecializedBody.set-body! body
                                      (Box.init
@@ -2401,18 +2343,13 @@ deletes that `ownership` plans into its bodies, roots and closures.")
                                       delete-symbols
                                       copy-symbols
                                       echo]
-    (do
-      (seed-backend-locals! specialized)
-      ; keep hoisted names above the user's global ids
-      (set! *hoist-serial*
-            (Int.max 20000000 (Int.inc (Specialize.max-global-id specialized))))
-      (match (prepare-cleanup specialized ownership delete-symbols echo)
-        (Result.Success rewritten)
-          (module (LiftedModule.module &rewritten)
-                  (LiftedModule.closures &rewritten)
-                  delete-symbols
-                  copy-symbols)
-        (Result.Error error) (Result.Error error))))
+    (match (prepare-cleanup specialized ownership delete-symbols echo)
+      (Result.Success rewritten)
+        (module (LiftedModule.module &rewritten)
+                (LiftedModule.closures &rewritten)
+                delete-symbols
+                copy-symbols)
+      (Result.Error error) (Result.Error error)))
 
   (doc module-with-ownership "lowers `specialized` with the deletes that
 `ownership` plans inserted. `delete-symbols` and `copy-symbols` map type keys to

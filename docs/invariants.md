@@ -21,26 +21,25 @@ each entry is tagged:
 
 **invariant.** every rewrite from `CoreExpr` through `SpecializedExpr` to
 backend lowering copies the node's id. nodes synthesized after resolution use
-`-1` or draw from an allocator seeded past the module's watermark:
-`seed-backend-locals!` counts down from below the lowest real local, and
-`*hoist-serial*` is raised above every specialized global id.
+`-1` or a fresh id from `CoreIR.fresh-id!`, which no other node in the process
+has.
 
-**participants.** carp-ir (`CoreIR.renumber`, `CoreIR.index-call-sites`,
-`identify-generated`), carp-infer (node types keyed by owner and id),
-carp-specialize (calls resolved by id), carp-ownership (`OwnershipAction`
-sites, duplicate-id rejection per context), carp-backend (`ScopeDelete.site`,
-match-temp naming), the source map (`backend-line-map` and `BackendLineMap`
-lookups, keyed by id), carp-session provenance (`CoreProvenance.node-span`).
+**participants.** carp-ir (`CoreIR.fresh-id!`, `CoreIR.global-id`),
+carp-infer (node types keyed by owner and id), carp-specialize (calls resolved
+by id), carp-ownership (`OwnershipAction` sites, duplicate-id rejection per
+context), carp-backend (`ScopeDelete.site`), the source map
+(`backend-line-map` and `BackendLineMap` lookups, keyed by id), and program
+provenance (`CoreProvenance.node-span`).
 
 **why.** ids are the only cross-phase join key. types, spans, ownership
 actions and line directives all attach by id. the ir carries none of them.
 
-**failure mode.** a pass that clones a subtree without renumbering: ownership
-rejects duplicates within a context, which is loud, but the source map and
-session span lookups return the first match. the debugger points at the wrong
-line, session reports carry the wrong span, and no gate fires. a pass that
-renumbers real nodes detaches session identity reuse and `#line` mapping in the
-same silent way.
+**failure mode.** a pass that clones a subtree without giving the clone fresh
+ids: ownership rejects duplicates within a context, which is loud, but the
+source map and span lookups return the first match. the debugger points at the
+wrong line, editor answers carry the wrong span, and no gate fires. a pass that
+gives real nodes new ids detaches them from their spans and their `#line`
+mapping in the same silent way.
 
 **enforced by.** validation for globals only (`CoreIR.duplicate-global-id`, per
 category), ownership's per-context uniqueness check, and otherwise convention.
@@ -49,21 +48,22 @@ on the same binder are different sites with one binder id.
 
 **before changing, inspect.** `Ownership.prepare`'s id validation,
 `cleanup-for`'s matching on binder and site, `backend-line-map`,
-`Resolve.module-with-provenance-against-reusing`, `identify-generated`.
+`CoreIR.fresh-id!`.
 
 ### 2. id ranges must never carry semantics [implementation]
 
 **invariant.** no behavior may branch on the numeric range of an id.
-provenance lives in explicit registries, such as
-`DeriveContext.fallback-str-ids` in carp-derive.
+provenance lives in explicit records: a `TypeRecord` keeps what derivation
+made for its type, and a `DefinitionRecord` names the form it came from.
 
 **failure mode.** a range check ties correctness to the allocation strategy.
-any allocator change then changes semantics between builds.
+any allocator change then changes semantics between builds, and ids depend on
+what the process did before (see 4).
 
 **enforced by.** convention only.
 
 **before changing.** grep for comparisons against large integer literals near
-id handling, and check `fallback-str-ids` and any new provenance registry.
+id handling.
 
 ### 3. cross-category id sharing is identity, not duplication [implementation]
 
@@ -77,72 +77,66 @@ validator's category map disables the check there, silently.
 **enforced by.** the carp-ir suite, which asserts cross-category sharing as
 identity.
 
-### 4. allocation order is part of the abi [implementation]
+### 4. emitted code does not depend on id values [implementation]
 
-**invariant.** ids reach c symbol names: local names, hoist serials and
-mangles. id allocation therefore has to be deterministic, and the
-byte-identical fixed point of generations 2 and 3
-(`scripts/check-fixed-point.sh`) is a determinism gate over the whole compiler.
+**invariant.** ids are unique in the process, and a program an editor derives
+many times gets different ids each time, so no c name is built from one. a
+local is named by its carp name, with a counter per c function where names
+repeat (`CBackend.local-symbol`); match temporaries count per function; a
+lifted lambda's symbol is its owner's symbol, its place in the owner and its
+type (`lifted-symbol`).
 
-**failure mode.** any nondeterministic iteration or allocation shows up as a
-fixed-point failure. a change that perturbs an early id renames every
-downstream symbol.
+**failure mode.** a name built from an id makes the same program compile to
+different c depending on what the process did before. a cold compile cannot
+show it, since it derives the program once.
 
-**enforced by.** the fixed point, on every commit and on two operating systems.
+**enforced by.** `the code of a cell does not depend on what was edited before`
+in the session oracle and `cross-session-emits-are-deterministic?` in the
+session suite. the byte-identical fixed point of generations 2 and 3
+(`scripts/check-fixed-point.sh`) catches nondeterminism within one compile.
 
-**before changing** any allocator: run `run-assurance.sh self`, not only the
-phase suites.
+**before changing.** anything that renders an id into text that reaches c.
 
 ---
 
 ## inference
 
-### 5. merged inference results carry an empty substitution; every trace is normalized by the run that produced it [implementation]
+### 5. inference traces are solved before anything stores them [implementation]
 
-**invariant.** an `InferredModule` handed to the back half
-(`CarpCompiler.compile-inferred-module-with`) that was merged from several
-inference runs contains no trace type that still needs a substitution. its
-`substitution` field is empty by construction. `InferenceAnalysis.normalize`
-and `InferenceAnalysis.append` in `carp-infer/analysis.carp` own this merge
-boundary. `NormalizedAnalysis` has no substitution and is the only input
-`append` accepts.
+**invariant.** every type in an `InferredModule` is final: inference applies
+its solution before it returns, and the module has no substitution. a program
+combines the types of runs: `reinfer!` infers only the definitions an edit
+touched, against the schemes of the rest, and the records it did not infer
+again keep the types an earlier run gave them. `Program.inferred-module` joins
+them for lowering, and specialization reads them as they are.
 
-**why.** batch code in carp-specialize, and the
-`SpecializeWork.normalized-node-types` memo, repair raw traces by applying
-`InferredModule.substitution`. for a merged module that is empty, and
-`Type.apply`'s fast path for an empty substitution makes the omission silent.
+**failure mode.** a trace that keeps a solver variable specializes as a
+variable of another run. it fails with an unresolved-variable or non-concrete
+rejection, or unifies with an unrelated variable of the same number, and only
+in a program edited into that state.
 
-**failure mode.** traces that keep solver variables specialize fine until a
-later commit makes a dormant polymorphic definition reachable. then they fail
-with an unresolved-variable or non-concrete rejection, far from the mistake.
+**enforced by.** the type, which has nothing to apply, and the edit tests of
+the program and session suites, which lower after partial inference.
 
-**enforced by.** the `NormalizedAnalysis` input type, the independent solver
-space test in `carp-infer/test/analysis.carp`, and
-`emits-after-committed-empty-map?` in `carp-session/test/core.carp`.
+**before changing.** anything in carp-infer that returns trace types before
+the final solution is applied.
 
-**before changing.** anything that caches or persists a trace type across a
-merge boundary, `InferenceAnalysis.with-environment`, `session-analysis`, and
-the `InferenceAnalysis.append-inferred` call in the session's `finish-overlay`.
+### 6. records are shared between versions of a program and never changed once shared [implementation]
 
-`Infer.module-from-base` (see 10) is not a merge in this sense. it continues
-the base's run: the solver starts from the base's substitution and the
-variable counter from the base's next unused variable, so the traces of both
-halves live in one variable space and the result's substitution extends the
-base's. that is what lets it keep the base's traces raw. joining two runs that
-each started at variable 0 is a merge, and goes through the path above.
+`Program.with-inputs` keeps the inputs, forms, definitions, types and instances
+an edit does not touch by sharing their `Rc` records with the version it starts
+from, and several versions are alive at once: the language server's base
+program and the program of each open file, a session's program and the
+candidate a commit derives. a record is changed only while it is built, before
+it is wrapped; one taken from a program is copied before it is changed
+(`expand-program` copies the old form records it declares again). changing a
+shared record changes every version that holds it, and the version it was not
+meant for answers with types or diagnostics of another edit.
 
-### 6. the normalized-base memo is valid only because the base is immutable and `set-overlay!` is the only overlay mutation point [implementation]
+**enforced by.** convention, and the session oracle, which compares an edited
+session with one built fresh.
 
-**participants.** `CompilerSession.analysis` (a one-slot cache), `set-overlay!`
-and `prepare-emit`.
-
-**failure mode.** a feature that patches the base in place, or a second
-overlay mutation path that skips `set-overlay!`, serves stale normalized
-traces. that is the failure of entry 5 through a new door.
-
-**enforced by.** convention and the docstrings.
-
-**before changing.** every `Array.aset!` on `CompilerSession.overlay`.
+**before changing.** any setter called through `Rc.value-ref`.
 
 ### 7. the value restriction: only syntactic values generalize in lets [semantic]
 
@@ -169,26 +163,26 @@ signature is not concrete", at a distance.
 
 **enforced by.** code, and the higher-order and `copy-map` fixtures.
 
-### 9. a signature on a deleter declares its type owned; the deleter of a generic type and derived copiers carry none [implementation]
+### 9. a signature on a deleter declares its type owned; the deleter of a generic type carries none [implementation]
 
 **invariant.** `OwnershipClassify.facts-from-module` reads the signatures and
 builtins of the `delete` implementations (`signature-arg0`) and records each
 type they name as owned, a generic one for all its instances. `classify` asks
 those keys first and then the fields: a declared type owns memory if one of its
-fields does. `Derive.deletes` attaches a `CoreSignature (Fn [T] Unit)` to the
+fields does. `derive-delete!` attaches a `CoreSignature (Fn [T] Unit)` to the
 deleter of each concrete type. the deleter it derives for a generic type has
 none, because whether an instance owns memory depends on its arguments. that
 deleter takes each constructor apart and binds no field, ownership planning
 deletes the owned fields in each specialization, and specialization makes the
-instances on demand, so no instance needs a deleter of its own. `Derive.copies`
-attaches none either: a generated signature would pin a concrete reference
-lifetime that cannot unify with the lifetime variable of the `copy` interface.
-the instance is pinned by a `(the (Ref T))`-style `Annotation` on the match
-scrutinee instead.
+instances on demand, so no instance needs a deleter of its own. the copy
+`derive-copy!` makes has the signature `(Fn [(Ref T)] T)` with an inferred
+lifetime: it ties the copy to its type without pinning a lifetime that the
+lifetime variable of the `copy` interface cannot unify with.
 
 **failure mode.** with a signature on the deleter of a generic type, every
-instance classifies as owned, `(Pair Int Bool)` included. with a signature on
-copiers, every generic copier fails with "cannot unify x with reference". a
+instance classifies as owned, `(Pair Int Bool)` included. with a concrete
+lifetime in a copy's signature, every copy fails with "cannot unify x with
+reference". a
 type that owns memory its fields do not show, as `Box` does, depends on its
 declared deleter's signature: without it the type classifies as unmanaged and
 the program leaks with no diagnostic.
@@ -199,36 +193,30 @@ instances that only generic code makes. `derives-generic-deftype-copier?`,
 for the rest. the leak direction only trips the memory suites.
 
 **before changing.** the sources `signature-arg0` reads (builtins and
-signatures), `owns-through-fields?`, `Derive.generic-delete-keys`,
-`infer-annotation`, and the `Annotation` case of `managed-renderable?` in the
-backend.
+signatures), `owns-through-fields?`, and the signatures `derive-delete!` and
+`derive-copy!` attach.
 
-### 10. the main inference builds on the one `close-generics` ran; that holds only while `close-generics` only adds [implementation]
+### 10. a definition keeps its types only while what inferring it read is unchanged [implementation]
 
-`close-generics` infers the module to discover the generic instances it needs,
-then adds per-instance copies and strs. it hands that inference back
-(`Infer.module-resumable`, an `InferenceBase`) beside the module, and the
-frontend (`infer-owned-base`) infers only the additions on top of it with
-`Infer.module-from-base`. this is sound only while everything `close-generics`
-returns that was in its input is unchanged: the same functions, values and
-top-level expressions, with the same expression ids. the ids hold because its
-`finish-indexing` renumbers owner-locally and its input is already numbered
-that way (see 1), so renumbering again changes nothing. a pass added after
-`close-generics`, or a change that makes it rewrite an existing definition,
-breaks this silently: the main pass would keep types inferred for a body that
-no longer exists.
+`annotation-of` keeps every record's types when no definition was resolved
+anew and the program's declarations (`declarations-key`: its types, recursive
+types, constructors and includes) are what they were. when only functions,
+values and top-level expressions changed, `reinfer!` infers those against the
+schemes of the rest, and keeps the result only if each of them that is a global
+kept its scheme: a changed scheme would change what inferring its users gives,
+and they were not inferred again. a new global has no scheme to keep, so it
+counts as changed. anything else infers the whole program.
 
-one change is allowed and checked: an addition can take over a builtin's id
-(`instance-copier!` replaces a generic `X.copy` builtin with a concrete
-function under the same reference). code that refers to that builtin may then
-infer differently, so when an existing definition, a top-level expression or
-an overload candidate mentions a taken-over id, `module-from-base` infers the
-whole module instead. a source-mapped build gets no base: `identify-generated`
-renumbers generated nodes after `close-generics` inferred them.
+**failure mode.** a scheme change accepted without inferring its users again
+leaves their call types, and so their instances, at the old type.
+specialization then fails or picks the wrong implementation, only in a program
+edited into that state.
 
-**enforced by.** `infers-additions-on-a-base?` and
-`reinfers-what-a-taken-over-builtin-changes?` in the infer suite, and
-byte-identical self-compile output against a full second inference.
+**enforced by.** the session oracle, which compares every edited session with
+one built fresh from the same inputs.
+
+**before changing.** what `declarations-key` covers, and the checks at the end
+of `reinfer!`.
 
 ### 11. an overload choice is filtered again only when the solver has changed its type or a candidate's [implementation]
 
@@ -250,24 +238,27 @@ integration suite.
 
 ## derivation, specialization and ownership
 
-### 12. derive pass order is semantic: copies before deletes, strs before `close-generics` [implementation]
+### 12. deriving one type reads the whole program [implementation]
 
-**invariant.** `derive-core-using` in carp-frontend runs typedefs, accessors,
-pair-refs, copies, deletes, strs and `close-generics`, in that order.
-`Derive.derive-target-keys` excludes types that already have a deleter, so
-running deletes first suppresses copier generation. strs precede
-`close-generics` so the generic fallback exists while per-instance strs win
-dispatch.
+**invariant.** `Derive.type-definitions` derives one type at a time, but what
+it derives depends on `DeriveFacts`, gathered from the whole module: which types
+own memory, through their fields and transitively, which have a deleter of
+their own, which of `T.copy`, `T.str` and the like the program defines, and its
+builtins. a type whose constructors are unchanged can need other derived
+functions when another type or a definition changes. the program therefore
+derives every type whenever it infers the whole program, and keeps the derived
+definitions only on the paths of 10 that cannot change a fact derivation reads.
 
-**failure mode.** a reordering compiles clean. it produces shallow-aliasing
-copies, which double-free once branch deletes fire, or generic `str` output
-with no fields.
+**failure mode.** reusing one type's derived definitions because its own
+constructors are unchanged keeps a shallow copy for a type whose field started
+owning memory, which double-frees once branch deletes fire, or keeps a derived
+`str` next to one the program now defines.
 
-**enforced by.** construction order. the integration copier and deleter tests
-catch the loud half.
+**enforced by.** the session oracle, and the derivation tests of the
+integration suite.
 
-**before changing.** the exclusion logic of `derive-target-keys`, and the
-dispatch between the fallback `str` and the per-instance ones.
+**before changing.** `Derive.facts`, and which paths of 10 keep
+`Program.types`.
 
 ### 13. ownership reports; only the driver iterates [implementation]
 
@@ -327,8 +318,8 @@ enforce it. read both selection branches together.
 ### 16. a deleter declared once for every instance of a type is keyed generically [implementation]
 
 `(sig delete (Fn [(Box a)] ()))` records the ownership fact under the key of
-`(Box a)`, not of any instance, so `managed-mono?` asks `CAbi.generic-key` as
-well as the instance key. without it `(Box Int)`, a heap cell no field accounts
+`(Box a)`, not of any instance, so `OwnershipClassify.classify` asks
+`CAbi.generic-key` as well as the instance key. without it `(Box Int)`, a heap cell no field accounts
 for, classifies as unmanaged and nothing frees it. no gate on the compiler
 catches that, because the leak is in the compiled program.
 
@@ -359,12 +350,13 @@ they differ. a context used against a different core or inferred module (one
 that a cell has since appended to, or another module entirely) answers
 positions into arrays it was not built from, which the suites would show as a
 wrong type or a wrong dispatch, not as a crash. a caller that keeps a context
-across calls has to drop it whenever either input changes. the session drops
-its cached one with the resident lowering views.
+across calls has to drop it whenever either input changes. the program's
+`with-instances` and the session's ownership query each build one for the
+module they specialize and drop it after.
 
 per-call state lives in `SpecializeWork`, made by each entry and released
-before it returns: the indexed module solver, the normalized node-type slots,
-the per-owner trace positions and the interface dispatch memo. the memo is
+before it returns: the instance buckets, the trace positions of the owner being
+read and the interface dispatch memo. the memo is
 keyed by the interface id and an exact spelling of the call type, and the key
 must tell apart every pair of types unification does. `Type.render` cannot
 serve: it drops lifetimes and renames variables by order of appearance.
@@ -455,29 +447,23 @@ either diverges.
 
 ## resolution
 
-### 23. resolve's per-resolution state resets in `module-inner`, not at the entries [implementation]
+### 23. resolution's records belong to one definition, its tables to one collection [implementation]
 
-`*private-names*`, `*type-decl-stamp*`, `*type-decl-events*`,
-`*resolve-stamp*`, `*local-binder-serial*` and the global-name index all
-belong to one resolution. they reset in the preamble of `module-inner`, which
-is the funnel all five public entries pass through: `module`,
-`module-with-provenance`, `module-with-provenance-against`, `-against-reusing`
-and `-seeded`. resetting at the entries instead leaves whichever one is added
-or overlooked next reading the previous resolution's state.
+`Resolve.begin-definition!` resets what resolving one definition records: its
+reads, scopes, uses and type regions, which the program stores on the
+definition's record right after. `Resolve.declare` resets the state of one
+form's declarations (`*private-names*`, `*definition-names*`,
+`*type-decl-stamp*`, `*type-decl-events*`), and `finish-declarations!` sets the
+whole program's tables that resolution reads. `module-inner`, for the entries
+that resolve one module at once, collects through `collect-program` the same
+way. resetting in fewer places leaves one definition's records in the next
+one's, which shows as wrong hovers and completions, not as a compile error.
 
-`*local-binder-serial*` matters beyond resolution. local binder ids are built
-from it and reach c symbol names, so a serial that outlived one resolution
-would make the bytes emitted for a cell depend on what the process did before.
-the cost of resetting is that locals from different resolution runs can share
-ids. that is harmless downstream, where locals are scoped to a body, except
-for `CoreProvenance.binding-span` joins across runs, which are keyed by id,
-name and global and can pick the wrong span in a diagnostic.
+local binder ids come from `CoreIR.fresh-id!`, so binders of different
+resolutions never share one, and they never reach c names (see 4).
 
-**enforced by.** `cross-session-emits-are-deterministic?` in the session suite.
-enforcement is narrow, and worth knowing before adding per-resolution state: a
-cold process resolves exactly once, so the fixed point and the reference suite
-cannot see stale state at all. the session tests in the phase suites are the
-only gate that resolves twice in one process.
+**enforced by.** the query suite of carp-program, which asks for the records of
+each definition.
 
 ### 24. a definition shadows the binding its type derived; the derived binding still exists [semantic]
 
@@ -546,6 +532,10 @@ warm base. this one property is what makes every session query transactional.
 compile-time state threaded into expansion has to be added to the snapshot's
 copy path, or those tests fail.
 
+compiled compile-time code is shared between copies, not copied: closures and
+macros hold it by `Rc`, and the only state in it, its inline caches, answers
+only for the frame and environment epoch it was filled for (see 30).
+
 ### 29. compile-time arithmetic is the reference's [semantic]
 
 the evaluator mirrors the reference (`commandArith`, `commandDiv` and
@@ -593,43 +583,43 @@ miss counts when the question is whether the caches work at all.
 
 ## session bookkeeping
 
-### 31. overlay replay is per input [implementation]
+### 31. a session's inputs are its program's inputs, in commit order [implementation]
 
-`inputs` and `references` hold one slot per committed input. they are the
-replay list, and a retained identity means something only for an input with
-one definition. `definitions` and `dependencies` hold one slot per definition.
-they are outputs of the replay and are never replayed. the name-keyed `upsert`
-and `remove` refuse a definition owned by an input with several definitions
-and point at `upsert-input` and `remove-input`. `upsert-input` replaces in
-place: dropping the input and appending it would move it to the end of the
-replay list and break dependents committed later.
+`CompilerSession.inputs` holds the committed inputs after the base. every commit
+builds the candidate list of inputs (`put-in-place` keeps a replaced input where
+it was), derives the program from it with `Program.with-inputs`, and adopts
+both only if the candidate adds no diagnostic (`commit!`). the name-keyed
+`upsert` and `remove` act on an input that holds one definition and refuse one
+with several. replacing in place matters: dropping an input and appending it
+would move it after the inputs that read it.
 
-**enforced by.** `multi-definition-input-upsert-is-atomic?` in
-`carp-session/test/carp-session.carp`.
+**enforced by.** `multi-definition-input-upsert-is-atomic?` in the session
+suite and `refused commits leave nothing` in the oracle.
 
-### 32. binding follows the latest committed definition of a name [semantic]
+### 32. binding follows the latest definition of a name [semantic]
 
-replacing an overlay definition or shadowing a base binding rebinds the
-committed dependents of that name, transitively, to the new definition. commit
-order does not change the final state. the mechanism is that replay order is
-binding order, so a shadowing commit moves the inputs that own its dependents
-after itself (`reordered-for-shadow`). moved dependents drop their retained
-identities on purpose: rebinding while keeping the old global identity
-misresolves the reused replay. `upsert-input` detects shadowing after the
-rebuild and replays once more in the new order. `remove` keeps its drop
-semantics: removing a shadow drops the inputs of its dependents and restores
-the base binding for new cells.
+a program binds a name to its last declaration, whatever the kind of each: a
+later function or value replaces an earlier one (`add-function!`,
+`add-value!`, `drop-value!`, `drop-function!`), and a declaration of the
+program replaces a primitive builtin of the same name (`undeclared-primitives`).
+since a session's inputs are its program's inputs in order, a definition
+committed later rebinds every use of its name, in earlier inputs too, and
+removing it gives the uses back to the definition before.
 
-**enforced by.** `base-shadow-is-commit-order-independent?` in the session
-suite.
+**enforced by.** `a name defined by two inputs follows the inputs` and `a
+replaced use gives what its inputs give` in the oracle, and `a primitive
+builtin the program declares again is replaced` in the resolver suite.
 
-### 33. `emit-cell` copies the allocator; `infer-cell` does not [implementation]
+### 33. queries derive a program and drop it [implementation]
 
-`emit-cell` neither changes the session nor depends on what ran before it, and
-its output is byte-identical for the same cell. both rest on the copy. making
-it share the live allocator breaks
-`emit-cell-is-deterministic-and-non-mutating?`. `infer-cell` advances the live
-allocator, which uses up id space and does not affect emission.
+`infer-cell`, `emit-cell`, the `lower-cell` entries and `analysis` derive the
+session's program with the cell added and never store it; only `commit!`
+replaces the program a session holds. a query that stored its program, or
+adopted part of it, would let a later commit read a cell that was never
+committed.
+
+**enforced by.** `emit-cell-is-deterministic-and-non-mutating?` and
+`warm-cells-are-transactional-and-spanned?` in the session suite.
 
 ---
 
@@ -643,23 +633,23 @@ compiler's own definitions have to come after `(load "Core.carp")`, or core's
 version wins and programs that use `add-c` fail obscurely. only construction
 order and a comment enforce it.
 
-### 35. the compiler prelude belongs to the callers that load core, not to `compile-module-with` [implementation]
+### 35. the compiler prelude is an input of programs that load core [implementation]
 
-`ModuleLoader.with-compiler-prelude` adds generic `prefix` and `suffix`
-definitions built on `slice`, which only core provides. adding them in the
-pure entry points would break every compile without core, including most of
-the integration suite. `ModuleLoader.load` does not add them, and its own test
-pins that the loader returns exactly the loaded forms. the callers are
-`load-with-core` in `driver-load.carp` and the session's core loader.
+`boot-inputs` in `driver-load.carp` puts `ModuleLoader.compiler-prelude-text`,
+generic `prefix` and `suffix` built on core's `slice`, after the boot text,
+unless the program has no core. adding it to programs without core would break
+every compile without core, including most of the integration suite. the batch
+compiler and `Session.create` both start from `boot-inputs`.
+`ModuleLoader.with-compiler-prelude` adds the same forms to a module a test
+builds by hand.
 
-### 36. the list of core files is written twice [accident]
+### 36. core is read through its own loads [implementation]
 
-`core-files` in `driver-load.carp` and `session-core-files` in
-`carp-session/carp-core-loader.carp` hold the same list and are kept in sync
-by hand. a difference is mostly loud ("module source not found"), because
-inclusion is driven by the load directives in `Core.carp`. the quiet part is
-the boot prelude drifting between the command line and the session. a change
-to the files core consists of has to touch both.
+a program that loads core reads `Core.carp` and follows its `load` forms through
+the loader callback (`load-target`, `resolve-load-target`), so the files core
+consists of, and their order, are the ones `Core.carp` names. nothing in the
+compiler lists them. `carp-backend/test/execute-core.carp` keeps a list of its
+own, to run core's files one at a time, and follows a change to them by hand.
 
 ---
 
@@ -677,3 +667,33 @@ prints only `first`. this compiler runs them all. code in `bootstrap.carp`'s
 load graph that relies on a second body form therefore behaves differently in
 a compiler built through the reference and in one built by itself. use
 `let-do`. the fixed point is the gate.
+
+### 38. a `sig` before its definition can make the reference reject sound code [accident, about the reference compiler]
+
+with a `sig` placed before its `defn`, the reference's ownership check can tie
+a borrow to a value its own scope ends and reject code that is sound. the same
+function without the `sig`, or with the `sig` after the `defn`, compiles:
+
+```clojure
+(deftype P [value (Maybe (Box Int))])
+(deftype Ren [seen (Array Int)])
+(defn same-boxed? [l r ren] (do (Array.push-back! (Ren.seen ren) @l) (= @l @r)))
+(sig same? (Fn [(Ref P) (Ref P)] Bool))
+(defn same? [before after]
+  (let-do [ren (Ren.init [])
+           same true]
+    (match-ref (P.value before)
+      (Maybe.Just left)
+        (match-ref (P.value after)
+          (Maybe.Just right)
+            (unless (same-boxed? (Box.peek left) (Box.peek right) &ren)
+              (set! same false))
+          (Maybe.Nothing) (set! same false))
+      (Maybe.Nothing) ())
+    (and same (Int.= 0 (Array.length (Ren.seen &ren))))))
+```
+
+the reference reports that "the reference `(Box.peek left)` is no longer
+valid". in `bootstrap.carp`'s load graph, declare a function used before its
+definition with `private` and `hidden` where it can be, and keep `sig` for the
+functions that need their type stated. the reference build in CI is the gate.

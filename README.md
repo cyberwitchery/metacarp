@@ -68,6 +68,13 @@ the ownership plan and the generated code of what you entered. its
 `metacarp --help` lists the options, and `metacarp repl --help` lists the
 repl's commands and keys.
 
+`metacarp lsp` runs a language server on stdin and stdout, for editors that
+speak the protocol. it checks each open file as the program it belongs to,
+with core, through every phase, and publishes what each phase finds: reading,
+expansion, resolution, type and ownership errors. it answers hover with what
+the name under the cursor is and its type, and completion with the names that
+can be written there.
+
 ## as a library
 
 `metacarp.carp` is the compiler as a library, and

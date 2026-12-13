@@ -23,6 +23,11 @@
 # Set CARP_SELF_JOBS=2 or 3 to split the corpus across shadow reference roots.
 # Each worker owns its `out/Untitled`, preserving `-x` argv behavior without
 # sharing build artifacts.
+# Set CARP_SELF_ANNOTATE=1 to also write, for every program, the types the
+# compiler infers (--annotate) as sorted lines in $out_root/annotate/<name>.types,
+# with its diagnostics in <name>.err. The logs hold each program's output, so
+# `diff -r` of the annotate and log directories of two runs compares two
+# compilers on the whole corpus.
 # Not covered: SDL examples, doc generation.
 set -u
 
@@ -54,6 +59,9 @@ if [ "${CARP_SELF_SANITIZE:-0}" = "1" ]; then
 fi
 
 mkdir -p "$out_root/c" "$out_root/bin" "$out_root/log"
+if [ "${CARP_SELF_ANNOTATE:-0}" = "1" ]; then
+  mkdir -p "$out_root/annotate"
+fi
 
 if [ ! -x "$compiler" ]; then
   echo "compiler not executable: $compiler" >&2
@@ -72,6 +80,28 @@ safe_name() {
 passed=0
 failed=0
 gaps=0
+
+# writes the inferred types of a program as sorted lines, one per definition,
+# top-level expression and local, so that runs compare with diff. extra
+# arguments go to the compiler.
+annotate() {
+  [ "${CARP_SELF_ANNOTATE:-0}" = "1" ] || return 0
+  file=$1
+  shift
+  name=$(safe_name "$file")
+  "$compiler" $compiler_flags "$@" -c "$core_dir" --annotate "$file" \
+    2>"$out_root/annotate/$name.err" \
+    | python3 -c '
+import json, sys
+text = sys.stdin.read()
+if text.strip():
+    data = json.loads(text)
+    lines = ["definition\t%s\t%s" % (d["name"], d["type"]) for d in data["definitions"]]
+    lines += ["expression\t%s\t%s" % (e["index"], e["type"]) for e in data["expressions"]]
+    lines += ["local\t%s\t%s\t%s" % (l["owner"], l["name"], l["type"]) for l in data["locals"]]
+    sys.stdout.write("".join(line + "\n" for line in sorted(lines)))
+' >"$out_root/annotate/$name.types"
+}
 
 # reference tests we knowingly fail, each with its tracking issue:
 known_gaps=""
@@ -102,6 +132,7 @@ fail() {
 check_output() {
   file=$1
   kind=$2
+  annotate "$file"
   name=$(safe_name "$file")
   log="$out_root/log/$name.log"
   bin="$out_root/bin/$name"
@@ -122,6 +153,7 @@ check_output() {
 
 run_test() {
   file=$1
+  annotate "$file"
   name=$(safe_name "$file")
   log="$out_root/log/$name.log"
 
@@ -136,6 +168,7 @@ run_test() {
 build_only() {
   file=$1
   kind=$2
+  annotate "$file"
   name=$(safe_name "$file")
   log="$out_root/log/$name.log"
 
@@ -149,6 +182,7 @@ build_only() {
 
 expect_reject() {
   file=$1
+  annotate "$file"
   name=$(safe_name "$file")
   log="$out_root/log/$name.log"
 
@@ -169,6 +203,7 @@ expect_reject() {
 
 no_core_build() {
   file=$1
+  annotate "$file" --no-core
   name=$(safe_name "$file")
   log="$out_root/log/$name.log"
 

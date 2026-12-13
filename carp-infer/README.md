@@ -18,23 +18,13 @@ instantiation, unification, and the final solver snapshot.
 local let-bound and top-level value lifetimes are not generalized, so repeated
 uses retain one borrow identity. string and pattern literals carry `static`.
 
-two entries build on earlier inference. `Infer.module-against` infers a
-transient module against the schemes of a warm base, which the session uses
-for each cell. `Infer.module-resumable` and `Infer.module-from-base` instead
-continue one run: the first infers a module and keeps what the second needs,
-and the second infers a larger module that only adds definitions by inferring
-the additions alone, on the base's substitution and with fresh variables past
-the base's, so the result carries one substitution for both halves. when an
-addition takes over the id of a builtin that existing code or an overload
-refers to, it infers the whole module instead. the driver uses this for the
-module `close-generics` extends.
-
-`analysis.carp` owns normalized inference traces and their append-only session
-storage. `InferenceAnalysis.normalize` applies the producing run’s substitution
-and returns `NormalizedAnalysis`, which has no substitution. only normalized
-analyses can be appended together; `append-inferred` normalizes each input
-before returning an ordinary inference result. batch inference retains its
-solver snapshot until this explicit conversion.
+`Infer.module-recovering` is the entry the compiler uses. it infers a module
+against the schemes of the globals it reads but does not define, which is how a
+program infers again only the definitions an edit touched, and it goes on after
+errors: an expression that fails gets the type its place wants, a group of
+definitions that fails keeps its signatures, and neither is blamed on what uses
+it. `Infer.module` is the same with no outside schemes, failing at the first
+error.
 
 ownership constraints and full carp type syntax remain later gates.
 

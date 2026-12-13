@@ -18,11 +18,11 @@ meets inside other code.")
   (Collection [(Array (Box CtValue))])
   (Macro [(Box CtClosure)]))
 
-(doc CtClosure "is a compile-time function. `proto` is the index of its
-prototype, which holds its parameters and body, lowered once where it is
-written. `defining-frame` is the frame it closed over. `file` is the file it was
-written in, or the empty string, so a step in its body can say where it is.")
-(deftype CtClosure [proto Int
+(doc CtClosure "is a compile-time function. `code` holds its parameters and its
+body, compiled once where it is written. `defining-frame` is the frame it closed
+over. `file` is the file it was written in, or the empty string, so a step in
+its body can say where it is.")
+(deftype CtClosure [code (Rc CtCode)
                     defining-frame FrameId
                     file String])
 
@@ -130,6 +130,24 @@ commands.")
 (defmodule CtEval
   (doc reset-load-stack! "empties the load stack.")
   (defn reset-load-stack! [] (set! *ct-load-stack* []))
+
+  (doc set-load-stack! "makes `files` the load stack: the file whose form is
+expanded last, after the files that load it.")
+  (defn set-load-stack! [files] (set! *ct-load-stack* (Array.copy files)))
+
+  (doc reset-expansion-globals! "empties what one expansion keeps in globals:
+the load stack, the metadata, the typing forms, the pending includes, the
+project configuration and the build flags.")
+  (defn reset-expansion-globals! []
+    (do
+      (set! *ct-load-stack* [])
+      (set! *ct-meta* [])
+      (set! *ct-typing-forms* [])
+      (set! *ct-pending-includes* [])
+      (set! *ct-project-config* [])
+      (set! *ct-collected-cflags* [])
+      (set! *ct-collected-libflags* [])
+      (set! *ct-pkgconfig-flags* [])))
 
   (private meta-entry-key)
   (hidden meta-entry-key)
@@ -360,7 +378,7 @@ in it and the frames around it, innermost first, without the root frame. At most
   (defn step-bindings [state frame]
     (let-do [result (the (Array CtBinding) [])
              store (CtState.environment state)
-             root @(FrameId.index (CtState.root state))
+             root @(FrameId.id (CtState.root state))
              current (Maybe.Just @frame)
              frames-left 8]
       (while-do (and (Int.> frames-left 0)
@@ -370,7 +388,7 @@ in it and the frames around it, innermost first, without the root frame. At most
         (let-do [here (match-ref &current
                    (Maybe.Just f) @f
                    (Maybe.Nothing) (FrameId.init 0))]
-          (if (Int.= @(FrameId.index &here) root)
+          (if (Int.= @(FrameId.id &here) root)
             (set! current (the (Maybe FrameId) (Maybe.Nothing)))
             (let-do [bindings (CtEnv.local-bindings store &here)
                      n (Array.length &bindings)]
@@ -394,7 +412,7 @@ in it and the frames around it, innermost first, without the root frame. At most
                       (CtStep.init (Surface.render body)
                                    (current-step-file)
                                    @(SurfaceNode.span body)
-                                   @(FrameId.index frame)
+                                   @(FrameId.id frame)
                                    *ct-depth*
                                    (step-bindings state frame))))
 
@@ -486,6 +504,34 @@ a step, and enters it, if tracing is on. Only these calls are recorded.")
 
   (doc root "returns the root frame of `state`.")
   (defn root [state] @(CtState.root state))
+
+  (doc frames-held "returns the frames `value` holds: those its closures and
+macros were defined in.")
+  (defn frames-held [value]
+    (match-ref value
+      (CtValue.Closure closure) [@(CtClosure.defining-frame (Box.peek closure))]
+      (CtValue.Macro closure) [@(CtClosure.defining-frame (Box.peek closure))]
+      (CtValue.Collection items)
+        (let-do [frames (the (Array FrameId) [])]
+          (for [i 0 (Array.length items)]
+            (let [held (frames-held (Box.peek (Array.unsafe-nth items i)))]
+              (for [j 0 (Array.length &held)]
+                (Array.push-back! &frames @(Array.unsafe-nth &held j)))))
+          frames)
+      _ []))
+
+  (doc collect! "drops the frames and cells made since the last `collect!` that
+nothing kept refers to any more, such as those of finished calls. `roots` are
+frames the caller holds; the root frame and the module frames of `state` are
+kept too. Call it only when no compile-time call is running.")
+  (defn collect! [state roots]
+    (let-do [held @roots]
+      (Array.push-back! &held @(CtState.root state))
+      (for [i 0 (Array.length (CtState.modules state))]
+        (Array.push-back! &held
+                          @(CtModuleFrame.frame
+                            (Array.unsafe-nth (CtState.modules state) i))))
+      (CtEnv.collect! (CtState.environment state) &held &frames-held)))
 
   (doc child! "returns a new child frame of `parent`.")
   (defn child! [state parent] (CtEnv.child! (CtState.environment state) parent))
@@ -593,9 +639,10 @@ supply one.")
   (defn closure-in-frame? [state frame name]
     (match (CtEnv.local-cell (CtState.environment state) frame name)
       (Maybe.Just cell)
-        (match-ref (CtEnv.peek-cell (CtState.environment state) &cell)
-          (CtValue.Closure _) true
-          _ false)
+        (match (CtEnv.shared-cell (CtState.environment state) &cell)
+          (Maybe.Just value)
+            (match-ref (Rc.value-ref &value) (CtValue.Closure _) true _ false)
+          (Maybe.Nothing) false)
       (Maybe.Nothing) false))
 
   (doc read-cell "returns a copy of the value in `cell`.")
@@ -749,10 +796,9 @@ supply one.")
   (private bind-closure)
   (hidden bind-closure)
   (defn bind-closure [call state closure arguments]
-    (let [proto (Box.peek
-            (Array.unsafe-nth &*ct-protos* @(CtClosure.proto closure)))
-          parameters (CtProto.parameters proto)
-          rest @(CtProto.rest proto)
+    (let [code (Rc.value-ref (CtClosure.code closure))
+          parameters (CtCode.parameters code)
+          rest @(CtCode.rest code)
           expected (Array.length parameters)
           actual (Array.length arguments)]
       (if (or (Int.< actual expected)
@@ -2616,15 +2662,12 @@ the forms expanded so far.")
                     n (Array.length types)]
                 (if (Int.= 0 n)
                   (Result.Error (error-at call @"type cannot type this form"))
-                  ;; inference leaves variables behind; the module's final
-                  ;; substitution is what resolves them
                   (Result.Success
                     (CtValue.Syntax
                       (Box.init
                         (type-syntax (SurfaceNode.span call)
-                                     &(Type.apply (InferredModule.substitution &inferred)
-                                                  (Box.peek (Array.unsafe-nth types
-                                                                              (Int.dec n))))))))))
+                                     (Box.peek (Array.unsafe-nth types
+                                                                 (Int.dec n)))))))))
             (Result.Error error)
               (Result.Error
                 (error-at call
@@ -2666,8 +2709,8 @@ frame encloses `frame`, or the empty string at the root.")
                 (let [entry (Array.unsafe-nth modules i)]
                   (when (and (Maybe.nothing? &result)
                              (Int.=
-                               @(FrameId.index (CtModuleFrame.frame entry))
-                               @(FrameId.index &at)))
+                               @(FrameId.id (CtModuleFrame.frame entry))
+                               @(FrameId.id &at)))
                     (set! result (Maybe.Just @(CtModuleFrame.path entry))))))
               (set! current (CtEnv.parent-frame (CtState.environment state) &at)))))
       (Maybe.from result @"")))
@@ -2853,13 +2896,10 @@ tries `A.B.f`, then `A.f`, then `f`, as the reference does.")
 the step file. A closure without a file pushes the empty string.")
   (defn eval-closure-body [closure state frame]
     (let-do [_pushed (push-step-file! (CtClosure.file closure))
-             result (run-code
-               @(CtProto.code
-                 (Box.peek
-                   (Array.unsafe-nth &*ct-protos* @(CtClosure.proto closure))))
-               state
-               frame
-               @(FrameId.index (CtClosure.defining-frame closure)))
+             result (run-code @(CtClosure.code closure)
+                              state
+                              frame
+                              @(FrameId.id (CtClosure.defining-frame closure)))
              _popped (pop-step-file!)]
       result))
 
@@ -2963,10 +3003,9 @@ syntax. The caller decides whether to evaluate it.")
   (doc expand-ct-macro-args "expands a macro from its argument syntax, as
 `expand-ct-macro` does, without taking the arguments from the call form.")
   (defn expand-ct-macro-args [call closure arguments state]
-    (let [prototype (Box.peek
-            (Array.unsafe-nth &*ct-protos* @(CtClosure.proto closure)))
-          fixed (CtProto.parameters prototype)
-          rest @(CtProto.rest prototype)
+    (let [code (Rc.value-ref (CtClosure.code closure))
+          fixed (CtCode.parameters code)
+          rest @(CtCode.rest code)
           fixed-count (Array.length fixed)
           argument-count (Array.length arguments)]
       (if (or (Int.< argument-count fixed-count)
@@ -3069,7 +3108,7 @@ cache.")
   (defn resolve-now [state frame name]
     (match (let-do [_counted (CtIRStore.count-name-resolution!)]
         (lookup-status state frame name))
-      (CtEnvLookup.Found cell) (CtEnv.cell-index &cell)
+      (CtEnvLookup.Found cell) (CtEnv.cell-key &cell)
       (CtEnvLookup.Ambiguous) (CtCacheCode.ambiguous)
       (CtEnvLookup.Missing) (CtCacheCode.missing)))
 
@@ -3090,7 +3129,7 @@ or a code from `CtCacheCode`. A `Name` is resolved through the frames and a
   (defn resolve-ref [state frame base reference name]
     (match-ref reference
       (CtRef.Name) (resolve-now state frame name)
-      (CtRef.Free cache) (resolve-free state frame base @cache name)))
+      (CtRef.Free cache) (resolve-free state frame base cache name)))
 
   (defn cell-value [state index]
     (CtEnv.read-cell (CtState.environment state) &(CtEnv.cell-at index)))
@@ -3098,10 +3137,12 @@ or a code from `CtCacheCode`. A `Name` is resolved through the frames and a
   (doc macro-in-cell "returns the macro in cell `index`, if it holds one,
 without copying other values.")
   (defn macro-in-cell [state index]
-    (match-ref (CtEnv.peek-cell (CtState.environment state)
-                                &(CtEnv.cell-at index))
-      (CtValue.Macro closure) (Maybe.Just @(Box.peek closure))
-      _ (the (Maybe CtClosure) (Maybe.Nothing))))
+    (match (CtEnv.shared-cell (CtState.environment state) &(CtEnv.cell-at index))
+      (Maybe.Just value)
+        (match-ref (Rc.value-ref &value)
+          (CtValue.Macro closure) (Maybe.Just @(Box.peek closure))
+          _ (the (Maybe CtClosure) (Maybe.Nothing)))
+      (Maybe.Nothing) (the (Maybe CtClosure) (Maybe.Nothing))))
 
   (doc run-call-values "applies a resolved head to evaluated arguments. A
 builtin is used before a binding, and a binding to syntax that names a function
@@ -3164,19 +3205,16 @@ counts, as in the reference.")
   (private pop-arguments!)
   (hidden pop-arguments!)
   (doc eval-node "lowers, compiles and runs `node` in `frame`. Expansions,
-`eval` arguments and top-level compile-time calls run this way. It also records
-the environment for editing.")
-  (register observe-environment!
-    (Fn [(Ref SurfaceNode) (Ref CtState) (Ref FrameId)] Unit))
-
+`eval` arguments and top-level compile-time calls run this way.")
   (defn eval-node [node state frame]
-    (do
-      (observe-environment! node state frame)
-      (run-code
-        (CtCompile.compile &(CtLower.lower node &(CtLower.empty-scope)))
-        state
-        frame
-        @(FrameId.index frame))))
+    (run-code
+      (Rc.new
+        (CtCompile.compile []
+                           (Maybe.Nothing)
+                           &(CtLower.lower node &(CtLower.empty-scope))))
+      state
+      frame
+      @(FrameId.id frame)))
 
   (private special-apply)
   (hidden special-apply)
@@ -3441,11 +3479,12 @@ the order they were pushed. They are moved, not copied.")
         (set! i (Int.dec i)))
       values))
 
-  (doc run-code "runs the compiled body `code-id` in `frame`. `base` is the
-frame the body was defined in, which its inline caches are keyed by. Calls,
-macro tests and some special forms run other code by calling back into the
-evaluator.")
-  (defn run-code [code-id state frame base]
+  (doc run-code "runs the compiled body `body` in `frame`. `base` is the frame
+the body was defined in, which its inline caches are keyed by. Calls, macro
+tests and some special forms run other code by calling back into the evaluator.
+The run holds `body`, so code that drops its last closure while it runs keeps
+running.")
+  (defn run-code [body state frame base]
     (let-do [stack (the (Array CtValue) [])
              saved (the (Array FrameId) [])
              current @frame
@@ -3454,7 +3493,7 @@ evaluator.")
              answer (the (Maybe CtValue) (Maybe.Nothing))]
       (while-do (and (Maybe.nothing? &failure) (Maybe.nothing? &answer))
         (if (WorkBudget.consume! 1)
-          (let [code (Box.peek (Array.unsafe-nth &*ct-codes* code-id))]
+          (let [code (Rc.value-ref &body)]
             (match-ref (Array.unsafe-nth (CtCode.instructions code) pc)
               (CtInstr.Push index)
                 (do
@@ -3563,14 +3602,16 @@ evaluator.")
                                     (CtValue.Collection (pop-arguments! &stack
                                                                         @count)))
                   (set! pc (Int.inc pc)))
-              (CtInstr.MakeClosure proto)
+              (CtInstr.MakeClosure index)
                 (do
                   (Array.push-back! &stack
                                     (CtValue.Closure
                                       (Box.init
-                                        (CtClosure.init @proto
-                                                        @&current
-                                                        (definition-file)))))
+                                        (CtClosure.init
+                                          @(Array.unsafe-nth (CtCode.protos code)
+                                                             @index)
+                                          @&current
+                                          (definition-file)))))
                   (set! pc (Int.inc pc)))
               (CtInstr.CallMacroTest index after)
                 (let [site (Array.unsafe-nth (CtCode.sites code) @index)]
@@ -3768,14 +3809,10 @@ evaluator.")
                   @"compile-time code ended without a value"
                   (SurfaceSpan.anywhere)))))))
 
-  (doc eval-proto-template "evaluates the body of the macro prototype `proto`
-and returns its result as syntax. `base` is the frame the macro was defined in.")
-  (defn eval-proto-template [proto anchor state frame base]
-    (match (run-code
-        @(CtProto.code (Box.peek (Array.unsafe-nth &*ct-protos* proto)))
-        state
-        frame
-        base)
+  (doc eval-proto-template "evaluates the compiled macro body `code` and returns
+its result as syntax. `base` is the frame the macro was defined in.")
+  (defn eval-proto-template [code anchor state frame base]
+    (match (run-code code state frame base)
       (Result.Success value) (syntax-from-value anchor &value)
       (Result.Error error) (Result.Error error)))
 

@@ -1,0 +1,49 @@
+# carp-program
+
+`carp-program` holds a carp program as its inputs in order, and everything the
+compiler knows about it: the forms they hold, what expanding each form gave,
+the definitions those declare, what resolution and inference found for each,
+and the instances its roots reach. the batch compiler, sessions, the REPL and
+the language server all work on a `Program`, so a file compiled from the
+command line and the same file open in an editor are analysed the same way.
+
+an input is a file or a cell (`ProgramInput`, read as `InputUse`). a file's
+top-level forms run at compile time and its loads are followed; a cell's forms
+are runtime code. core is not special: it is the inputs a program starts with,
+loaded like any other.
+
+`Program.derive` builds a program from its roots, asking a loader callback for
+each file a load names. every phase goes on after an error, so a program with
+a broken form or an ill-typed definition still has the rest of its forms
+expanded, resolved and typed. what goes wrong is a `Diagnostic` on the input,
+form or definition it belongs to; `Program.all-diagnostics` collects them in
+program order.
+
+`Program.with-inputs` returns the program with some inputs replaced, and keeps
+what the change does not touch. the forms before the first changed one keep
+their expansion, and expansion resumes from the environment kept before the
+nearest run of forms from one input. a definition whose form expanded to the
+same keeps its resolution as long as every lookup its resolution recorded still
+answers the same. its types are kept if no definition was resolved anew and the
+program's types and includes are unchanged; inferred again only for the
+definitions resolved anew if that keeps every scheme; and inferred for the
+whole program otherwise. the change itself is returned as `ProgramChange`
+values.
+
+`Program.with-instances` specializes the program from the functions its roots
+name and checks the ownership of every instance. an instance is kept while the
+definition it was made from and what dispatch reads are unchanged, and kept
+instances are not checked again.
+
+ids are unique in the process, so no two versions of a program reuse one for
+something else. a global keeps its id from one version to the next while a
+definition of its kind and name stays in the program, so a client can hold on
+to it between edits.
+
+`ProgramQuery` answers editor questions from the records: what the name at an
+offset is and its type (`describe`), what can be written there (`complete`),
+what each written name is (`roles`) and which globals an input uses (`uses`).
+
+```bash
+carp -x test/carp-program.carp
+```

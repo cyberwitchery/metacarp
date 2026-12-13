@@ -4,7 +4,6 @@
 ; and answers from what the compiler's own phases found.
 
 (load "../driver-load.carp")
-(load "../carp-session/carp-type-editing.carp")
 (load "../carp-repl/language-syntax.carp")
 (load "git@github.com:carpentry-org/json@0.7.2")
 
@@ -275,87 +274,27 @@ if there is no such file.")
             (set! found @candidate))))
       found)))
 
-(doc LspProgram "is a program read for analysis. `entry` is the file it starts
-at. `files` names the files it loaded, without those of the session's base.
-`editing` holds its forms, each with spans in its own file. `diagnostics` holds
-what went wrong while reading and loading.")
-(deftype LspProgram
-  [entry String
-   files (Array String)
-   editing EditingSurfaceModule
-   diagnostics (Array Diagnostic)])
-
-(defmodule LspProgram
-  (doc load "reads the program that starts at the file `entry`, from `files`.
-`base` holds the sources of Core and `loaded` names the files of the session's
-base, which are not loaded again. Broken syntax and loads that fail are
-reported and do not stop the load.")
-  (defn load [files core base loaded entry]
-    (let-do [unread (the (Array Diagnostic) [])
-             text (match (SourceFiles.read files entry)
-               (Result.Success text) text
-               (Result.Error message)
-                 (do
-                   (Array.push-back! &unread
-                                     (Diagnostic.init @"load"
-                                                      (fmt "cannot read '%s': %s"
-                                                           entry
-                                                           &message)
-                                                      (Maybe.Nothing)))
-                   @""))
-             input (SourceInput.init @entry @&text)
-             editing (Surface.editing-input &input)
-             targets (collect-load-targets
-               (SurfaceModule.forms (EditingSurfaceModule.module &editing)))
-             seed (the (Array (Pair String String)) [])]
-      (for [i 0 (Array.length &targets)]
-        (Array.push-back! &seed
-                          (Pair.init @entry @(Array.unsafe-nth &targets i))))
-      (let-do [registry (ensure-sources files
-                                        @base
-                                        core
-                                        &seed
-                                        &Surface.read-recovering)]
-        (Array.push-back! &registry (ModuleSource.init @entry @entry text))
-        (let-do [load (ModuleLoader.load-recovering &registry
-                                                    entry
-                                                    &Surface.read-recovering
-                                                    loaded)
-                 diagnostics @(ModuleLoad.diagnostics &load)]
-          (for [i 0 (Array.length &unread)]
-            (Array.push-back! &diagnostics @(Array.unsafe-nth &unread i)))
-          (LspProgram.init @entry
-                           @(ModuleLoad.files &load)
-                           (EditingSurfaceModule.init input
-                                                      @(EditingSurfaceModule.syntax &editing)
-                                                      @(ModuleLoad.module &load))
-                           diagnostics))))))
-
-(doc LspCheck "is the last analysis of a program. `entry` is the file the
-program starts at, `files` names its files and `model` is what the analysis
-found.")
-(deftype LspCheck [entry String
-                   files (Array String)
-                   model EditingModel])
+(doc LspProgram "is a program the server checks: the one that starts at the
+file `entry`.")
+(deftype LspProgram [entry String
+                     program Program])
 
 (doc LspServer "is the state of the language server. `core` is the Core
-directory, `session` a session that holds Core, `base` the sources of Core and
-`loaded` the files of Core that the session holds. `paths`, `uris` and `texts`
-hold the open files: their paths with symbolic links followed, the uris the
-client names them by, and their texts. `checks` holds the last analysis of each
-program. `shown` maps the entry of a program to the uris its last analysis
-published diagnostics for. `pending` holds the paths of the changed files that
-have not been checked. `shutdown` is whether the client asked to shut down, and
-`running` is false once it said to exit.")
+directory and `base` the program of Core alone, which every program starts
+from. `programs` holds the last program of each entry that was checked.
+`paths`, `uris` and `texts` hold the open files: their paths with symbolic links
+followed, the uris the client names them by, and their texts. `shown` maps the
+entry of a program to the uris its last check published diagnostics for.
+`pending` holds the paths of the changed files that have not been checked.
+`shutdown` is whether the client asked to shut down, and `running` is false
+once it said to exit.")
 (deftype LspServer
   [core String
-   session CompilerSession
-   base (Array ModuleSource)
-   loaded (Array String)
+   base Program
+   programs (Array LspProgram)
    paths (Array String)
    uris (Array String)
    texts (Array String)
-   checks (Array LspCheck)
    shown (Map String (Array String))
    pending (Array String)
    shutdown Bool
@@ -508,128 +447,190 @@ names one may be half written.")
                   (Array.unsafe-nth (LspServer.texts server) i)))
       (SourceFiles.init @directory texts false)))
 
-  (private program-of)
-  (hidden program-of)
-  (doc program-of "reads the program that the file `path` is checked in: the
-one that starts at the entry of its repository, if that loads `path`, and
-otherwise the one that starts at `path` itself.")
-  (defn program-of [server files root path]
-    (let [entry (if (String.empty? root) @"" (LspProject.entry-of files root))
-          whole (LspProgram.load files
-                                 (LspServer.core server)
-                                 (LspServer.base server)
-                                 (LspServer.loaded server)
-                                 (if (String.empty? &entry) path &entry))]
-      (if (Array.contains? (LspProgram.files &whole) path)
-        whole
-        (LspProgram.load files
-                         (LspServer.core server)
-                         (LspServer.base server)
-                         (LspServer.loaded server)
-                         path))))
+  (private roots)
+  (hidden roots)
+  (doc roots "returns the inputs the program that starts at the file `entry`
+starts with: the boot inputs, then the entry.")
+  (defn roots [server entry]
+    (let-do [inputs (boot-inputs false)]
+      (Array.push-back! &inputs
+                        (ProgramInput.from-text @entry
+                                                (text-of server entry)
+                                                false))
+      inputs))
 
-  (private store-check!)
-  (hidden store-check!)
-  (doc store-check! "keeps `check` in place of the last analysis of its
-program, and of the analyses of programs that started at one of its files.")
-  (defn store-check! [server check]
-    (let-do [kept (the (Array LspCheck) [])
-             checks (LspServer.checks server)]
-      (for [i 0 (Array.length checks)]
-        (let [old (Array.unsafe-nth checks i)]
-          (unless (Array.contains? (LspCheck.files &check) (LspCheck.entry old))
+  (private open-inputs)
+  (hidden open-inputs)
+  (doc open-inputs "returns the open files as inputs, with their texts.")
+  (defn open-inputs [server]
+    (let-do [inputs (the (Array ProgramInput) [])]
+      (for [i 0 (Array.length (LspServer.paths server))]
+        (Array.push-back! &inputs
+                          (ProgramInput.from-text
+                            @(Array.unsafe-nth (LspServer.paths server) i)
+                            @(Array.unsafe-nth (LspServer.texts server) i)
+                            false)))
+      inputs))
+
+  (private program-index)
+  (hidden program-index)
+  (defn program-index [server entry]
+    (let-do [found -1]
+      (for [i 0 (Array.length (LspServer.programs server))]
+        (when (String.=
+            (LspProgram.entry (Array.unsafe-nth (LspServer.programs server) i))
+            entry)
+          (set! found i)))
+      found))
+
+  (private derive)
+  (hidden derive)
+  (doc derive "returns the program that starts at the file `entry`, with the
+open files in place of what is on disk and the rest read from `files`. It is
+derived from the last program of `entry`, or else from the base, so that what
+did not change keeps what was found for it.")
+  (defn derive [server files entry]
+    (let [index (program-index server entry)
+          core @(LspServer.core server)
+          held @files]
+      @(Pair.b
+        &(Program.with-inputs
+          (if (Int.< index 0)
+            (LspServer.base server)
+            (LspProgram.program
+              (Array.unsafe-nth (LspServer.programs server) index)))
+          &(roots server entry)
+          &(open-inputs server)
+          &(fn [requester target] (load-target &held &core requester target))))))
+
+  (private holds?)
+  (hidden holds?)
+  (defn holds? [program path] (Map.contains? (Program.inputs program) path))
+
+  (private store!)
+  (hidden store!)
+  (doc store! "keeps `program` as the last program of `entry`, in place of the
+programs that started at a file it holds.")
+  (defn store! [server entry program]
+    (let-do [kept (the (Array LspProgram) [])]
+      (for [i 0 (Array.length (LspServer.programs server))]
+        (let [old (Array.unsafe-nth (LspServer.programs server) i)]
+          (unless (or (String.= (LspProgram.entry old) entry)
+                      (holds? &program (LspProgram.entry old)))
             (Array.push-back! &kept @old))))
-      (Array.push-back! &kept check)
-      (LspServer.set-checks! server kept)))
+      (Array.push-back! &kept (LspProgram.init @entry program))
+      (LspServer.set-programs! server kept)))
 
-  (doc check! "analyses the program of the file `path`, with the open files in
-place of what is on disk, and publishes every diagnostic on the file it is in.
-Open files of the program and files that showed diagnostics after its last
-analysis get an empty list if nothing is wrong in them now.")
-  (defn check! [server path]
+  (private checked)
+  (hidden checked)
+  (doc checked "returns `program` with the functions written in the files under
+`directory` specialized and checked for ownership, as a build checks them.")
+  (defn checked [program directory]
+    (let-do [roots (the (Array String) [])
+             inside (String.append directory "/")
+             order (Program.definition-order &program)]
+      (for [i 0 (Array.length order)]
+        (match (Program.definition &program @(Array.unsafe-nth order i))
+          (Maybe.Just record)
+            (match-ref (DefinitionRecord.core (Rc.value-ref &record))
+              (DefinitionCore.Function function)
+                (match (Program.form &program
+                                     @(DefinitionRecord.form (Rc.value-ref &record)))
+                  (Maybe.Just form)
+                    (when (String.starts-with? (FormRecord.input (Rc.value-ref &form))
+                                               &inside)
+                      (Array.push-back! &roots
+                                        @(CoreRef.name (CoreFunction.reference function))))
+                  (Maybe.Nothing) ())
+              _ ())
+          (Maybe.Nothing) ()))
+      (Program.with-instances &program &roots)))
+
+  (private program-of!)
+  (hidden program-of!)
+  (doc program-of! "checks the program that the file `path` is checked in, and
+returns its entry: the program that starts at the entry of its repository, if
+that loads `path`, and otherwise the one that starts at `path` itself.")
+  (defn program-of! [server path]
     (let-do [root (LspProject.root-of path)
              directory (if (String.empty? &root) (dir-of path) @&root)
              files (source-files server &directory)
-             program (program-of server &files &root path)
-             entry @(LspProgram.entry &program)
-             inside (String.append &directory "/")
-             owned (the (Array String) [])
+             entry (if (String.empty? &root)
+               @""
+               (LspProject.entry-of &files &root))]
+      (when (String.empty? &entry) (set! entry @path))
+      (let [whole (derive server &files &entry)]
+        (if (holds? &whole path)
+          (do (store! server &entry (checked whole &directory)) entry)
+          (let-do [alone (derive server &files path)]
+            (store! server path (checked alone &directory))
+            @path)))))
+
+  (doc check! "checks the program of the file `path`, with the open files in
+place of what is on disk, and publishes every diagnostic on the file it is in.
+Open files of the program and files that showed diagnostics after its last
+check get an empty list if nothing is wrong in them now.")
+  (defn check! [server path]
+    (let-do [entry (program-of! server path)
+             index (program-index server &entry)
+             program (LspProgram.program
+               (Array.unsafe-nth (LspServer.programs server) index))
+             diagnostics (Program.all-diagnostics program)
              named (the (Array String) [])
              found (the (Array (Array (Box JSON))) [])]
-      (for [i 0 (Array.length (LspProgram.files &program))]
-        (let [file (Array.unsafe-nth (LspProgram.files &program) i)]
-          (when (String.starts-with? file &inside)
-            (Array.push-back! &owned @file))))
-      (let-do [saved (CtEval.checkpoint)
-               _budget (WorkBudget.begin! (Int.dec Int.MAX) false (fn [] false))
-               model (SessionEditing.check (LspServer.session server)
-                                           (LspProgram.editing &program)
-                                           &[]
-                                           "result"
-                                           &owned)
-               diagnostics @(LspProgram.diagnostics &program)]
-        (ignore (WorkBudget.end!))
-        (CtEval.restore! saved)
-        (for [i 0 (Array.length (EditingModel.diagnostics &model))]
-          (Array.push-back! &diagnostics
-                            @(Array.unsafe-nth (EditingModel.diagnostics &model)
-                                               i)))
-        ; an open file of the program is named even if nothing is wrong in it
-        (for [i 0 (Array.length (LspServer.paths server))]
-          (let [open (Array.unsafe-nth (LspServer.paths server) i)]
-            (when-do (Array.contains? (LspProgram.files &program) open)
-              (Array.push-back! &named @open)
-              (Array.push-back! &found []))))
-        (for [i 0 (Array.length &diagnostics)]
-          (let-do [diagnostic (Array.unsafe-nth &diagnostics i)
-                   file (match-ref (Diagnostic.span diagnostic)
-                     (Maybe.Just span) @(SourceSpan.source-id span)
-                     (Maybe.Nothing) @&entry)
-                   text (text-of server &file)
-                   index (match (Array.index-of &named &file)
-                     (Maybe.Just known) known
-                     (Maybe.Nothing) -1)]
-            (when-do (Int.< index 0)
-              (set! index (Array.length &named))
-              (Array.push-back! &named @&file)
-              (Array.push-back! &found []))
-            (Array.push-back! (Array.unsafe-nth &found index)
-                              (Box.init
-                                (match-ref (Diagnostic.span diagnostic)
-                                  (Maybe.Just span)
-                                    (diagnostic-json diagnostic
-                                                     &text
-                                                     @(SourceSpan.start span)
-                                                     @(SourceSpan.end span))
-                                  (Maybe.Nothing)
-                                    (diagnostic-json diagnostic &text 0 0))))))
-        (let-do [uris (the (Array String) [])
-                 before (Map.get (LspServer.shown server) &entry)
-                 alone (Map.get (LspServer.shown server) path)]
-          (for [i 0 (Array.length &named)]
-            (let-do [uri (uri-of server (Array.unsafe-nth &named i))]
-              (publish! &uri @(Array.unsafe-nth &found i))
-              (Array.push-back! &uris uri)))
-          ; what the program showed before and does not name now is cleared,
-          ; and so is what `path` showed while it was checked on its own
-          (for [i 0 (Array.length &before)]
-            (unless (Array.contains? &uris (Array.unsafe-nth &before i))
-              (publish! (Array.unsafe-nth &before i) [])))
-          (unless-do (String.= path &entry)
-            (for [i 0 (Array.length &alone)]
-              (unless (Array.contains? &uris (Array.unsafe-nth &alone i))
-                (publish! (Array.unsafe-nth &alone i) [])))
-            (Map.remove! (LspServer.shown server) path))
-          (Map.put! (LspServer.shown server) &entry &uris))
-        (let-do [left (the (Array String) [])
-                 pending (LspServer.pending server)]
-          (for [i 0 (Array.length pending)]
-            (unless (Array.contains? (LspProgram.files &program)
-                                     (Array.unsafe-nth pending i))
-              (Array.push-back! &left @(Array.unsafe-nth pending i))))
-          (LspServer.set-pending! server left))
-        (store-check! server
-                      (LspCheck.init entry @(LspProgram.files &program) model)))))
+      ; an open file of the program is named even if nothing is wrong in it
+      (for [i 0 (Array.length (LspServer.paths server))]
+        (let [open (Array.unsafe-nth (LspServer.paths server) i)]
+          (when-do (holds? program open)
+            (Array.push-back! &named @open)
+            (Array.push-back! &found []))))
+      (for [i 0 (Array.length &diagnostics)]
+        (let-do [diagnostic (Array.unsafe-nth &diagnostics i)
+                 file (match-ref (Diagnostic.span diagnostic)
+                   (Maybe.Just span) @(SourceSpan.source-id span)
+                   (Maybe.Nothing) @&entry)
+                 text (text-of server &file)
+                 at (match (Array.index-of &named &file)
+                   (Maybe.Just known) known
+                   (Maybe.Nothing) -1)]
+          (when-do (Int.< at 0)
+            (set! at (Array.length &named))
+            (Array.push-back! &named @&file)
+            (Array.push-back! &found []))
+          (Array.push-back! (Array.unsafe-nth &found at)
+                            (Box.init
+                              (match-ref (Diagnostic.span diagnostic)
+                                (Maybe.Just span)
+                                  (diagnostic-json diagnostic
+                                                   &text
+                                                   @(SourceSpan.start span)
+                                                   @(SourceSpan.end span))
+                                (Maybe.Nothing)
+                                  (diagnostic-json diagnostic &text 0 0))))))
+      (let-do [uris (the (Array String) [])
+               before (Map.get (LspServer.shown server) &entry)
+               alone (Map.get (LspServer.shown server) path)]
+        (for [i 0 (Array.length &named)]
+          (let-do [uri (uri-of server (Array.unsafe-nth &named i))]
+            (publish! &uri @(Array.unsafe-nth &found i))
+            (Array.push-back! &uris uri)))
+        ; what the program showed before and does not name now is cleared,
+        ; and so is what `path` showed while it was checked on its own
+        (for [i 0 (Array.length &before)]
+          (unless (Array.contains? &uris (Array.unsafe-nth &before i))
+            (publish! (Array.unsafe-nth &before i) [])))
+        (unless-do (String.= path &entry)
+          (for [i 0 (Array.length &alone)]
+            (unless (Array.contains? &uris (Array.unsafe-nth &alone i))
+              (publish! (Array.unsafe-nth &alone i) [])))
+          (Map.remove! (LspServer.shown server) path))
+        (Map.put! (LspServer.shown server) &entry &uris))
+      (let-do [left (the (Array String) [])
+               pending (LspServer.pending server)]
+        (for [i 0 (Array.length pending)]
+          (unless (holds? program (Array.unsafe-nth pending i))
+            (Array.push-back! &left @(Array.unsafe-nth pending i))))
+        (LspServer.set-pending! server left))))
 
   (private check-pending!)
   (hidden check-pending!)
@@ -640,24 +641,25 @@ analysis get an empty list if nothing is wrong in them now.")
                                 (Array.remove-nth 0 @(LspServer.pending server)))
         (check! server &path))))
 
-  (private check-index)
-  (hidden check-index)
-  (doc check-index "returns the index of the analysis that covers the file
-`path` as it is now, and analyses its program first if it has changed or was
-never analysed. It returns -1 if no analysis covers the file.")
-  (defn check-index [server path]
+  (private program-for)
+  (hidden program-for)
+  (doc program-for "returns the index of the program that holds the file
+`path` as it is now, and checks its program first if it has changed or was never
+checked. It returns -1 if no program holds the file.")
+  (defn program-for [server path]
     (let-do [found -1]
       (check-pending! server)
-      (for [i 0 (Array.length (LspServer.checks server))]
-        (when (Array.contains?
-            (LspCheck.files (Array.unsafe-nth (LspServer.checks server) i))
+      (for [i 0 (Array.length (LspServer.programs server))]
+        (when (holds?
+            (LspProgram.program (Array.unsafe-nth (LspServer.programs server) i))
             path)
           (set! found i)))
       (when-do (Int.< found 0)
         (check! server path)
-        (for [i 0 (Array.length (LspServer.checks server))]
-          (when (Array.contains?
-              (LspCheck.files (Array.unsafe-nth (LspServer.checks server) i))
+        (for [i 0 (Array.length (LspServer.programs server))]
+          (when (holds?
+              (LspProgram.program
+                (Array.unsafe-nth (LspServer.programs server) i))
               path)
             (set! found i))))
       found))
@@ -667,19 +669,19 @@ never analysed. It returns -1 if no analysis covers the file.")
   (doc hover "returns the answer to a hover request at the byte `offset` of the
 file `path`: the name written there with its type, or null.")
   (defn hover [server path offset]
-    (let [index (check-index server path)]
+    (let [index (program-for server path)]
       (if (Int.< index 0)
         (JSON.Null)
-        (match (SessionEditing.describe (LspServer.session server)
-                                        (LspCheck.model
-                                          (Array.unsafe-nth (LspServer.checks server)
-                                                            index))
-                                        path
-                                        offset)
+        (match (ProgramQuery.describe
+            (LspProgram.program
+              (Array.unsafe-nth (LspServer.programs server) index))
+            path
+            offset)
           (Maybe.Nothing) (JSON.Null)
           (Maybe.Just description)
             (let [text (text-of server path)
-                  span (EditingDescription.span &description)]
+                  span (ProgramDescription.span &description)
+                  type (ProgramDescription.type &description)]
               (JSON.obj
                 [(JSON.entry @"contents"
                              (JSON.obj
@@ -688,7 +690,10 @@ file `path`: the name written there with its type, or null.")
                                             (JSON.Str
                                               (String.concat
                                                 &[@"```carp\n"
-                                                  @(EditingDescription.text &description)
+                                                  @(ProgramDescription.name &description)
+                                                  (if (String.empty? type)
+                                                    @""
+                                                    (String.append " : " type))
                                                   @"\n```"])))]))
                  (JSON.entry @"range"
                              (range-json &text
@@ -698,14 +703,13 @@ file `path`: the name written there with its type, or null.")
   (private candidate-kind)
   (hidden candidate-kind)
   (doc candidate-kind "returns the protocol's kind of a completion with the
-detail `detail`: function, keyword for a macro, struct for a type, type
-parameter, or variable.")
+detail `detail`: function, keyword for a macro, struct for a type, or
+variable.")
   (defn candidate-kind [detail]
     (cond
       (String.starts-with? detail "(Fn ") 3.0
       (String.= detail "macro") 14.0
       (String.= detail "type") 22.0
-      (String.= detail "type parameter") 25.0
       6.0))
 
   (private completion)
@@ -715,29 +719,28 @@ parameter, or variable.")
 there, each replacing that word.")
   (defn completion [server path offset]
     (let-do [items (the (Array (Box JSON)) [])
-             index (check-index server path)
+             index (program-for server path)
              text (text-of server path)
              word (ReplLanguageSyntax.word &(Reader.read-syntax &text) offset)]
       (when (and (Int.>= index 0) @(ReplWord.active &word))
-        (let [candidates (SessionEditing.completions (LspServer.session server)
-                                                     (LspCheck.model
-                                                       (Array.unsafe-nth (LspServer.checks server)
-                                                                         index))
-                                                     path
-                                                     offset
-                                                     (ReplWord.prefix &word))]
+        (let [candidates (ProgramQuery.complete
+                (LspProgram.program
+                  (Array.unsafe-nth (LspServer.programs server) index))
+                path
+                offset
+                (ReplWord.prefix &word))]
           (for [i 0 (Array.length &candidates)]
             (let [candidate (Array.unsafe-nth &candidates i)]
               (Array.push-back! &items
                                 (Box.init
                                   (JSON.obj
                                     [(JSON.entry @"label"
-                                                 (JSON.Str @(EditingCandidate.name candidate)))
+                                                 (JSON.Str @(ProgramCandidate.name candidate)))
                                      (JSON.entry @"kind"
                                                  (JSON.Num
-                                                   (candidate-kind (EditingCandidate.detail candidate))))
+                                                   (candidate-kind (ProgramCandidate.detail candidate))))
                                      (JSON.entry @"detail"
-                                                 (JSON.Str @(EditingCandidate.detail candidate)))
+                                                 (JSON.Str @(ProgramCandidate.detail candidate)))
                                      (JSON.entry @"textEdit"
                                                  (JSON.obj
                                                    [(JSON.entry @"range"
@@ -745,7 +748,7 @@ there, each replacing that word.")
                                                                             @(ReplWord.start &word)
                                                                             offset))
                                                     (JSON.entry @"newText"
-                                                                (JSON.Str @(EditingCandidate.name candidate)))]))])))))))
+                                                                (JSON.Str @(ProgramCandidate.name candidate)))]))])))))))
       (JSON.Arr items)))
 
   (private string-at)
@@ -918,22 +921,21 @@ exit or closes the input. Changed files are checked once no further message is
 waiting. It returns the exit code: 0 after a shutdown request, 1 otherwise, and
 2 if Core cannot be loaded.")
   (defn serve [core]
-    (match (Session.create core)
-      (Result.Error diagnostic)
+    (let [files (SourceFiles.on-disk)
+          dir @core
+          base (Program.derive &(boot-inputs false)
+                               &(fn [requester target]
+                                 (load-target &files &dir requester target))
+                               &(ExpandConfig.init [@"Dynamic"]))
+          found (Program.all-diagnostics &base)]
+      (if (not (Array.empty? &found))
         (do
-          (IO.errorln &(fmt "metacarp lsp: %s" (Diagnostic.message &diagnostic)))
+          (IO.errorln
+            &(fmt "metacarp lsp: %s"
+                  (Diagnostic.message (Array.unsafe-nth &found 0))))
           2)
-      (Result.Success session)
-        (let-do [base (read-core core)
-                 loaded @(ModuleLoad.files
-                   &(ModuleLoader.load-recovering &base
-                                                  "Core.carp"
-                                                  &ModuleLoader.read-strictly
-                                                  &(the (Array String) [])))
-                 server (LspServer.init @core
-                                        session
+        (let-do [server (LspServer.init @core
                                         base
-                                        loaded
                                         []
                                         []
                                         []
@@ -952,7 +954,7 @@ waiting. It returns the exit code: 0 after a shutdown request, 1 otherwise, and
             (when (and @(LspServer.running &server)
                        (not (LspNative.input-ready?)))
               (check-pending! &server)))
-          (if @(LspServer.shutdown &server) 0 1)))))
+          (if @(LspServer.shutdown &server) 0 1))))))
 
 (doc lsp-main "runs the language server with the command-line arguments from
 index `first` on: `--core <dir>` names the Core directory, which is
