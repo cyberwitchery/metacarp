@@ -83,6 +83,69 @@ a form that fails yields no forms.")
    macros (Array String)
    error (Maybe CtError)])
 
+(doc UnitKind "is what a unit of a program is: a `Form`, or the `Open`ing or the
+`Close` of a module whose body is expanded one form at a time (see
+`MacroExpand.expand-unit!`).")
+(deftype UnitKind
+  (Form [])
+  (Open [])
+  (Close []))
+
+(doc ExpandMarks "is how long the tables a unit can append to were before it:
+an environment's macros, module frames, the evaluator's module frames, prelude
+frames and the imports of the scope the unit is expanded in, and the
+evaluator's metadata, typing forms, project settings and build flags.")
+(deftype ExpandMarks
+  [macros Int
+   modules Int
+   state-modules Int
+   preludes Int
+   imports Int
+   meta Int
+   typing Int
+   project Int
+   cflags Int
+   libflags Int
+   pkgconfig Int])
+
+(doc ExpandJournal "is what expanding one unit read and did, so that a later
+expansion of the program can do it again without expanding the unit, while
+nothing the unit read has changed (see `MacroExpand.replay!`). `reads` is what
+it read; `effect` what it did to the compile-time environment; `macros`,
+`modules`, `state-modules`, `preludes` and `imports` what it appended to the
+environment's macros, module frames, the evaluator's module frames, the prelude
+frames and the imports of the scope it was expanded in; `opened` the module it
+opened, if it did, and `closed` whether it closed one; `meta`, `typing`,
+`project`, `cflags`, `libflags` and `pkgconfig` what it appended to the
+evaluator's tables. `writes` names what it changed, for the units after it that
+read it: the names it bound and the keys of the rest (see `CtEnv.read-key!`),
+or `*` for what no key names, such as an import. `written` holds the cells made
+before it that it wrote, by id.")
+(deftype ExpandJournal
+  [reads CtEnvReads
+   effect (CtEnvEffect CtValue)
+   macros (Array ExpandMacro)
+   modules (Array ExpandModuleFrame)
+   state-modules (Array CtModuleFrame)
+   preludes (Array FrameId)
+   imports (Array FrameId)
+   opened (Maybe ExpandOpenModule)
+   closed Bool
+   meta (Array (Pair String (Rc SurfaceNode)))
+   typing (Array (Rc SurfaceNode))
+   project (Array (Pair String (Rc SurfaceNode)))
+   cflags (Array String)
+   libflags (Array String)
+   pkgconfig (Array String)
+   writes (Set String)
+   written (Set Int)])
+
+(doc *expand-names-issued* "is the highest value Core's `*gensym-counter*` has
+had in this process. Generated names are a supply, like ids: each unit starts
+from this value, so no name is generated twice and no unit depends on how many
+names another one generated (see `MacroExpand.expand-unit!`).")
+(def *expand-names-issued* 0)
+
 (doc MacroLookup "is the result of looking up a macro. `Missing` means there is
 none. `Found` holds the macro. `Ambiguous` means more than one imported module
 defines it.")
@@ -371,7 +434,10 @@ written can still be lowered. The definition is still rejected.")
   (defn macro-by-name [macros modules preludes scope node]
     (match-ref (SurfaceNode.form node)
       (SurfaceForm.Symbol segments)
-        (let [n (Array.length segments)]
+        (let-do [n (Array.length segments)]
+          (when (Int.> n 0)
+            (CtEnv.read-key!
+              &(String.append "macro " (Array.unsafe-nth segments (Int.dec n)))))
           (cond
             (Int.= n 1)
               (let [name (Array.unsafe-nth segments 0)]
@@ -1174,7 +1240,8 @@ expands to the same form.")
       result))
 
   (defn module-frame [modules path]
-    (let-do [result (the (Maybe FrameId) (Maybe.Nothing))
+    (let-do [_ignored-read (CtEnv.read-key! &(String.append "module " path))
+             result (the (Maybe FrameId) (Maybe.Nothing))
              n (Array.length modules)]
       (for [i 0 n]
         (match-ref &result
@@ -1994,18 +2061,15 @@ module, outermost first. The forms it adds have the span `span` and no origin.")
                    (SurfaceNode.generated @span (SurfaceForm.List items)))])))
       body))
 
-  (private finished)
-  (hidden finished)
-  (doc finished "returns what a form expanded in `environment` yields, `result`,
-with the system includes compile-time code ran, the names of the macros defined
-past the first `known`, and what compile-time calls leave behind, which nothing
-refers to, collected.")
-  (defn finished [environment known result]
+  (private yielded)
+  (hidden yielded)
+  (doc yielded "returns what a unit expanded in `environment` yields, `result`,
+with the system includes compile-time code ran and the names of the macros
+defined past the first `known`.")
+  (defn yielded [environment known result]
     (let-do [includes (CtEval.drain-pending-includes!)
              macros (the (Array String) [])
              defined (ExpandEnvironment.macros environment)]
-      (CtEval.collect! (ExpandEnvironment.state environment)
-                       &(environment-frames environment))
       ;; a macro is defined by appending it
       (for [i known (Array.length defined)]
         (Array.push-back! &macros
@@ -2016,16 +2080,12 @@ refers to, collected.")
         (Result.Error error)
           (ExpandedForm.init [] includes macros (Maybe.Just error)))))
 
-  (doc expand-form! "expands the top-level `form` in `environment`, which it
-changes. `files` is the load stack: the file the form is written in last, after
-the files that load it. If `runtime` is true, top-level forms are kept as
-runtime code: top-level `eval`, `set!`, `Project.config` and string commands
-are not run, and a top-level `if` is not folded. In the body of a module open in
-`environment` (see `open-module!`), the form is expanded in the module's scope,
-and what it yields is put in the module, as forms of the root, and kept for
-`type`. What compile-time calls leave behind, and nothing refers to, goes before
-the next form.")
-  (defn expand-form! [environment form files runtime]
+  (private expand-in!)
+  (hidden expand-in!)
+  (doc expand-in! "expands the top-level `form` in `environment`, which it
+changes, as `expand-form!` does, without collecting what compile-time calls
+leave behind.")
+  (defn expand-in! [environment form files runtime]
     (let-do [_ignored-files (CtEval.set-load-stack! files)
              known (Array.length (ExpandEnvironment.macros environment))
              depth (Array.length (ExpandEnvironment.open environment))
@@ -2048,28 +2108,45 @@ the next form.")
                            (ExpandEnvironment.config environment)
                            (ExpandEnvironment.preludes environment)
                            runtime))]
-      (finished environment
-                known
-                (match result
-                  (Result.Success forms)
-                    (if (Int.= depth 0)
-                      (Result.Success forms)
-                      (let-do [rooted (wrapped environment
-                                               &forms
-                                               (SurfaceNode.span form))]
-                        (for [i 0 (Array.length &rooted)]
-                          (CtEval.record-typing-form! (Box.peek (Array.unsafe-nth &rooted
-                                                                                  i))))
-                        (Result.Success rooted)))
-                  (Result.Error error) (Result.Error error)))))
+      (yielded environment
+               known
+               (match result
+                 (Result.Success forms)
+                   (if (Int.= depth 0)
+                     (Result.Success forms)
+                     (let-do [rooted (wrapped environment
+                                              &forms
+                                              (SurfaceNode.span form))]
+                       (for [i 0 (Array.length &rooted)]
+                         (CtEval.record-typing-form! (Box.peek (Array.unsafe-nth &rooted
+                                                                                 i))))
+                       (Result.Success rooted)))
+                 (Result.Error error) (Result.Error error)))))
 
-  (doc open-module! "opens the module `form`, a `defmodule` with a name, in
+  (doc expand-form! "expands the top-level `form` in `environment`, which it
+changes. `files` is the load stack: the file the form is written in last, after
+the files that load it. If `runtime` is true, top-level forms are kept as
+runtime code: top-level `eval`, `set!`, `Project.config` and string commands
+are not run, and a top-level `if` is not folded. In the body of a module open in
+`environment` (see `expand-unit!`), the form is expanded in the module's scope,
+and what it yields is put in the module, as forms of the root, and kept for
+`type`. What compile-time calls leave behind, and nothing refers to, goes before
+the next form.")
+  (defn expand-form! [environment form files runtime]
+    (let-do [result (expand-in! environment form files runtime)]
+      (CtEval.collect! (ExpandEnvironment.state environment)
+                       &(environment-frames environment))
+      result))
+
+  (private open-in!)
+  (hidden open-in!)
+  (doc open-in! "opens the module `form`, a `defmodule` with a name, in
 `environment`, which it changes, so that the forms of its body are expanded one
-at a time with `expand-form!`, until `close-module!`. It makes the module's
-frame, as expanding the whole form does first; only its name is read, so `form`
-can be the module without its body. `files` is the load stack. It returns the
-module with no body, in the modules already open.")
-  (defn open-module! [environment form files]
+at a time, until `close-in!`. It makes the module's frame, as expanding the
+whole form does first; only its name is read, so `form` can be the module
+without its body. `files` is the load stack. It returns the module with no
+body, in the modules already open.")
+  (defn open-in! [environment form files]
     (let-do [_ignored-files (CtEval.set-load-stack! files)
              known (Array.length (ExpandEnvironment.macros environment))
              name (match (module-name form)
@@ -2094,12 +2171,14 @@ module with no body, in the modules already open.")
       (Array.push-back! (ExpandEnvironment.open environment)
                         (ExpandOpenModule.init name
                                                (ExpandScope.init path frame [])))
-      (finished environment known (Result.Success empty))))
+      (yielded environment known (Result.Success empty))))
 
-  (doc close-module! "closes the module `form`, opened last in `environment`,
-which it changes (see `open-module!`), and binds its source, the whole form, as
-expanding the whole form does. `files` is the load stack.")
-  (defn close-module! [environment form files]
+  (private close-in!)
+  (hidden close-in!)
+  (doc close-in! "closes the module `form`, opened last in `environment`, which
+it changes (see `open-in!`), and binds its source, the whole form, as expanding
+the whole form does. `files` is the load stack.")
+  (defn close-in! [environment form files]
     (let-do [_ignored-files (CtEval.set-load-stack! files)
              known (Array.length (ExpandEnvironment.macros environment))]
       (ignore (Array.pop-back! (ExpandEnvironment.open environment)))
@@ -2109,7 +2188,335 @@ expanding the whole form does. `files` is the load stack.")
                                      &(ExpandScope.init (current-path environment)
                                                         (CtEval.root state)
                                                         [])))
-      (finished environment known (Result.Success []))))
+      (yielded environment known (Result.Success []))))
+
+  (private name-supply)
+  (hidden name-supply)
+  (doc name-supply "returns the cell of Core's `*gensym-counter*` in
+`environment`, if Core has bound it.")
+  (defn name-supply [environment]
+    (let [state (ExpandEnvironment.state environment)]
+      (CtEnv.lookup-cell (CtState.environment state)
+                         (CtState.root state)
+                         "*gensym-counter*")))
+
+  (private supplied)
+  (hidden supplied)
+  (doc supplied "returns the number in the cell `cell` of `environment`, or 0.")
+  (defn supplied [environment cell]
+    (match (CtEnv.shared-cell
+        (CtState.environment (ExpandEnvironment.state environment))
+        cell)
+      (Maybe.Just value)
+        (match-ref (Rc.value-ref &value)
+          (CtValue.Syntax node)
+            (match-ref (SurfaceNode.form (Box.peek node))
+              (SurfaceForm.IntLit n) @n
+              (SurfaceForm.LongLit n) (Long.to-int @n)
+              _ 0)
+          _ 0)
+      (Maybe.Nothing) 0))
+
+  (private supply-names!)
+  (hidden supply-names!)
+  (doc supply-names! "sets Core's `*gensym-counter*` in `environment` to the
+highest value it has had in this process (see `*expand-names-issued*`).")
+  (defn supply-names! [environment]
+    (match (name-supply environment)
+      (Maybe.Just cell)
+        (let-do [now (supplied environment &cell)]
+          (when (Int.> now *expand-names-issued*)
+            (set! *expand-names-issued* now))
+          (ignore
+            (CtEnv.write-cell!
+              (CtState.environment (ExpandEnvironment.state environment))
+              &cell
+              (CtValue.Syntax
+                (Box.init
+                  (SurfaceNode.generated (SurfaceSpan.anywhere)
+                                         (SurfaceForm.IntLit *expand-names-issued*)))))))
+      (Maybe.Nothing) ()))
+
+  (private note-names!)
+  (hidden note-names!)
+  (doc note-names! "notes the value of Core's `*gensym-counter*` in
+`environment`, if it is the highest it has had in this process.")
+  (defn note-names! [environment]
+    (match (name-supply environment)
+      (Maybe.Just cell)
+        (let [now (supplied environment &cell)]
+          (when (Int.> now *expand-names-issued*)
+            (set! *expand-names-issued* now)))
+      (Maybe.Nothing) ()))
+
+  (private scope-imports)
+  (hidden scope-imports)
+  (doc scope-imports "returns the imports of the scope that forms are expanded
+in in `environment`: the innermost module open, or the root.")
+  (defn scope-imports [environment]
+    (let [open (ExpandEnvironment.open environment)]
+      (if (Array.empty? open)
+        @(ExpandScope.imports (ExpandEnvironment.scope environment))
+        @(ExpandScope.imports
+          (ExpandOpenModule.scope
+            (Array.unsafe-nth open (Int.dec (Array.length open))))))))
+
+  (private marks)
+  (hidden marks)
+  (doc marks "returns how long the tables a unit can append to are in
+`environment` (see `ExpandMarks`).")
+  (defn marks [environment]
+    (ExpandMarks.init
+      (Array.length (ExpandEnvironment.macros environment))
+      (Array.length (ExpandEnvironment.modules environment))
+      (Array.length (CtState.modules (ExpandEnvironment.state environment)))
+      (Array.length (ExpandEnvironment.preludes environment))
+      (Array.length &(scope-imports environment))
+      (Array.length &*ct-meta*)
+      (Array.length &*ct-typing-forms*)
+      (Array.length &*ct-project-config*)
+      (Array.length &*ct-collected-cflags*)
+      (Array.length &*ct-collected-libflags*)
+      (Array.length &*ct-pkgconfig-flags*)))
+
+  (private journal-writes)
+  (hidden journal-writes)
+  (doc journal-writes "returns the names and keys that what `journal` did
+changes (see `ExpandJournal`).")
+  (defn journal-writes [journal]
+    (let-do [writes (the (Set String) (Set.create))
+             effect (ExpandJournal.effect journal)]
+      (for [i 0 (Array.length (CtEnvEffect.frames effect))]
+        (let [bindings (CtEnvFrame.bindings
+                (Rc.value-ref
+                  (Pair.b (Array.unsafe-nth (CtEnvEffect.frames effect) i))))]
+          (for [j 0 (Array.length bindings)]
+            (Set.put! &writes (CtEnvBinding.name (Array.unsafe-nth bindings j))))))
+      (for [i 0 (Array.length (CtEnvEffect.appended effect))]
+        (let-do [entry (Array.unsafe-nth (CtEnvEffect.appended effect) i)]
+          (for [j 0 (Array.length (CtEnvAppend.bindings entry))]
+            (Set.put! &writes
+                      (CtEnvBinding.name
+                        (Array.unsafe-nth (CtEnvAppend.bindings entry) j))))
+          (unless (Array.empty? (CtEnvAppend.imports entry))
+            (Set.put! &writes "*"))))
+      (for [i 0 (Array.length (ExpandJournal.macros journal))]
+        (Set.put! &writes
+                  &(String.append "macro "
+                                  (ExpandMacro.name
+                                    (Array.unsafe-nth (ExpandJournal.macros journal)
+                                                      i)))))
+      (for [i 0 (Array.length (ExpandJournal.modules journal))]
+        (Set.put! &writes
+                  &(String.append "module "
+                                  (ExpandModuleFrame.path
+                                    (Array.unsafe-nth (ExpandJournal.modules journal)
+                                                      i)))))
+      (for [i 0 (Array.length (ExpandJournal.state-modules journal))]
+        (Set.put! &writes
+                  &(String.append "module "
+                                  (CtModuleFrame.path
+                                    (Array.unsafe-nth (ExpandJournal.state-modules journal)
+                                                      i)))))
+      (unless (and
+          (Array.empty? (ExpandJournal.preludes journal))
+          (Array.empty? (ExpandJournal.imports journal)))
+        (Set.put! &writes "*"))
+      (match-ref (ExpandJournal.opened journal)
+        (Maybe.Just opened)
+          (Set.put! &writes
+                    &(String.append "open "
+                                    (ExpandScope.path (ExpandOpenModule.scope opened))))
+        (Maybe.Nothing) ())
+      (for [i 0 (Array.length (ExpandJournal.meta journal))]
+        (Set.put! &writes
+                  &(String.append "meta "
+                                  (Pair.a
+                                    (Array.unsafe-nth (ExpandJournal.meta journal)
+                                                      i)))))
+      (unless (Array.empty? (ExpandJournal.typing journal))
+        (Set.put! &writes "typing"))
+      (for [i 0 (Array.length (ExpandJournal.project journal))]
+        (Set.put! &writes
+                  &(String.append "project "
+                                  (Pair.a
+                                    (Array.unsafe-nth (ExpandJournal.project journal)
+                                                      i)))))
+      (unless (and
+          (Array.empty? (ExpandJournal.cflags journal))
+          (and
+            (Array.empty? (ExpandJournal.libflags journal))
+            (Array.empty? (ExpandJournal.pkgconfig journal))))
+        (Set.put! &writes "flags"))
+      writes))
+
+  (doc expand-unit! "expands the unit `form` of kind `kind` in `environment`,
+which it changes, and returns what it yields with what it read and did (see
+`ExpandJournal`). A `Form` is expanded as `expand-form!` expands it. An `Open`
+opens the module `form`, a `defmodule` with a name, so that the forms of its
+body are expanded one at a time until its `Close`: it makes the module's frame,
+reading only the module's name, and yields the module with no body, in the
+modules already open; the `Close` gets the whole module and binds its source.
+`files` is the load stack and `runtime` is as for `expand-form!`. The unit starts
+from the highest value Core's `*gensym-counter*` has had in this process, and
+neither reads nor writes it (see `*expand-names-issued*`).")
+  (defn expand-unit! [environment kind form files runtime]
+    (let-do [_ignored-supply (supply-names! environment)
+             before (marks environment)
+             closing (match-ref kind (UnitKind.Close) true _ false)
+             _ignored-reads (CtEnv.begin-reads!)
+             _ignored-scope (unless (Array.empty? (ExpandEnvironment.open environment))
+               (CtEnv.read-key!
+                 &(String.append "open " &(current-path environment))))
+             expanded (match-ref kind
+               (UnitKind.Open) (open-in! environment form files)
+               (UnitKind.Close) (close-in! environment form files)
+               (UnitKind.Form) (expand-in! environment form files runtime))
+             effect (CtEval.collect-effect! (ExpandEnvironment.state environment)
+                                            &(environment-frames environment))
+             reads (CtEnv.end-reads!)
+             supply (name-supply environment)
+             opened (match-ref kind
+               (UnitKind.Open)
+                 (Maybe.Just
+                   @(Array.unsafe-nth (ExpandEnvironment.open environment)
+                                      (Int.dec
+                                        (Array.length (ExpandEnvironment.open environment)))))
+               _ (Maybe.Nothing))]
+      (note-names! environment)
+      ;; the supply of generated names is neither read nor written
+      (Set.remove! (CtEnvReads.names &reads) "*gensym-counter*")
+      (match-ref &supply
+        (Maybe.Just cell)
+          (do
+            (Set.remove! (CtEnvReads.cells &reads) (CellId.id cell))
+            (CtEnvEffect.set-written! &effect
+                                      (Array.copy-filter
+                                        &(fn [entry]
+                                          (Int./= @(Pair.a entry)
+                                                  @(CellId.id cell)))
+                                        (CtEnvEffect.written &effect))))
+        (Maybe.Nothing) ())
+      (let-do [written (the (Set Int) (Set.create))
+               journal (ExpandJournal.init reads
+                                           effect
+                                           (Array.suffix (ExpandEnvironment.macros environment)
+                                                         @(ExpandMarks.macros &before))
+                                           (Array.suffix (ExpandEnvironment.modules environment)
+                                                         @(ExpandMarks.modules &before))
+                                           (Array.suffix
+                                             (CtState.modules (ExpandEnvironment.state environment))
+                                             @(ExpandMarks.state-modules &before))
+                                           (Array.suffix (ExpandEnvironment.preludes environment)
+                                                         @(ExpandMarks.preludes &before))
+                                           (if (or closing (Maybe.just? &opened))
+                                             []
+                                             (Array.suffix &(scope-imports environment)
+                                                           @(ExpandMarks.imports &before)))
+                                           opened
+                                           closing
+                                           (Array.suffix &*ct-meta*
+                                                         @(ExpandMarks.meta &before))
+                                           (Array.suffix &*ct-typing-forms*
+                                                         @(ExpandMarks.typing &before))
+                                           (Array.suffix &*ct-project-config*
+                                                         @(ExpandMarks.project &before))
+                                           (Array.suffix &*ct-collected-cflags*
+                                                         @(ExpandMarks.cflags &before))
+                                           (Array.suffix &*ct-collected-libflags*
+                                                         @(ExpandMarks.libflags &before))
+                                           (Array.suffix &*ct-pkgconfig-flags*
+                                                         @(ExpandMarks.pkgconfig &before))
+                                           (Set.create)
+                                           (Set.create))]
+        (for [i
+              0
+              (Array.length
+                (CtEnvEffect.written (ExpandJournal.effect &journal)))]
+          (Set.put! &written
+                    (Pair.a
+                      (Array.unsafe-nth
+                        (CtEnvEffect.written (ExpandJournal.effect &journal))
+                        i))))
+        (ExpandJournal.set-writes! &journal (journal-writes &journal))
+        (ExpandJournal.set-written! &journal written)
+        (Pair.init expanded journal))))
+
+  (doc replay! "does to `environment` what expanding a unit did, as `journal`
+recorded it, without expanding the unit. The unit is expected to read nothing
+that differs in `environment` from what it read when it was expanded.")
+  (defn replay! [environment journal]
+    (let-do [state (ExpandEnvironment.state environment)]
+      (CtEval.apply-effect! state (ExpandJournal.effect journal))
+      (for [i 0 (Array.length (ExpandJournal.macros journal))]
+        (Array.push-back! (ExpandEnvironment.macros environment)
+                          @(Array.unsafe-nth (ExpandJournal.macros journal) i)))
+      (for [i 0 (Array.length (ExpandJournal.modules journal))]
+        (Array.push-back! (ExpandEnvironment.modules environment)
+                          @(Array.unsafe-nth (ExpandJournal.modules journal) i)))
+      (for [i 0 (Array.length (ExpandJournal.state-modules journal))]
+        (Array.push-back! (CtState.modules state)
+                          @(Array.unsafe-nth (ExpandJournal.state-modules journal)
+                                             i)))
+      (for [i 0 (Array.length (ExpandJournal.preludes journal))]
+        (Array.push-back! (ExpandEnvironment.preludes environment)
+                          @(Array.unsafe-nth (ExpandJournal.preludes journal) i)))
+      (let [open (ExpandEnvironment.open environment)
+            imports (ExpandJournal.imports journal)]
+        (for [i 0 (Array.length imports)]
+          (if (Array.empty? open)
+            (Array.push-back!
+              (ExpandScope.imports (ExpandEnvironment.scope environment))
+              @(Array.unsafe-nth imports i))
+            (Array.push-back!
+              (ExpandScope.imports
+                (ExpandOpenModule.scope
+                  (Array.unsafe-nth open (Int.dec (Array.length open)))))
+              @(Array.unsafe-nth imports i)))))
+      (match-ref (ExpandJournal.opened journal)
+        (Maybe.Just opened)
+          (Array.push-back! (ExpandEnvironment.open environment) @opened)
+        (Maybe.Nothing) ())
+      (when @(ExpandJournal.closed journal)
+        (ignore (Array.pop-back! (ExpandEnvironment.open environment))))
+      (for [i 0 (Array.length (ExpandJournal.meta journal))]
+        (Array.push-back! &*ct-meta*
+                          @(Array.unsafe-nth (ExpandJournal.meta journal) i)))
+      (for [i 0 (Array.length (ExpandJournal.typing journal))]
+        (Array.push-back! &*ct-typing-forms*
+                          @(Array.unsafe-nth (ExpandJournal.typing journal) i)))
+      (for [i 0 (Array.length (ExpandJournal.project journal))]
+        (Array.push-back! &*ct-project-config*
+                          @(Array.unsafe-nth (ExpandJournal.project journal) i)))
+      (for [i 0 (Array.length (ExpandJournal.cflags journal))]
+        (Array.push-back! &*ct-collected-cflags*
+                          @(Array.unsafe-nth (ExpandJournal.cflags journal) i)))
+      (for [i 0 (Array.length (ExpandJournal.libflags journal))]
+        (Array.push-back! &*ct-collected-libflags*
+                          @(Array.unsafe-nth (ExpandJournal.libflags journal) i)))
+      (for [i 0 (Array.length (ExpandJournal.pkgconfig journal))]
+        (Array.push-back! &*ct-pkgconfig-flags*
+                          @(Array.unsafe-nth (ExpandJournal.pkgconfig journal) i)))))
+
+  (doc stale? "checks whether a unit that `journal` recorded read something
+that `changed` names (see `ExpandJournal`), or a cell in `cells`, so that it has
+to be expanded again.")
+  (defn stale? [journal changed cells]
+    (let-do [reads (ExpandJournal.reads journal)
+             found (Set.contains? changed "*")
+             keys (Set.to-array changed)
+             numbers (Set.to-array cells)]
+      (for [i 0 (Array.length &keys)]
+        (let [key (Array.unsafe-nth &keys i)]
+          (when (or
+              (Set.contains? (CtEnvReads.names reads) key)
+              (Set.contains? (CtEnvReads.keys reads) key))
+            (set! found true))))
+      (for [i 0 (Array.length &numbers)]
+        (when (Set.contains? (CtEnvReads.cells reads)
+                             (Array.unsafe-nth &numbers i))
+          (set! found true)))
+      found))
 
   (doc snapshot "sets `environment` aside with the globals of the evaluator
 that belong to it.")
