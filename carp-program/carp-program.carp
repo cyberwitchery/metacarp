@@ -228,6 +228,19 @@ each of its candidates.")
    nodes (Map Int Int)
    readers (Map Int (Array Int))])
 
+(doc ProgramRound "is a round of inferring some definitions of a program again:
+what inference returned (`result`), the records it inferred (`typed`) and their
+types in the same order (`types`), what it found for the derived functions
+among them (`derived-types` and `schemes`), and the ids of the globals among
+them whose scheme changed (`changed`).")
+(deftype ProgramRound
+  [result InferenceResult
+   typed (Array DefinitionRecord)
+   types (Array DefinitionTypes)
+   derived-types (Map Int (Rc DefinitionTypes))
+   schemes (Map Int (Rc SchemeBinding))
+   changed (Array Int)])
+
 (doc InstanceRecord "is an instance of a program: a global at a concrete type,
 specialized and checked. `body` is its specialized body, `definition` the record
 it was specialized from, if it has one, `calls` the globals its body uses, at the
@@ -2465,180 +2478,270 @@ the same order.")
         (Type.render-scheme (SchemeBinding.scheme (Rc.value-ref &binding)))
       (Maybe.Nothing) @""))
 
+  (private without-schemes)
+  (hidden without-schemes)
+  (doc without-schemes "returns `schemes` without those of the globals `ids`,
+shared if there are none.")
+  (defn without-schemes [schemes ids]
+    (if (Array.empty? ids)
+      @schemes
+      (let-do [held @(Rc.value-ref schemes)]
+        (for [i 0 (Array.length ids)]
+          (Map.remove! &held (Array.unsafe-nth ids i)))
+        (Rc.new held))))
+
+  (private infer-round)
+  (hidden infer-round)
+  (doc infer-round "infers the nodes `dirty` of `graph`, whose first nodes are
+`records`, the definitions of a version of `program`, together against the
+schemes `base` holds for the rest (see `subset-module`), and returns the round,
+unless inference stops.")
+  (defn infer-round [program
+                     graph
+                     records
+                     dirty
+                     registered
+                     overloads
+                     replacements
+                     base]
+    (let-do [typed (the (Array DefinitionRecord) [])
+             subset (subset-module program
+                                   graph
+                                   records
+                                   dirty
+                                   registered
+                                   overloads
+                                   replacements
+                                   &typed)]
+      (match (Infer.module-recovering &subset base)
+        (Result.Error _) (Maybe.Nothing)
+        (Result.Success inferred)
+          (let-do [derived-types (the (Map Int (Rc DefinitionTypes))
+                                      (Map.create))
+                   schemes (the (Map Int (Rc SchemeBinding)) (Map.create))
+                   types (split-types &typed
+                                      (InferenceResult.inferred &inferred)
+                                      &derived-types
+                                      &schemes)
+                   changed (the (Array Int) [])
+                   nodes (Set.to-array dirty)
+                   start @(ProgramGraph.derived-start graph)]
+            (for [j 0 (Array.length &typed)]
+              (let [record (Array.unsafe-nth &typed j)]
+                (when (and (Maybe.just? &(global-name record))
+                           (not
+                             (String.=
+                               &(record-scheme-text program
+                                                    @(DefinitionRecord.id record))
+                               &(scheme-text (Array.unsafe-nth &types j)))))
+                  (Array.push-back! &changed @(DefinitionRecord.id record)))))
+            (for [k 0 (Array.length &nodes)]
+              (let [node @(Array.unsafe-nth &nodes k)
+                    id @(Array.unsafe-nth (ProgramGraph.ids graph) node)]
+                (when (and (Int.>= node start)
+                           (not
+                             (String.=
+                               &(binding-scheme-text (Program.schemes program)
+                                                     id)
+                               &(binding-scheme-text &schemes id))))
+                  (Array.push-back! &changed id))))
+            (Maybe.Just
+              (ProgramRound.init inferred
+                                 typed
+                                 types
+                                 derived-types
+                                 schemes
+                                 changed))))))
+
+  (private round-annotation)
+  (hidden round-annotation)
+  (doc round-annotation "gives the records of `records`, the definitions of a
+version of `program`, among the nodes `dirty` of `graph` the types `round`
+found, and returns the version's annotation: the declarations `registered` of
+`program` with `overloads`, its types, and the schemes of `base` with those
+`round` changed. A record `fresh` marks is this version's own and gets its
+types in place; a kept one is copied, and stays the record it was if it is
+typed the same. What goes wrong outside any definition goes in `diagnostics`;
+`places` says where each global is written.")
+  (defn round-annotation [program
+                          graph
+                          records
+                          fresh
+                          dirty
+                          round
+                          base
+                          registered
+                          overloads
+                          places
+                          diagnostics]
+    (let-do [start @(ProgramGraph.derived-start graph)
+             copied (or
+               (not (Array.empty? (ProgramRound.changed round)))
+               (not (Rc.ptr-eq base (Program.global-schemes program))))
+             global-schemes (if copied
+               @(Rc.value-ref base)
+               (the (Map Int (Rc TypeScheme)) (Map.create)))
+             kept-derived @(Program.derived-types program)
+             kept-schemes @(Program.schemes program)
+             types @(ProgramRound.types round)
+             nodes (Array.sort (Set.to-array dirty))
+             j 0]
+      (with-errors! (ProgramRound.typed round)
+                    &types
+                    (InferenceResult.errors (ProgramRound.result round))
+                    places
+                    diagnostics)
+      ;; a derived function inferred again keeps what it got
+      (for [k 0 (Array.length &nodes)]
+        (let [node @(Array.unsafe-nth &nodes k)
+              id @(Array.unsafe-nth (ProgramGraph.ids graph) node)]
+          (when-do (Int.>= node start)
+            (match (Map.get-maybe (ProgramRound.derived-types round) &id)
+              (Maybe.Just found) (Map.put! &kept-derived &id &found)
+              (Maybe.Nothing) ())
+            (match (Map.get-maybe (ProgramRound.schemes round) &id)
+              (Maybe.Just found)
+                (do
+                  (when copied
+                    (Map.put! &global-schemes
+                              &id
+                              &(Rc.new
+                                @(SchemeBinding.scheme (Rc.value-ref &found)))))
+                  (Map.put! &kept-schemes &id &found))
+              (Maybe.Nothing) ()))))
+      ;; a record inferred again gets its types: one resolved anew is this
+      ;; version's own, a kept one is copied
+      (for [k 0 (Array.length &nodes)]
+        (let [at @(Array.unsafe-nth &nodes k)
+              typed (ProgramRound.typed round)]
+          (when (and (Int.< at start)
+                     (Int.< j (Array.length typed))
+                     (Int.=
+                       @(DefinitionRecord.id (Array.unsafe-nth typed j))
+                       @(DefinitionRecord.id
+                         (Rc.value-ref (Array.unsafe-nth records at)))))
+            (let-do [found @(Array.unsafe-nth &types j)
+                     held @(Array.unsafe-nth records at)
+                     id @(DefinitionRecord.id (Rc.value-ref &held))]
+              (set! j (Int.inc j))
+              (when (and copied
+                         (Maybe.just? &(global-name (Rc.value-ref &held))))
+                (match-ref (DefinitionTypes.scheme &found)
+                  (Maybe.Just scheme)
+                    (Map.put! &global-schemes &id &(Rc.new @scheme))
+                  (Maybe.Nothing) (Map.remove! &global-schemes &id)))
+              (if @(Array.unsafe-nth fresh at)
+                (DefinitionRecord.set-types! (Rc.value-ref &held) found)
+                (let-do [typed-again @(Rc.value-ref &held)]
+                  (DefinitionRecord.set-types! &typed-again found)
+                  (Array.aset! records
+                               at
+                               (retyped (Maybe.Just held) &typed-again))))))))
+      (ProgramAnnotation.init
+        (Maybe.Just (CoreModule.set-overloads @registered @overloads))
+        @(Program.types program)
+        kept-derived
+        kept-schemes
+        (if copied (Rc.new global-schemes) @(Program.global-schemes program)))))
+
+  (private first-dirty)
+  (hidden first-dirty)
+  (doc first-dirty "returns the nodes of `graph` an edit makes infer first: the
+records of `records` that `fresh` marks and the readers of the globals `gone`,
+closed under recursive groups (see `close-groups!`).")
+  (defn first-dirty [graph records fresh gone]
+    (let-do [dirty (the (Set Int) (Set.create))]
+      (for [i 0 (Array.length records)]
+        (when @(Array.unsafe-nth fresh i) (Set.put! &dirty &i)))
+      (ignore (add-all! &dirty &(readers-of graph gone)))
+      (close-groups! graph &dirty)
+      dirty))
+
+  (private settled-round)
+  (hidden settled-round)
+  (doc settled-round "infers the nodes `dirty` of `graph` (see `infer-round`),
+and as long as a round changes the scheme of a global with a reader outside
+them, adds its readers, closes over recursive groups and infers again. It
+returns the last round, unless inference stops.")
+  (defn settled-round [program
+                       graph
+                       records
+                       dirty
+                       registered
+                       overloads
+                       replacements
+                       base]
+    (match (infer-round program
+                        graph
+                        records
+                        dirty
+                        registered
+                        overloads
+                        replacements
+                        base)
+      (Maybe.Nothing) (Maybe.Nothing)
+      (Maybe.Just round)
+        (if (add-all! dirty &(readers-of graph (ProgramRound.changed &round)))
+          (do
+            (close-groups! graph dirty)
+            (settled-round program
+                           graph
+                           records
+                           dirty
+                           registered
+                           overloads
+                           replacements
+                           base))
+          (Maybe.Just round))))
+
   (private reinfer!)
   (hidden reinfer!)
   (doc reinfer! "types the next version of `program`, whose definitions are
 `records`, with `fresh` marking those resolved anew from what `resolution`
 prepared, by inferring only some definitions again, if that can type it (see
 `presence-changes`): those resolved anew and the readers of the globals no
-longer there, closed under recursive groups (see `close-groups!`), and then, as long as a global among them has a scheme other
-than the one `program` gives it, the readers of that global, all inferred
-together against the schemes `program` holds for the rest. The records it
-infers again get their types; one that was kept and is typed the same stays the
-record it was. What goes wrong outside any definition goes in `diagnostics`. It
-returns the version's annotation, which keeps the declarations and types of
-`program`, with the overloads its definitions now resolve names to.")
+longer there, closed under recursive groups (see `close-groups!`), and then, as
+long as a global among them has a scheme other than the one `program` gives it,
+the readers of that global, all inferred together against the schemes `program`
+holds for the rest (see `infer-round`). It returns the version's annotation
+(see `round-annotation`).")
   (defn reinfer! [program records fresh resolution diagnostics]
     (match-ref (Program.registered program)
       (Maybe.Nothing) (Maybe.Nothing)
       (Maybe.Just registered)
-        (let-do [presence (presence-changes program records fresh resolution)
-                 gone (Pair.a &presence)]
+        (let-do [presence (presence-changes program records fresh resolution)]
           (if (not @(Pair.b &presence))
             (Maybe.Nothing)
-            (let-do [replaced (replacements program)
+            (let-do [gone @(Pair.a &presence)
+                     replaced (replacements program)
                      overloads (ProgramResolution.overloads resolution)
                      graph (program-graph program records overloads &replaced)
-                     start @(ProgramGraph.derived-start &graph)
-                     dirty (the (Set Int) (Set.create))
-                     base (if (Array.empty? gone)
-                       @(Program.global-schemes program)
-                       (let-do [held @(Rc.value-ref (Program.global-schemes program))]
-                         (for [i 0 (Array.length gone)]
-                           (Map.remove! &held (Array.unsafe-nth gone i)))
-                         (Rc.new held)))
-                     result (the (Maybe InferenceResult) (Maybe.Nothing))
-                     typed (the (Array DefinitionRecord) [])
-                     split (the (Array DefinitionTypes) [])
-                     derived-types (the (Map Int (Rc DefinitionTypes))
-                                        (Map.create))
-                     schemes (the (Map Int (Rc SchemeBinding)) (Map.create))
-                     changed (the (Array Int) [])
-                     again true]
-              (for [i 0 (Array.length records)]
-                (when @(Array.unsafe-nth fresh i) (Set.put! &dirty &i)))
-              (ignore (add-all! &dirty &(readers-of &graph gone)))
-              (close-groups! &graph &dirty)
-              (while-do again
-                (let-do [subset (do
-                           (set! typed [])
-                           (subset-module program
+                     dirty (first-dirty &graph records fresh &gone)
+                     base (without-schemes (Program.global-schemes program)
+                                           &gone)
+                     round (settled-round program
                                           &graph
                                           records
                                           &dirty
                                           registered
                                           overloads
                                           &replaced
-                                          &typed))]
-                  (set! derived-types (Map.create))
-                  (set! schemes (Map.create))
-                  (set! again false)
-                  (set! result (Maybe.Nothing))
-                  (match (Infer.module-recovering &subset &base)
-                    (Result.Error _) ()
-                    (Result.Success inferred)
-                      (let-do [nodes (Set.to-array &dirty)]
-                        (set! split
-                              (split-types &typed
-                                           (InferenceResult.inferred &inferred)
-                                           &derived-types
-                                           &schemes))
-                        (set! changed [])
-                        (for [j 0 (Array.length &typed)]
-                          (let [record (Array.unsafe-nth &typed j)]
-                            (when (and (Maybe.just? &(global-name record))
-                                       (not
-                                         (String.=
-                                           &(record-scheme-text program
-                                                                @(DefinitionRecord.id record))
-                                           &(scheme-text (Array.unsafe-nth &split
-                                                                           j)))))
-                              (Array.push-back! &changed
-                                                @(DefinitionRecord.id record)))))
-                        (for [k 0 (Array.length &nodes)]
-                          (let [node @(Array.unsafe-nth &nodes k)
-                                id @(Array.unsafe-nth (ProgramGraph.ids &graph)
-                                                      node)]
-                            (when (and (Int.>= node start)
-                                       (not
-                                         (String.=
-                                           &(binding-scheme-text (Program.schemes program)
-                                                                 id)
-                                           &(binding-scheme-text &schemes id))))
-                              (Array.push-back! &changed id))))
-                        (set! result (Maybe.Just inferred))
-                        (when-do (add-all! &dirty &(readers-of &graph &changed))
-                          (close-groups! &graph &dirty)
-                          (set! again true))))))
-              (match result
-                (Maybe.Nothing) (Maybe.Nothing)
-                (Maybe.Just inferred)
-                  (let-do [copied (not
-                             (and (Array.empty? &changed) (Array.empty? gone)))
-                           global-schemes (if copied
-                             (Rc.new @(Rc.value-ref &base))
-                             @(Program.global-schemes program))
-                           kept-derived @(Program.derived-types program)
-                           kept-schemes @(Program.schemes program)
-                           nodes (Array.sort (Set.to-array &dirty))
-                           j 0]
-                    (with-errors! &typed
-                                  &split
-                                  (InferenceResult.errors &inferred)
-                                  (ProgramResolution.places resolution)
-                                  diagnostics)
-                    ;; a derived function inferred again keeps what it got
-                    (for [k 0 (Array.length &nodes)]
-                      (let [node @(Array.unsafe-nth &nodes k)
-                            id @(Array.unsafe-nth (ProgramGraph.ids &graph) node)]
-                        (when-do (Int.>= node start)
-                          (match (Map.get-maybe &derived-types &id)
-                            (Maybe.Just found)
-                              (Map.put! &kept-derived &id &found)
-                            (Maybe.Nothing) ())
-                          (match (Map.get-maybe &schemes &id)
-                            (Maybe.Just found)
-                              (do
-                                (when copied
-                                  (Map.put! (Rc.value-ref &global-schemes)
-                                            &id
-                                            &(Rc.new
-                                              @(SchemeBinding.scheme (Rc.value-ref &found)))))
-                                (Map.put! &kept-schemes &id &found))
-                            (Maybe.Nothing) ()))))
-                    ;; a record inferred again gets its types: one resolved
-                    ;; anew is this version's own, a kept one is copied
-                    (for [k 0 (Array.length &nodes)]
-                      (let [at @(Array.unsafe-nth &nodes k)]
-                        (when (and (Int.< at start)
-                                   (Int.< j (Array.length &typed))
-                                   (Int.=
-                                     @(DefinitionRecord.id (Array.unsafe-nth &typed
-                                                                             j))
-                                     @(DefinitionRecord.id
-                                       (Rc.value-ref (Array.unsafe-nth records
-                                                                       at)))))
-                          (let-do [types (Array.unsafe-nth &split j)
-                                   record (Array.unsafe-nth records at)
-                                   id @(DefinitionRecord.id (Rc.value-ref record))]
-                            (set! j (Int.inc j))
-                            (when (and copied
-                                       (Maybe.just? &(global-name (Rc.value-ref record))))
-                              (match-ref (DefinitionTypes.scheme types)
-                                (Maybe.Just scheme)
-                                  (Map.put! (Rc.value-ref &global-schemes)
-                                            &id
-                                            &(Rc.new @scheme))
-                                (Maybe.Nothing)
-                                  (Map.remove! (Rc.value-ref &global-schemes)
-                                               &id)))
-                            (if @(Array.unsafe-nth fresh at)
-                              (DefinitionRecord.set-types! (Rc.value-ref record)
-                                                           @types)
-                              (let-do [typed-again @(Rc.value-ref record)]
-                                (DefinitionRecord.set-types! &typed-again @types)
-                                (Array.aset! records
-                                             at
-                                             (retyped (Maybe.Just @record)
-                                                      &typed-again))))))))
-                    (Maybe.Just
-                      (ProgramAnnotation.init
-                        (Maybe.Just
-                          (CoreModule.set-overloads @registered @overloads))
-                        @(Program.types program)
-                        kept-derived
-                        kept-schemes
-                        global-schemes)))))))))
+                                          &base)]
+              (match-ref &round
+                (Maybe.Just found)
+                  (Maybe.Just
+                    (round-annotation program
+                                      &graph
+                                      records
+                                      fresh
+                                      &dirty
+                                      found
+                                      &base
+                                      registered
+                                      overloads
+                                      (ProgramResolution.places resolution)
+                                      diagnostics))
+                (Maybe.Nothing) (Maybe.Nothing)))))))
 
   (doc overloads "returns the overloads the definitions of `program` resolve
 ambiguous names to.")
