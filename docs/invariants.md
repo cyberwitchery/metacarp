@@ -579,11 +579,97 @@ caches never hit. that fails quietly as lost speed, not as a wrong answer.
 all of which a mis-scoped local breaks loudly. `CARP_DEBUG_CT` reports hit and
 miss counts when the question is whether the caches work at all.
 
+### 31. a unit is a top-level form, or one form of the body of a module written with a name [implementation]
+
+`Program` reads each input into units (`InputUnit`): a top-level form, or, for
+`(defmodule Name ...)`, an opening, one unit per form of the body and a
+closing, recursively. the expander keeps the modules open between units
+(`ExpandEnvironment.open`) and puts what a body form yields inside a
+`defmodule` of each open module, so declaration and resolution see top-level
+forms as before. the opening holds only `(defmodule Name)`, so an edit in the
+body leaves it, and the module's frame, as they were; the closing holds the
+whole module and binds its source (`__sexpr_`). a module made by a macro stays
+one unit. if the opening compared the whole module, every member edit would
+make the module's frame again, and every member that writes into it would
+have to be expanded again too.
+
+**enforced by.** `editing one member of a module changes that member only` and
+`a signature an edit leaves as it was stays the record it was` in
+`carp-program/test/editing.carp`; the reference suite, whose outputs and
+inferred types are the same with and without units.
+
+### 32. a record's spans are where its form was when the record was made [implementation]
+
+`FormRecord.anchor` is the byte its form started at when its records were
+made, and `Program.shifts` how far each form has moved since. every span a form
+record or a definition record holds is in that frame. what the program hands
+out is moved by the form's shift: diagnostics (`Program.placed-diagnostic`),
+`Program.provenance` and `record-provenance`, every query in `ProgramQuery`,
+and the session's reports. a global's place belongs to the form of the record
+with its id (`Program.owner-of`). instances keep their errors in the frame of
+the record they were made from, so they are made with `anchored-provenance`
+and moved when read. a reader that uses a record's spans directly reports
+stale places once an edit above the form moves it.
+
+**enforced by.** `a definition an edit above it moves reports where it is now`,
+`a name in a moved definition is found where it is now` and the module variant
+in `carp-program/test/editing.carp`.
+
+### 33. a unit done again from its journal read nothing that changed [implementation]
+
+`MacroExpand.expand-unit!` records what expanding a unit read and did
+(`ExpandJournal`): the names looked up and the cells read (`CtEnv.begin-reads!`,
+in `lookup-status`, `local-cell` and `shared-cell`), the macros, modules,
+metadata, project settings and typing forms read (`CtEnv.read-key!`, in
+`macro-by-name`, the two `module-frame`s, `meta-value`, `recorded-config` and
+`special-type`), the scope it was expanded in, and what it did to the store
+(`CtEnv.collect-effect!`) and to the append-only tables. `expand-program` does a
+later unit again from its journal (`replay!`) unless `stale?` finds that it read
+something a unit expanded anew, or a unit gone or out of order, changed.
+anything the compile-time language can read must go through one of those
+chokepoints; a read that does not is invisible, and a unit that made it is
+replayed with a stale answer. what has no key, such as an import or a prelude,
+writes `*`, which makes every later unit stale. an environment is kept before
+a unit where doing the units since the last one again would cost about as much
+as keeping it (`MacroExpand.weight`); one kept before an unchanged unit stays.
+
+**enforced by.** `carp-expand/test/journal.carp`, `carp-ct-env/test` (effects
+and reads), and in `carp-program/test/editing.carp`: `an edit expands no later
+form that read nothing it changed`, and the macro, dynamic value and removal
+cases next to it.
+
+### 34. generated names are a supply [semantic]
+
+core's `gensym-with` reads and writes `*gensym-counter*`, so every macro that
+generates a name would depend on every one before it. the expander treats the
+counter as a supply, like ids: each unit starts from the highest value it has
+had in the process (`*expand-names-issued*`), and its reads and writes of it
+are left out of the journal. generated names never repeat in a process, and
+their numbers say nothing else: a batch compile numbers them the same each
+time, an edited program numbers them differently from a fresh one. only this
+counter is a supply; a counter a program defines itself follows its inputs in
+order.
+
+**enforced by.** `generated names differ only in their numbers` and `a
+compile-time counter follows the inputs in order` in the session oracle; the
+fixed point.
+
+### 35. a journal applies to an environment that comes from the one it was made in [implementation]
+
+an effect names frames and cells by id, so it can be done only to a store that
+holds them. every expansion of a program starts from `Program.origin`, the
+environment made once in `Program.empty`, or from an environment kept after it;
+a fresh `MacroExpand.environment` has another root frame, and a journal done to
+it appends to frames it does not have.
+
+**enforced by.** `carp-expand/test/journal.carp`, which replays onto a
+snapshot taken before the units ran.
+
 ---
 
 ## session bookkeeping
 
-### 31. a session's inputs are its program's inputs, in commit order [implementation]
+### 36. a session's inputs are its program's inputs, in commit order [implementation]
 
 `CompilerSession.inputs` holds the committed inputs after the base. every commit
 builds the candidate list of inputs (`put-in-place` keeps a replaced input where
@@ -596,7 +682,7 @@ would move it after the inputs that read it.
 **enforced by.** `multi-definition-input-upsert-is-atomic?` in the session
 suite and `refused commits leave nothing` in the oracle.
 
-### 32. binding follows the latest definition of a name [semantic]
+### 37. binding follows the latest definition of a name [semantic]
 
 a program binds a name to its last declaration, whatever the kind of each: a
 later function or value replaces an earlier one (`add-function!`,
@@ -610,7 +696,7 @@ removing it gives the uses back to the definition before.
 replaced use gives what its inputs give` in the oracle, and `a primitive
 builtin the program declares again is replaced` in the resolver suite.
 
-### 33. queries derive a program and drop it [implementation]
+### 38. queries derive a program and drop it [implementation]
 
 `infer-cell`, `emit-cell`, the `lower-cell` entries and `analysis` derive the
 session's program with the cell added and never store it; only `commit!`
@@ -625,7 +711,7 @@ committed.
 
 ## bootstrap and core loading
 
-### 34. `add-c` and `relative-include` are redefined after core loads [implementation]
+### 39. `add-c` and `relative-include` are redefined after core loads [implementation]
 
 in `load-with-core` in `driver-load.carp`: core's `Dynamic.carp` defines
 `add-c` through a `Project` `cmod` setting this compiler does not track. the
@@ -633,7 +719,7 @@ compiler's own definitions have to come after `(load "Core.carp")`, or core's
 version wins and programs that use `add-c` fail obscurely. only construction
 order and a comment enforce it.
 
-### 35. the compiler prelude is an input of programs that load core [implementation]
+### 40. the compiler prelude is an input of programs that load core [implementation]
 
 `boot-inputs` in `driver-load.carp` puts `ModuleLoader.compiler-prelude-text`,
 generic `prefix` and `suffix` built on core's `slice`, after the boot text,
@@ -643,7 +729,7 @@ compiler and `Session.create` both start from `boot-inputs`.
 `ModuleLoader.with-compiler-prelude` adds the same forms to a module a test
 builds by hand.
 
-### 36. core is read through its own loads [implementation]
+### 41. core is read through its own loads [implementation]
 
 a program that loads core reads `Core.carp` and follows its `load` forms through
 the loader callback (`load-target`, `resolve-load-target`), so the files core
@@ -655,7 +741,7 @@ own, to run core's files one at a time, and follows a change to them by hand.
 
 ## building the compiler itself
 
-### 37. never write a `let` with several body forms [semantic, about the reference compiler]
+### 42. never write a `let` with several body forms [semantic, about the reference compiler]
 
 the reference compiler drops every `let` body form after the first, silently:
 
@@ -668,7 +754,7 @@ load graph that relies on a second body form therefore behaves differently in
 a compiler built through the reference and in one built by itself. use
 `let-do`. the fixed point is the gate.
 
-### 38. a `sig` before its definition can make the reference reject sound code [accident, about the reference compiler]
+### 43. a `sig` before its definition can make the reference reject sound code [accident, about the reference compiler]
 
 with a `sig` placed before its `defn`, the reference's ownership check can tie
 a borrow to a value its own scope ends and reject code that is sound. the same

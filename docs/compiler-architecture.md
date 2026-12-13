@@ -21,7 +21,8 @@ flowchart TD
 ## preparation
 
 `carp-program` builds a program from its inputs: it reads them, follows their
-loads, expands their forms, collects their declarations, resolves each
+loads, expands them a unit at a time (a top-level form, or one form of the
+body of a module written with a name), collects their declarations, resolves each
 definition, derives what the types need, and infers. every phase goes on after
 errors and keeps what it found per input, form and definition, and
 `Program.with-inputs` keeps what an edit does not touch (see

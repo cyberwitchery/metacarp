@@ -20,11 +20,15 @@ form or definition it belongs to; `Program.all-diagnostics` collects them in
 program order.
 
 `Program.with-inputs` returns the program with some inputs replaced, and keeps
-what the change does not touch. the forms before the first changed one keep
-their expansion, and expansion resumes from the environment kept before the
-nearest run of forms from one input. a definition whose form expanded to the
-same keeps its resolution as long as every lookup its resolution recorded still
-answers the same. its types are kept if no definition was resolved anew and the
+what the change does not touch. the program expands a unit at a time: a
+top-level form, or one form of the body of a module written as
+`(defmodule Name ...)`, so an edit inside a module costs the form it is in.
+expanding a unit records what it read and did, and a later unit that read
+nothing an edit changed is done again from that record instead of being
+expanded. a definition whose form expanded to the same keeps its resolution as
+long as every lookup its resolution recorded still answers the same, and a
+form that only moved keeps its records, whose spans are moved when they are
+read. its types are kept if no definition was resolved anew and the
 program's types and includes are unchanged; inferred again only for the
 definitions resolved anew if that keeps every scheme; and inferred for the
 whole program otherwise. the change itself is returned as `ProgramChange`

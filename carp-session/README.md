@@ -5,7 +5,9 @@ warm, transport-independent compiler sessions for notebook and editor hosts.
 a session is a `Program` (see `carp-program`) whose inputs are its base,
 usually core, followed by the inputs a host commits, in commit order.
 `Session.create` reads core from a core directory once; `create-from-base` and
-`create-from-module` start from other inputs. `Session.api-version` says which
+`create-from-module` start from other inputs. `create-from-base` also takes the
+`SourceFiles` that loads read, so a host can give files texts other than what
+is on disk, and the session reads every later load from them. `Session.api-version` says which
 version of this api a host talks to.
 
 committing goes through the program. `upsert-input` commits a whole input: one
