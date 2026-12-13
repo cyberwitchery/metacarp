@@ -65,7 +65,9 @@ reading it found.")
 (doc FormRecord "is a top-level form of a program. `id` identifies it. `input`
 names the input it is written in, `position` is its place among the forms read
 from it, or a negative number for a form the walk adds, and `syntax` is the form
-as read. `files` is the load stack it is expanded with: the file it is written
+as read. `anchor` is the byte where the form started when its records were made:
+every span they hold is where it was then, and `Program.shift` says how far the
+form has moved since. `files` is the load stack it is expanded with: the file it is written
 in last, after the files that load it. `expansion` is what expanding it yields
 for the program, and `declarations` what that declares, collected with
 `declaration-stamp` type declarations before the form and the type generations
@@ -81,6 +83,7 @@ found.")
    input String
    position Int
    syntax (Rc SurfaceNode)
+   anchor Int
    files (Array String)
    expansion ExpandedForm
    runtime (Array (Box SurfaceNode))
@@ -230,7 +233,8 @@ checked again.")
 resolved. `roots` names the inputs it starts with, in order; the inputs they
 load come in where they are loaded. `inputs` holds every input it read, by
 name. `forms` holds its top-level forms by id, and `order` their ids in program
-order. `definitions` holds its definitions by id, and `definition-order` their
+order. `shifts` holds how far each form that moved since its records were made
+has moved, by id. `definitions` holds its definitions by id, and `definition-order` their
 ids in program order. `resolution` is what resolving them saw, if the
 program's declarations could be prepared. `types` holds its types, with what
 it derives for them, and `derived-types` what inference found for the derived
@@ -254,6 +258,7 @@ roots found (see `with-instances`).")
    inputs (Map String (Rc InputRecord))
    forms (Map Int (Rc FormRecord))
    order (Array Int)
+   shifts (Map Int Int)
    definitions (Map Int (Rc DefinitionRecord))
    definition-order (Array Int)
    resolution (Maybe ProgramResolution)
@@ -516,6 +521,8 @@ record, with no declarations yet.")
                        @(ProgramLoad.input load)
                        @(ProgramLoad.position load)
                        @(ProgramLoad.syntax load)
+                       (SurfaceSpan.byte-start
+                         (SurfaceNode.span (Rc.value-ref (ProgramLoad.syntax load))))
                        @(ProgramLoad.files load)
                        expanded
                        runtime
@@ -650,6 +657,20 @@ form at `resume` it was kept before, and a new snapshot otherwise.")
       (Maybe.Just kept)
         (if (Int.= i resume) @kept (Rc.new (MacroExpand.snapshot environment)))
       (Maybe.Nothing) (Rc.new (MacroExpand.snapshot environment))))
+
+  (private shifts-of!)
+  (hidden shifts-of!)
+  (doc shifts-of! "puts in `shifts` how far each of `records`, the records of
+`loads` in order, has moved since it was made, if it has.")
+  (defn shifts-of! [records loads shifts]
+    (for [i 0 (Array.length records)]
+      (let [record (Rc.value-ref (Array.unsafe-nth records i))
+            moved (Int.-
+              (SurfaceSpan.byte-start
+                (SurfaceNode.span
+                  (Rc.value-ref (ProgramLoad.syntax (Array.unsafe-nth loads i)))))
+              @(FormRecord.anchor record))]
+        (unless (Int.= moved 0) (Map.put! shifts (FormRecord.id record) &moved)))))
 
   (private expand-program)
   (hidden expand-program)
@@ -1241,6 +1262,37 @@ returned, whether it was resolved anew.")
   (doc definition "returns the definition `id` of `program`, if it has one.")
   (defn definition [program id]
     (Map.get-maybe (Program.definitions program) &id))
+
+  (doc shift "returns how far the form `id` of `program` has moved since its
+records were made: what the offsets they hold need added.")
+  (defn shift [program id]
+    (Map.get-with-default (Program.shifts program) &id &0))
+
+  (doc placed "returns `span`, held by a record of the form `id` of `program`,
+where it is now: moved with the form if it is in the form's input.")
+  (defn placed [program id span]
+    (let [moved (shift program id)]
+      (if (Int.= moved 0)
+        @span
+        (match (form program id)
+          (Maybe.Just record)
+            (if (String.= (SourceSpan.source-id span)
+                          (FormRecord.input (Rc.value-ref &record)))
+              (SourceSpan.init @(SourceSpan.source-id span)
+                               (Int.+ @(SourceSpan.start span) moved)
+                               (Int.+ @(SourceSpan.end span) moved))
+              @span)
+          (Maybe.Nothing) @span))))
+
+  (doc placed-diagnostic "returns `diagnostic`, held by a record of the form
+`id` of `program`, with its span where it is now (see `placed`).")
+  (defn placed-diagnostic [program id diagnostic]
+    (match-ref (Diagnostic.span diagnostic)
+      (Maybe.Just span)
+        (Diagnostic.init @(Diagnostic.phase diagnostic)
+                         @(Diagnostic.message diagnostic)
+                         (Maybe.Just (placed program id span)))
+      (Maybe.Nothing) @diagnostic))
 
   (private assemble)
   (hidden assemble)
@@ -1859,6 +1911,7 @@ ambiguous names to.")
                   (Map.create)
                   []
                   (Map.create)
+                  (Map.create)
                   []
                   (Maybe.Nothing)
                   []
@@ -2239,11 +2292,13 @@ program keeps its types.")
               (Map.put! &reached (Array.unsafe-nth &visited i) &record)
             (Maybe.Nothing) ()))
         (let-do [snapshots (the (Map Int (Rc ExpandSnapshot)) (Map.create))
+                 shifts (the (Map Int Int) (Map.create))
                  expanded (expand-program program
                                           &loads
                                           &reread
                                           (Program.config program)
                                           &snapshots)
+                 _ignored-shifts (shifts-of! (Pair.a &expanded) &loads &shifts)
                  records @(Pair.a &expanded)
                  collected (declare-forms! &records)
                  forms (the (Map Int (Rc FormRecord)) (Map.create))
@@ -2304,6 +2359,7 @@ program keeps its types.")
                                     reached
                                     forms
                                     order
+                                    shifts
                                     definitions
                                     definition-order
                                     resolution
@@ -2461,9 +2517,12 @@ prepared and validated.")
               (inferred-module program))))
       (Maybe.Nothing) (Maybe.Nothing)))
 
-  (doc provenance "returns where every node, binder and global definition of
-`program` is written.")
-  (defn provenance [program]
+  (private anchored-provenance)
+  (hidden anchored-provenance)
+  (doc anchored-provenance "returns where every node, binder and global
+definition of `program` was written when its record was made (see
+`FormRecord`).")
+  (defn anchored-provenance [program]
     (let-do [nodes (the (Array NodeProvenance) [])
              bindings (the (Array BindingProvenance) [])
              order (Program.definition-order program)]
@@ -2486,6 +2545,77 @@ prepared and validated.")
                              (Maybe.Just resolution)
                                @(ProgramResolution.places resolution)
                              (Maybe.Nothing) []))))
+
+  (doc owner-of "returns the form of the record that declares the global
+`reference` in `program`, or -1.")
+  (defn owner-of [program reference]
+    (match (definition program @(CoreRef.id reference))
+      (Maybe.Just record) @(DefinitionRecord.form (Rc.value-ref &record))
+      (Maybe.Nothing) -1))
+
+  (doc record-provenance "returns where the nodes and binders of the definition
+`record` of `program` are written.")
+  (defn record-provenance [program record]
+    (let-do [id @(DefinitionRecord.form record)
+             nodes (the (Array NodeProvenance) [])
+             bindings (the (Array BindingProvenance) [])]
+      (for [j 0 (Array.length (DefinitionRecord.nodes record))]
+        (let [node (Array.unsafe-nth (DefinitionRecord.nodes record) j)]
+          (Array.push-back! &nodes
+                            (NodeProvenance.init @(NodeProvenance.id node)
+                                                 (placed program
+                                                         id
+                                                         (NodeProvenance.span node))))))
+      (for [j 0 (Array.length (DefinitionRecord.bindings record))]
+        (let [binding (Array.unsafe-nth (DefinitionRecord.bindings record) j)]
+          (Array.push-back! &bindings
+                            (BindingProvenance.init @(BindingProvenance.reference binding)
+                                                    (placed program
+                                                            id
+                                                            (BindingProvenance.span binding))))))
+      (CoreProvenance.init nodes bindings [])))
+
+  (doc provenance "returns where every node, binder and global definition of
+`program` is written.")
+  (defn provenance [program]
+    (let-do [nodes (the (Array NodeProvenance) [])
+             bindings (the (Array BindingProvenance) [])
+             places (the (Array BindingProvenance) [])
+             order (Program.definition-order program)]
+      (for [i 0 (Array.length order)]
+        (match (definition program @(Array.unsafe-nth order i))
+          (Maybe.Just record)
+            (let-do [found (Rc.value-ref &record)
+                     id @(DefinitionRecord.form found)]
+              (for [j 0 (Array.length (DefinitionRecord.nodes found))]
+                (let [node (Array.unsafe-nth (DefinitionRecord.nodes found) j)]
+                  (Array.push-back! &nodes
+                                    (NodeProvenance.init @(NodeProvenance.id node)
+                                                         (placed program
+                                                                 id
+                                                                 (NodeProvenance.span node))))))
+              (for [j 0 (Array.length (DefinitionRecord.bindings found))]
+                (let [binding (Array.unsafe-nth (DefinitionRecord.bindings found)
+                                                j)]
+                  (Array.push-back! &bindings
+                                    (BindingProvenance.init @(BindingProvenance.reference binding)
+                                                            (placed program
+                                                                    id
+                                                                    (BindingProvenance.span binding)))))))
+          (Maybe.Nothing) ()))
+      (match-ref (Program.resolution program)
+        (Maybe.Just resolution)
+          (let [held (ProgramResolution.places resolution)]
+            (for [i 0 (Array.length held)]
+              (let [place (Array.unsafe-nth held i)]
+                (Array.push-back! &places
+                                  (BindingProvenance.init @(BindingProvenance.reference place)
+                                                          (placed program
+                                                                  (owner-of program
+                                                                            (BindingProvenance.reference place))
+                                                                  (BindingProvenance.span place)))))))
+        (Maybe.Nothing) ())
+      (CoreProvenance.init nodes bindings places)))
 
   (doc phase-diagnostics "returns what reading each input of `program` found,
 what was found outside any form, then what each form and each definition
@@ -2511,14 +2641,20 @@ found, in program order.")
       (for [i 0 (Array.length (Program.order program))]
         (match (form program @(Array.unsafe-nth (Program.order program) i))
           (Maybe.Just record)
-            (let-do [held (Rc.value-ref &record)]
+            (let-do [held (Rc.value-ref &record)
+                     id @(FormRecord.id held)]
               (for [j 0 (Array.length (FormRecord.diagnostics held))]
                 (Array.push-back! &result
-                                  @(Array.unsafe-nth (FormRecord.diagnostics held)
-                                                     j)))
+                                  (placed-diagnostic program
+                                                     id
+                                                     (Array.unsafe-nth (FormRecord.diagnostics held)
+                                                                       j))))
               (match-ref (ResolveDeclarations.error (FormRecord.declarations held))
                 (Maybe.Just error)
-                  (Array.push-back! &result (resolution-diagnostic error))
+                  (Array.push-back! &result
+                                    (placed-diagnostic program
+                                                       id
+                                                       &(resolution-diagnostic error)))
                 (Maybe.Nothing) ()))
           (Maybe.Nothing) ()))
       (for [i 0 (Array.length (Program.definition-order program))]
@@ -2527,13 +2663,20 @@ found, in program order.")
                                               i))
           (Maybe.Just record)
             (let-do [held (Rc.value-ref &record)
+                     id @(DefinitionRecord.form held)
                      inferred (DefinitionTypes.diagnostics (DefinitionRecord.types held))]
               (for [j 0 (Array.length (DefinitionRecord.diagnostics held))]
                 (Array.push-back! &result
-                                  @(Array.unsafe-nth (DefinitionRecord.diagnostics held)
-                                                     j)))
+                                  (placed-diagnostic program
+                                                     id
+                                                     (Array.unsafe-nth (DefinitionRecord.diagnostics held)
+                                                                       j))))
               (for [j 0 (Array.length inferred)]
-                (Array.push-back! &result @(Array.unsafe-nth inferred j))))
+                (Array.push-back! &result
+                                  (placed-diagnostic program
+                                                     id
+                                                     (Array.unsafe-nth inferred
+                                                                       j)))))
           (Maybe.Nothing) ()))
       result))
 
@@ -2555,13 +2698,19 @@ ownership errors of the instances its roots reach.")
                                 (Array.unsafe-nth (ProgramInstances.order instances)
                                                   i))
             (Maybe.Just record)
-              (let [found (InstanceRecord.diagnostics (Rc.value-ref &record))]
+              (let [found (InstanceRecord.diagnostics (Rc.value-ref &record))
+                    owner (match-ref (InstanceRecord.definition (Rc.value-ref &record))
+                      (Maybe.Just held)
+                        @(DefinitionRecord.form (Rc.value-ref held))
+                      (Maybe.Nothing) -1)]
                 (for [j 0 (Array.length found)]
-                  (let [diagnostic (Array.unsafe-nth found j)
-                        key (diagnostic-text diagnostic)]
+                  (let [diagnostic (placed-diagnostic program
+                                                      owner
+                                                      (Array.unsafe-nth found j))
+                        key (diagnostic-text &diagnostic)]
                     (unless-do (Set.contains? &seen &key)
                       (Set.put! &seen &key)
-                      (Array.push-back! &result @diagnostic)))))
+                      (Array.push-back! &result diagnostic)))))
             (Maybe.Nothing) ())))
       result))
 
@@ -2799,7 +2948,10 @@ the instances are kept to be checked again, and none is reached.")
                                                                    inferred
                                                                    roots)
                      diagnostics (the (Array Diagnostic) [])
-                     places (provenance program)]
+                     places (provenance program)
+                     ;; an instance is kept while its record is, so its errors
+                     ;; are where the record's spans are (see `FormRecord`)
+                     anchored (anchored-provenance program)]
               (when (String.= &key (ProgramInstances.key old))
                 (let-do [symbols (Map.keys (ProgramInstances.records old))]
                   (Array.sort! &symbols)
@@ -2859,7 +3011,7 @@ the instances are kept to be checked again, and none is reached.")
                                                          calls
                                                          (instance-diagnostics body
                                                                                facts
-                                                                               &places))))))))
+                                                                               &anchored))))))))
               (let-do [order (reached &records roots)
                        kept (the (Map String (Rc InstanceRecord)) (Map.create))]
                 (for [i 0 (Array.length &order)]
