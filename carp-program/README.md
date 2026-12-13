@@ -32,11 +32,10 @@ read. its types are kept if no definition was resolved anew and the
 program's types and includes are unchanged. if only functions, values and
 top-level expressions changed, and none that came or went changes what the
 program declares, inference runs again only for those resolved anew, the
-functions in a recursive group with one of them, and then the readers of each
-global whose scheme changed, until no reader is left out; a value without a
-signature is inferred with everything that reads it, since inference decides
-its type from all of them. anything else is inferred for the whole program. the
-change itself is returned as `ProgramChange` values.
+definitions in a recursive group with one of them, and then the readers of each
+global whose scheme changed, until no reader is left out. anything else is
+inferred for the whole program. the change itself is returned as
+`ProgramChange` values.
 
 `Program.with-instances` specializes the program from the functions its roots
 name and checks the ownership of every instance. an instance is kept while the

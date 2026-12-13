@@ -2,9 +2,11 @@
 
 `carp-infer` performs hindley–milner-style inference for the resolved core
 subset. it handles calls, conditionals, lexical lets, lambdas, and explicit
-annotations. top-level definitions are predeclared, inferred as one recursive
-group, unified, then generalized. it records global call signatures together
-with the final substitution for specialization.
+annotations. top-level functions and values are inferred in the order they
+read each other: each group of mutually recursive definitions is predeclared,
+inferred together, unified, and generalized before the definitions that read
+it. a value is typed by its body, so each reader uses it at its own type. it
+records the types of global calls, solved, for specialization.
 
 registered builtins and interface signatures seed the inference environment as
 polymorphic schemes. declaration variables use a separate identity space, so
