@@ -36,10 +36,17 @@ frame. `imports` holds the frames of the modules it uses.")
 modules that every module sees, after its own imports and before the root.")
 (deftype ExpandConfig [preludes (Array String)])
 
+(doc ExpandOpenModule "is a module whose body is expanded one form at a time:
+`name` is its name as written and `scope` the scope of its body, which a `use`
+in it extends.")
+(deftype ExpandOpenModule [name String
+                           scope ExpandScope])
+
 (doc ExpandEnvironment "is what top-level forms are expanded in. `scope` is
 the root scope, `macros` holds the macros, `state` is the compile-time state,
-`modules` holds the module frames, `config` is the configuration and `preludes`
-the prelude frames. While forms expand, the metadata, the typing forms, the
+`modules` holds the module frames, `config` is the configuration, `preludes`
+the prelude frames and `open` the modules whose bodies are being expanded one
+form at a time, innermost last (see `MacroExpand.open-module!`). While forms expand, the metadata, the typing forms, the
 project configuration and the build flags that compile-time code reads and
 writes live in the evaluator's globals.")
 (deftype ExpandEnvironment
@@ -48,7 +55,8 @@ writes live in the evaluator's globals.")
    state CtState
    modules (Array ExpandModuleFrame)
    config ExpandConfig
-   preludes (Array FrameId)])
+   preludes (Array FrameId)
+   open (Array ExpandOpenModule)])
 
 (doc ExpandSnapshot "is an expansion environment set aside, with the globals
 of the evaluator that belong to it: `meta` holds the metadata that `meta` reads,
@@ -1927,42 +1935,181 @@ which a `use` extends, and returns the forms it yields.")
         state
         [(ExpandModuleFrame.init @"" root)]
         @config
+        []
         [])))
+
+  (private environment-frames)
+  (hidden environment-frames)
+  (doc environment-frames "returns the frames `environment` holds outside the
+compile-time environment (see `held-frames`), with those of the scopes of the
+modules open in it.")
+  (defn environment-frames [environment]
+    (let-do [frames (held-frames (ExpandEnvironment.scope environment)
+                                 (ExpandEnvironment.macros environment)
+                                 (ExpandEnvironment.modules environment)
+                                 (ExpandEnvironment.preludes environment))
+             open (ExpandEnvironment.open environment)]
+      (for [i 0 (Array.length open)]
+        (let-do [scope (ExpandOpenModule.scope (Array.unsafe-nth open i))]
+          (Array.push-back! &frames @(ExpandScope.frame scope))
+          (for [j 0 (Array.length (ExpandScope.imports scope))]
+            (Array.push-back! &frames
+                              @(Array.unsafe-nth (ExpandScope.imports scope) j)))))
+      frames))
+
+  (private current-path)
+  (hidden current-path)
+  (doc current-path "returns the path of the module that forms are expanded in
+in `environment`: the innermost one open, or the root's.")
+  (defn current-path [environment]
+    (let [open (ExpandEnvironment.open environment)]
+      (if (Array.empty? open)
+        @(ExpandScope.path (ExpandEnvironment.scope environment))
+        @(ExpandScope.path
+          (ExpandOpenModule.scope
+            (Array.unsafe-nth open (Int.dec (Array.length open))))))))
+
+  (private wrapped)
+  (hidden wrapped)
+  (doc wrapped "returns `forms`, yielded in the body of the innermost module
+open in `environment`, as forms of the root: inside a `defmodule` of each open
+module, outermost first. The forms it adds have the span `span` and no origin.")
+  (defn wrapped [environment forms span]
+    (let-do [body @forms
+             open (ExpandEnvironment.open environment)]
+      (for [k 0 (Array.length open)]
+        (let-do [i (Int.- (Int.dec (Array.length open)) k)
+                 name (ExpandOpenModule.name (Array.unsafe-nth open i))
+                 items [(Box.init
+                          (SurfaceNode.generated @span
+                                                 (SurfaceForm.Symbol [@"defmodule"])))
+                        (Box.init
+                          (SurfaceNode.generated @span
+                                                 (SurfaceForm.Symbol (String.split-by name
+                                                                                      &[\.]))))]]
+          (for [j 0 (Array.length &body)]
+            (Array.push-back! &items @(Array.unsafe-nth &body j)))
+          (set! body
+                [(Box.init
+                   (SurfaceNode.generated @span (SurfaceForm.List items)))])))
+      body))
+
+  (private finished)
+  (hidden finished)
+  (doc finished "returns what a form expanded in `environment` yields, `result`,
+with the system includes compile-time code ran, the names of the macros defined
+past the first `known`, and what compile-time calls leave behind, which nothing
+refers to, collected.")
+  (defn finished [environment known result]
+    (let-do [includes (CtEval.drain-pending-includes!)
+             macros (the (Array String) [])
+             defined (ExpandEnvironment.macros environment)]
+      (CtEval.collect! (ExpandEnvironment.state environment)
+                       &(environment-frames environment))
+      ;; a macro is defined by appending it
+      (for [i known (Array.length defined)]
+        (Array.push-back! &macros
+                          @(ExpandMacro.name (Array.unsafe-nth defined i))))
+      (match result
+        (Result.Success forms)
+          (ExpandedForm.init forms includes macros (Maybe.Nothing))
+        (Result.Error error)
+          (ExpandedForm.init [] includes macros (Maybe.Just error)))))
 
   (doc expand-form! "expands the top-level `form` in `environment`, which it
 changes. `files` is the load stack: the file the form is written in last, after
 the files that load it. If `runtime` is true, top-level forms are kept as
 runtime code: top-level `eval`, `set!`, `Project.config` and string commands
-are not run, and a top-level `if` is not folded. What compile-time calls leave
-behind, and nothing refers to, goes before the next form.")
+are not run, and a top-level `if` is not folded. In the body of a module open in
+`environment` (see `open-module!`), the form is expanded in the module's scope,
+and what it yields is put in the module, as forms of the root, and kept for
+`type`. What compile-time calls leave behind, and nothing refers to, goes before
+the next form.")
   (defn expand-form! [environment form files runtime]
     (let-do [_ignored-files (CtEval.set-load-stack! files)
              known (Array.length (ExpandEnvironment.macros environment))
-             result (expand-one form
-                                (ExpandEnvironment.scope environment)
-                                (ExpandEnvironment.macros environment)
-                                (ExpandEnvironment.state environment)
-                                (ExpandEnvironment.modules environment)
-                                (ExpandEnvironment.config environment)
-                                (ExpandEnvironment.preludes environment)
-                                runtime)
-             includes (CtEval.drain-pending-includes!)]
-      (CtEval.collect! (ExpandEnvironment.state environment)
-                       &(held-frames (ExpandEnvironment.scope environment)
-                                     (ExpandEnvironment.macros environment)
-                                     (ExpandEnvironment.modules environment)
-                                     (ExpandEnvironment.preludes environment)))
-      (let-do [macros (the (Array String) [])
-               defined (ExpandEnvironment.macros environment)]
-        ;; a macro is defined by appending it
-        (for [i known (Array.length defined)]
-          (Array.push-back! &macros
-                            @(ExpandMacro.name (Array.unsafe-nth defined i))))
-        (match result
-          (Result.Success forms)
-            (ExpandedForm.init forms includes macros (Maybe.Nothing))
-          (Result.Error error)
-            (ExpandedForm.init [] includes macros (Maybe.Just error))))))
+             depth (Array.length (ExpandEnvironment.open environment))
+             result (if (Int.= depth 0)
+               (expand-one form
+                           (ExpandEnvironment.scope environment)
+                           (ExpandEnvironment.macros environment)
+                           (ExpandEnvironment.state environment)
+                           (ExpandEnvironment.modules environment)
+                           (ExpandEnvironment.config environment)
+                           (ExpandEnvironment.preludes environment)
+                           runtime)
+               (expand-one form
+                           (ExpandOpenModule.scope
+                             (Array.unsafe-nth (ExpandEnvironment.open environment)
+                                               (Int.dec depth)))
+                           (ExpandEnvironment.macros environment)
+                           (ExpandEnvironment.state environment)
+                           (ExpandEnvironment.modules environment)
+                           (ExpandEnvironment.config environment)
+                           (ExpandEnvironment.preludes environment)
+                           runtime))]
+      (finished environment
+                known
+                (match result
+                  (Result.Success forms)
+                    (if (Int.= depth 0)
+                      (Result.Success forms)
+                      (let-do [rooted (wrapped environment
+                                               &forms
+                                               (SurfaceNode.span form))]
+                        (for [i 0 (Array.length &rooted)]
+                          (CtEval.record-typing-form! (Box.peek (Array.unsafe-nth &rooted
+                                                                                  i))))
+                        (Result.Success rooted)))
+                  (Result.Error error) (Result.Error error)))))
+
+  (doc open-module! "opens the module `form`, a `defmodule` with a name, in
+`environment`, which it changes, so that the forms of its body are expanded one
+at a time with `expand-form!`, until `close-module!`. It makes the module's
+frame, as expanding the whole form does first; only its name is read, so `form`
+can be the module without its body. `files` is the load stack. It returns the
+module with no body, in the modules already open.")
+  (defn open-module! [environment form files]
+    (let-do [_ignored-files (CtEval.set-load-stack! files)
+             known (Array.length (ExpandEnvironment.macros environment))
+             name (match (module-name form)
+               (Maybe.Just found) found
+               (Maybe.Nothing) @"")
+             parent (current-path environment)
+             path (qualified-name &parent &name)
+             state (ExpandEnvironment.state environment)
+             frame (ensure-module-frame! state
+                                         (ExpandEnvironment.modules environment)
+                                         &path)
+             empty (wrapped environment
+                            &[(Box.init (module-with-body form &[]))]
+                            (SurfaceNode.span form))]
+      (register-prelude! state
+                         (ExpandEnvironment.config environment)
+                         (ExpandEnvironment.preludes environment)
+                         &path
+                         &frame)
+      (for [i 0 (Array.length &empty)]
+        (CtEval.record-typing-form! (Box.peek (Array.unsafe-nth &empty i))))
+      (Array.push-back! (ExpandEnvironment.open environment)
+                        (ExpandOpenModule.init name
+                                               (ExpandScope.init path frame [])))
+      (finished environment known (Result.Success empty))))
+
+  (doc close-module! "closes the module `form`, opened last in `environment`,
+which it changes (see `open-module!`), and binds its source, the whole form, as
+expanding the whole form does. `files` is the load stack.")
+  (defn close-module! [environment form files]
+    (let-do [_ignored-files (CtEval.set-load-stack! files)
+             known (Array.length (ExpandEnvironment.macros environment))]
+      (ignore (Array.pop-back! (ExpandEnvironment.open environment)))
+      (let [state (ExpandEnvironment.state environment)]
+        (register-source-expression! state
+                                     form
+                                     &(ExpandScope.init (current-path environment)
+                                                        (CtEval.root state)
+                                                        [])))
+      (finished environment known (Result.Success []))))
 
   (doc snapshot "sets `environment` aside with the globals of the evaluator
 that belong to it.")
