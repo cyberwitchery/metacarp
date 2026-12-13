@@ -201,22 +201,39 @@ signatures), `owns-through-fields?`, and the signatures `derive-delete!` and
 `annotation-of` keeps every record's types when no definition was resolved
 anew and the program's declarations (`declarations-key`: its types, recursive
 types, constructors and includes) are what they were. when only functions,
-values and top-level expressions changed, `reinfer!` infers those against the
-schemes of the rest, and keeps the result only if each of them that is a global
-kept its scheme: a changed scheme would change what inferring its users gives,
-and they were not inferred again. a new global has no scheme to keep, so it
-counts as changed. anything else infers the whole program.
+values and top-level expressions were resolved anew or went away, and none of
+the functions and values that came or went changes what `Resolve.assemble`
+declares (`Resolve.declaring?`: a name of a primitive or a declared builtin, or
+a module function whose last segment names an interface), `reinfer!` infers a
+set of definitions together against the schemes of the rest. the set starts
+with those resolved anew and the readers of the globals that went away, and is
+closed under three rules, applied until it no longer grows:
+
+1. a function in a recursive group with one of the set is in it, because a
+   group is inferred together, and inferring one member against the generalized
+   scheme of another accepts uses that the group rejects.
+2. a value without a signature that one of the set reads, directly or through
+   what it reads, is in it with every definition that reads it, directly or
+   through what it reads: inference types values after functions, so their
+   uses decide the type of such a value together.
+3. a reader of a global in the set whose scheme changed is in it.
+
+the program keeps its declarations, with the overloads its definitions now
+resolve names to, and its types. readers are found through each record's
+`references` and the derived functions' bodies, with a reference to an overload
+counting as one to each candidate. anything else infers the whole program.
 
 **failure mode.** a scheme change accepted without inferring its users again
-leaves their call types, and so their instances, at the old type.
-specialization then fails or picks the wrong implementation, only in a program
-edited into that state.
+leaves their call types, and so their instances, at the old type, and a group
+member inferred alone gives a type the group does not. specialization then fails
+or picks the wrong implementation, only in a program edited into that state.
 
-**enforced by.** the session oracle, which compares every edited session with
-one built fresh from the same inputs.
+**enforced by.** the edit tests of the program suite and the session oracle,
+which compare edited programs with ones built fresh from the same inputs.
 
-**before changing.** what `declarations-key` covers, and the checks at the end
-of `reinfer!`.
+**before changing.** what `declarations-key` covers, what `Resolve.assemble`
+reads of functions, the order in which carp-infer types values and functions,
+and the closure in `reinfer!`.
 
 ### 11. an overload choice is filtered again only when the solver has changed its type or a candidate's [implementation]
 
