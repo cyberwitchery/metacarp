@@ -28,6 +28,13 @@ owner has already moved. branch joins union moves and join origins across
 accessors propagate an argument's origin to the result. only owned locals count
 as moved, so unmanaged values are copied, not moved.
 
+a local is moved wherever it is written as a value that its user keeps: an
+argument passed by value, the value of a `let` or a `set!`, an array element, a
+value that is matched. an owned global written in one of those places, or as a
+function's result, is an error: a global keeps its value, and `@` copies it.
+the reference accepts a `set!` from a global and a `match` on one, which leave
+two owners of one value.
+
 ## planning
 
 `OwnershipPlan` is a side table over `SpecializedExpr`, not a rewritten copy.

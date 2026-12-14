@@ -83,14 +83,16 @@ the expression it was found at, if any.")
 returned borrow into a local or a by-value parameter. `BorrowAfterMove` and
 `BorrowAfterScope` are a borrow used after its owner was moved or went out of
 scope. `CaptureMove` is a lambda moving a captured value out. `MoveAfterMove` is
-an owned value used after it was moved, by a move or a `set!`. `NotAFunction`
-is a call through a value that is not a function.")
+an owned value used after it was moved, by a move or a `set!`. `GlobalMove` is
+an owned global used as a value that its user keeps, which would move it out of
+the global. `NotAFunction` is a call through a value that is not a function.")
 (deftype OwnershipViolationKind
   (Escape [])
   (BorrowAfterMove [])
   (BorrowAfterScope [])
   (CaptureMove [])
   (MoveAfterMove [])
+  (GlobalMove [])
   (NotAFunction []))
 
 (doc OwnershipViolation "is one finding of the borrow check. `kind` says what
@@ -1473,12 +1475,46 @@ through any references.")
       (MonoType.Reference inner _) (callee-function-type (Box.peek inner))
       _ (MonoType.copy type)))
 
+  (private handed-on)
+  (hidden handed-on)
+  (doc handed-on "returns `state` after `expr` is used as a value that its user
+keeps: an argument passed by value, the value of a `let` or a `set!`, an array
+element, or a value that is matched. An owned local written there is moved, so
+a later borrow of it is an error. An owned global written there is an error: a
+global cannot give its value away.")
+  (defn handed-on [expr state facts flags]
+    (match-ref expr
+      (SpecializedExpr.Reference _ node-type x)
+        (cond
+          (not (owned-type? (Box.peek node-type) facts)) @state
+          @(CoreRef.global x)
+            (do
+              (Array.push-back! flags
+                                (OwnershipViolation.init (OwnershipViolationKind.GlobalMove)
+                                                         (owner-name x)
+                                                         (Specialize.expression-id expr)))
+              @state)
+          (state-mark-moved-checked state
+                                    x
+                                    (Specialize.expression-id expr)
+                                    flags))
+      (SpecializedExpr.GlobalValue _ node-type x _ _ value?)
+        (do
+          (when (and @value? (owned-type? (Box.peek node-type) facts))
+            (Array.push-back! flags
+                              (OwnershipViolation.init (OwnershipViolationKind.GlobalMove)
+                                                       (owner-name x)
+                                                       (Specialize.expression-id expr))))
+          @state)
+      (SpecializedExpr.Annotation _ _ inner _)
+        (handed-on (Box.peek inner) state facts flags)
+      _ @state))
+
   (defn analyze-call-args [signature args state parameters facts flags]
     (match-ref (Box.peek signature)
       (MonoType.Function arg-types _)
         (let-do [current @state
-                 pending (the (Array CoreRef) [])
-                 pending-nodes (the (Array Int) [])
+                 pending (the (Array Int) [])
                  n (Array.length args)]
           (for [i 0 n]
             (do
@@ -1496,38 +1532,32 @@ through any references.")
                                          &current
                                          (Specialize.expression-id arg)
                                          flags)
-                  (match-ref arg
-                    ;; owned params are consumed exactly like owned locals: a
-                    ;; by-value pass moves them, and later borrows must notice.
-                    (SpecializedExpr.Reference _ node-type x)
-                    (when-do (and (owned-type? (Box.peek node-type) facts)
-                                  (not @(CoreRef.global x)))
-                      (Array.push-back! &pending (CoreRef.copy x))
-                      (Array.push-back! &pending-nodes
-                                        (Specialize.expression-id arg)))
-                    _
-                    ())))))
+                  (Array.push-back! &pending i)))))
           ;; a by-value argument is consumed by the CALL itself, which happens
           ;; only after every argument expression has been evaluated. Marking
           ;; the move mid-loop would poison borrows used by later arguments.
           (for [i 0 (Array.length &pending)]
             (set! current
-                  (state-mark-moved-checked &current
-                                            (Array.unsafe-nth &pending i)
-                                            @(Array.unsafe-nth &pending-nodes i)
-                                            flags)))
+                  (handed-on
+                    (Box.peek
+                      (Array.unsafe-nth args @(Array.unsafe-nth &pending i)))
+                    &current
+                    facts
+                    flags)))
           current)
       _ @state))
 
   (defn analyze [expr state parameters facts flags tail?]
     (match-ref expr
       (SpecializedExpr.Let _ _ binder value body)
-        (let [after-value (analyze (Box.peek value)
-                                   state
-                                   parameters
-                                   facts
-                                   flags
-                                   false)
+        (let [evaluated (analyze (Box.peek value)
+                                 state
+                                 parameters
+                                 facts
+                                 flags
+                                 false)
+              ;; the binding keeps the value
+              after-value (handed-on (Box.peek value) &evaluated facts flags)
               vo (binding-value-origin (Box.peek value) &after-value parameters)
               ;; unmove first: a loop re-enters the binding with a fresh value,
               ;; so the previous iteration's scope-death mark must not linger.
@@ -1574,17 +1604,8 @@ through any references.")
           ;; bind its fields, so the value must not be used afterwards. A
           ;; `match-ref` scrutinee is reference-typed, which is never owned,
           ;; so it is naturally exempt.
-          (match-ref (Box.peek scrutinee)
-            (SpecializedExpr.Reference _ node-type sbinder)
-              (when-do (and (owned-type? (Box.peek node-type) facts)
-                            (not @(CoreRef.global sbinder)))
-                (set! after-s
-                      (state-mark-moved-checked &after-s
-                                                sbinder
-                                                (Specialize.expression-id (Box.peek scrutinee))
-                                                flags))
-                (set! joined @&after-s))
-            _ ())
+          (set! after-s (handed-on (Box.peek scrutinee) &after-s facts flags))
+          (set! joined @&after-s)
           (for [i 0 n]
             (let [branch (Array.unsafe-nth branches i)
                   entry (state-unmove-all &after-s
@@ -1624,12 +1645,14 @@ through any references.")
               (if (state-same? &next &entry) (set! done true) (set! entry next))))
           (analyze (Box.peek c) &entry parameters facts flags false))
       (SpecializedExpr.Set _ _ binder value)
-        (let-do [after-value (analyze (Box.peek value)
-                                      state
-                                      parameters
-                                      facts
-                                      flags
-                                      false)
+        (let-do [evaluated (analyze (Box.peek value)
+                                    state
+                                    parameters
+                                    facts
+                                    flags
+                                    false)
+                 ;; the binding keeps the value
+                 after-value (handed-on (Box.peek value) &evaluated facts flags)
                  vo (binding-value-origin (Box.peek value)
                                           &after-value
                                           parameters)
@@ -1702,13 +1725,18 @@ through any references.")
                                                            @""
                                                            (Specialize.expression-id expr)))
                 current)))
-      (SpecializedExpr.Reference _ _ _)
+      (SpecializedExpr.Reference _ _ x)
         (do
           (when tail?
             (check-escape! &(origin-of expr state parameters)
                            (Specialize.expression-id expr)
                            flags))
-          @state)
+          ;; a result is kept by the caller; a local dies with the function
+          (if (and tail? @(CoreRef.global x))
+            (handed-on expr state facts flags)
+            @state))
+      (SpecializedExpr.GlobalValue _ _ _ _ _ _)
+        (if tail? (handed-on expr state facts flags) @state)
       (SpecializedExpr.Annotation _ _ inner _)
         (analyze (Box.peek inner) state parameters facts flags tail?)
       (SpecializedExpr.ArrayLit _ _ es)
@@ -1722,6 +1750,13 @@ through any references.")
                            facts
                            flags
                            false)))
+          ;; the array keeps its elements, once all of them are evaluated
+          (for [i 0 n]
+            (set! current
+                  (handed-on (Box.peek (Array.unsafe-nth es i))
+                             &current
+                             facts
+                             flags)))
           current)
       (SpecializedExpr.StaticArrayLit _ _ es)
         (let-do [current @state
@@ -1734,6 +1769,13 @@ through any references.")
                            facts
                            flags
                            false)))
+          ;; the array keeps its elements, once all of them are evaluated
+          (for [i 0 n]
+            (set! current
+                  (handed-on (Box.peek (Array.unsafe-nth es i))
+                             &current
+                             facts
+                             flags)))
           current)
       (SpecializedExpr.Lambda _ _ _ body)
         (do
@@ -1787,6 +1829,7 @@ escape first, a call through a value that is not a function last.")
       (OwnershipViolationKind.BorrowAfterScope) 1
       (OwnershipViolationKind.CaptureMove) 2
       (OwnershipViolationKind.MoveAfterMove) 3
+      (OwnershipViolationKind.GlobalMove) 3
       (OwnershipViolationKind.NotAFunction) 4))
 
   (doc first-violation "returns the violation of `violations` to report: the
@@ -1836,6 +1879,10 @@ definition name or a phrase such as `top-level code`.")
                 &owner)
             (OwnershipViolationKind.MoveAfterMove)
               (fmt "%s is used after it was moved" &owner)
+            (OwnershipViolationKind.GlobalMove)
+              (fmt
+                "the global %s is given away, but a global keeps its value; copy it with `@`"
+                &owner)
             (OwnershipViolationKind.NotAFunction)
               @"a call goes through a value that is not a function")])))
 
