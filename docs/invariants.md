@@ -241,10 +241,21 @@ resolve names to, and its types. readers are found through each record's
 `references` and the derived functions' bodies, with a reference to an overload
 counting as one to each candidate. anything else infers the whole program.
 
+what validating, deriving and inferring find wrong outside any definition
+(`ProgramAnnotation.findings`: a type that is not valid, an error in a derived
+function) is kept with the types, since it depends on the same things. a
+finding names the global it is about, and is placed where the version that
+reports it writes that global. `reinfer!` cannot say what holds outside the
+definitions, so it does not type a program in which inference has such a
+finding, before the round or in it.
+
 **failure mode.** a scheme change accepted without inferring its users again
 leaves their call types, and so their instances, at the old type, and a group
 member inferred alone gives a type the group does not. specialization then fails
 or picks the wrong implementation, only in a program edited into that state.
+
+a finding reported through the diagnostics of one version only is gone after
+the next edit that keeps the types, though what it is about is still wrong.
 
 **enforced by.** the edit tests of the program suite and the session oracle,
 which compare edited programs with ones built fresh from the same inputs.
@@ -282,7 +293,7 @@ their own, which of `T.copy`, `T.str` and the like the program defines, and its
 builtins. a type whose constructors are unchanged can need other derived
 functions when another type or a definition changes. the program therefore
 derives every type whenever it infers the whole program, and keeps the derived
-definitions only on the paths of 10 that cannot change a fact derivation reads.
+definitions only on the paths of 11 that cannot change a fact derivation reads.
 
 **failure mode.** reusing one type's derived definitions because its own
 constructors are unchanged keeps a shallow copy for a type whose field started
@@ -292,7 +303,7 @@ owning memory, which double-frees once branch deletes fire, or keeps a derived
 **enforced by.** the session oracle, and the derivation tests of the
 integration suite.
 
-**before changing.** `Derive.facts`, and which paths of 10 keep
+**before changing.** `Derive.facts`, and which paths of 11 keep
 `Program.types`.
 
 ### 14. ownership reports; only the driver iterates [implementation]
@@ -405,13 +416,41 @@ the worklist also records each new instance's dependencies, in instance
 order, and materialization reads them back by position instead of calling
 `dependencies-for` again. a new way to append an instance has to append its
 dependencies too, or materialization pairs every later instance with the wrong
-calls.
+calls. it records the instance each demand comes from as well, in `owners`,
+position for position with the queue: a demand that fails takes the body of
+its owner with it, and specialization goes on with the next.
+
+### 20. an instance is kept while its definition and dispatch are unchanged, and is specialized in a part of the program [implementation]
+
+**invariant.** `Program.with-instances` keeps an `InstanceRecord` while the
+program holds the definition record it was specialized from and the dispatch
+key is the same (`dispatch-key`: the implementations and overloads
+specialization chooses from). it specializes only the roots without an
+instance and what a kept instance uses that has none, in rounds. a round
+specializes a module that holds the bodies asked for and only declarations for
+everything else (`part-of`). a use of a definition the part does not hold gets
+an instance with no body and comes back as a demand for the next round
+(`Specialize.part-with-context`). a builtin's instance is recorded with the
+instances its implementation needs, so what only a builtin reaches is kept as
+well. an instance that cannot be specialized has no record, so the next check
+asks for it and reports it again.
+
+**failure mode.** an instance kept past a change to dispatch calls an
+implementation the program no longer chooses. a part without a scheme or an
+implementation its bodies read fails with a missing definition on code a build
+accepts. dropping what only builtins reach specializes it again on every
+check.
+
+**enforced by.** `carp-program/test/instances.carp`, and the recoveries of
+`carp-program/test/analysis.carp`.
+
+**before changing.** `part-of`, `dispatch-key`, `still-held?` and `reached`.
 
 ---
 
 ## primitive lowering
 
-### 20. one lowering authority per primitive; a renderer arm must mean the same as the definition it bypasses [implementation]
+### 21. one lowering authority per primitive; a renderer arm must mean the same as the definition it bypasses [implementation]
 
 **invariant.** call-site lowering knowledge lives in two places: the registry
 (`PrimitiveLowering.ParameterizedTemplate` payloads, `template-c-for` source
@@ -423,7 +462,7 @@ what calling the template means.
 
 **failure mode.** an inline shallow `CARP_FREE` arm for `Array.delete`
 overrides the deep template for the array field of every derived deleter.
-there is no diagnostic. it shows only as leaked memory (see 14).
+there is no diagnostic. it shows only as leaked memory (see 15).
 
 **enforced by.** nothing mechanical. partial guards are
 `never-silently-defers-primitive-value-lowering?` and the codegen check in
@@ -433,7 +472,7 @@ there is no diagnostic. it shows only as leaked memory (see 14).
 names `template-c-for` knows in carp-primitives, and the `PrimitiveTemplate`
 descriptors.
 
-### 21. the dispatch for `length` is written twice and must stay identical [implementation]
+### 22. the dispatch for `length` is written twice and must stay identical [implementation]
 
 the arm in `carp-c-expressions.carp` lowers `Array.length`,
 `StaticArray.length` and the string and pattern lengths inline (`strlen` for
@@ -445,7 +484,7 @@ sites always take the arm. editing one without the other makes value-position
 and call-site lengths differ for `String` and `Pattern`, which is the failure of
 entry 19 at a smaller scale. only the two comments enforce it.
 
-### 22. arm-only primitives have prototypes and no bodies; using one as a value must keep being rejected [implementation]
+### 23. arm-only primitives have prototypes and no bodies; using one as a value must keep being rejected [implementation]
 
 `prototype` in `carp-c-declarations.carp` emits a declaration for plain
 intrinsics, and nothing defines them. a reference to one in value position is
@@ -459,7 +498,7 @@ follow the `length` pattern (20), not an exemption.
 
 ## c names and layout
 
-### 23. c type names and record layout are the reference's, because core writes them by hand [semantic]
+### 24. c type names and record layout are the reference's, because core writes them by hand [semantic]
 
 core's own c templates name generated types and their members directly:
 `Box.from-ptr` is `"Box__$a $NAME($a* p)"` with a body that writes `b.data`.
@@ -482,7 +521,7 @@ either diverges.
 
 ## resolution
 
-### 24. resolution's records belong to one definition, its tables to one collection [implementation]
+### 25. resolution's records belong to one definition, its tables to one collection [implementation]
 
 `Resolve.begin-definition!` resets what resolving one definition records: its
 reads, scopes, uses and type regions, which the program stores on the
@@ -500,7 +539,7 @@ resolutions never share one, and they never reach c names (see 4).
 **enforced by.** the query suite of carp-program, which asks for the records of
 each definition.
 
-### 25. a definition shadows the binding its type derived; the derived binding still exists [semantic]
+### 26. a definition shadows the binding its type derived; the derived binding still exists [semantic]
 
 `(deftype (Box a) [data (Ptr a)])` derives `Box.init` from the field, and core
 then defines a value-taking `Box.init` over it. the reference lets the later
@@ -521,7 +560,7 @@ suite.
 
 ## compile-time language
 
-### 26. `ExpandConfig.init [@"Dynamic"]` is required at every driver that loads core [implementation]
+### 27. `ExpandConfig.init [@"Dynamic"]` is required at every driver that loads core [implementation]
 
 the sites are the `ExpandConfig.init` calls in `driver.carp` and
 `driver-llvm.carp`, and `Session.create` in carp-session. marking `Dynamic` a
@@ -533,7 +572,7 @@ binding `reduce`", only for macros that use a backtick, far from the omission.
 enforce it for the existing drivers. a new driver has no guard until it copies
 the configuration.
 
-### 27. there are two compile-time file stacks, and they are not interchangeable [implementation]
+### 28. there are two compile-time file stacks, and they are not interchangeable [implementation]
 
 `*ct-load-stack*` drives the meaning of `current-file` and `relative-to`
 through the `Unsafe.load-stack` builtin. `*ct-step-files*` attributes trace
@@ -543,7 +582,7 @@ attributes trace steps to the wrong file. the session's macro-provenance tests
 (`macro-generated-errors-anchor-to-invocations?` and its neighbours) enforce
 it.
 
-### 28. compile-time dispatch order is the reference's: builtins beat definitions of the same name [semantic]
+### 29. compile-time dispatch order is the reference's: builtins beat definitions of the same name [semantic]
 
 `apply-builtin` runs before environment lookup, in `run-call-values`, and a
 macro bound to the same name still beats both. there is one call path, so the
@@ -557,7 +596,7 @@ compile-time strings are indexed by unicode character, as in the reference's
 `Commands.hs`, while runtime strings are indexed by byte. these asymmetries
 are the reference's and are not ours to normalize.
 
-### 29. transient expansion runs against a copy of the snapshot [implementation]
+### 30. transient expansion runs against a copy of the snapshot [implementation]
 
 expanding against an `ExpandSnapshot` copies it and leaves it unchanged, so
 compile-time `set!` effects and failures in transient source cannot change the
@@ -569,9 +608,9 @@ copy path, or those tests fail.
 
 compiled compile-time code is shared between copies, not copied: closures and
 macros hold it by `Rc`, and the only state in it, its inline caches, answers
-only for the frame and environment epoch it was filled for (see 30).
+only for the frame and environment epoch it was filled for (see 32).
 
-### 30. compile-time arithmetic is the reference's [semantic]
+### 31. compile-time arithmetic is the reference's [semantic]
 
 the evaluator mirrors the reference (`commandArith`, `commandDiv` and
 `commandRound` in `Commands.hs`, `promoteNumber` in `Types.hs`): `CtNumber`
@@ -588,7 +627,7 @@ observable.
 expansion diff, and `expands-float-macro-arithmetic?` in the integration
 suite.
 
-### 31. inline-cache soundness rests on what `define-local!` does not bump [semantic]
+### 32. inline-cache soundness rests on what `define-local!` does not bump [semantic]
 
 `CtIR.Sym` and `CallSym` with a `CtRef.Free` cache an environment resolution
 under a base frame and an epoch, where the base is the frame the body was
@@ -614,7 +653,7 @@ caches never hit. that fails quietly as lost speed, not as a wrong answer.
 all of which a mis-scoped local breaks loudly. `CARP_DEBUG_CT` reports hit and
 miss counts when the question is whether the caches work at all.
 
-### 32. a unit is a top-level form, or one form of the body of a module written with a name [implementation]
+### 33. a unit is a top-level form, or one form of the body of a module written with a name [implementation]
 
 `Program` reads each input into units (`InputUnit`): a top-level form, or, for
 `(defmodule Name ...)`, an opening, one unit per form of the body and a
@@ -633,7 +672,7 @@ have to be expanded again too.
 `carp-program/test/editing.carp`; the reference suite, whose outputs and
 inferred types are the same with and without units.
 
-### 33. a record's spans are where its form was when the record was made [implementation]
+### 34. a record's spans are where its form was when the record was made [implementation]
 
 `FormRecord.anchor` is the byte its form started at when its records were
 made, and `Program.shifts` how far each form has moved since. every span a form
@@ -642,15 +681,23 @@ out is moved by the form's shift: diagnostics (`Program.placed-diagnostic`),
 `Program.provenance` and `record-provenance`, every query in `ProgramQuery`,
 and the session's reports. a global's place belongs to the form of the record
 with its id (`Program.owner-of`). instances keep their errors in the frame of
-the record they were made from, so they are made with `anchored-provenance`
-and moved when read. a reader that uses a record's spans directly reports
-stale places once an edit above the form moves it.
+the record they were made from, so `body-record` makes them with the record's
+own spans, and they are moved when read. a reader that uses a record's spans
+directly reports stale places once an edit above the form moves it.
+
+what preparing the type declarations records has no record to belong to: where
+a constructor is written, and the error of a member type that does not
+resolve. `declare-forms!` therefore adds the type declarations of a form that
+has moved where they are now (`Resolve.add-declarations!`, `Surface.move!`),
+and preparing reads current places. only byte offsets are moved, as everywhere
+in a program; lines and columns come from the text.
 
 **enforced by.** `a definition an edit above it moves reports where it is now`,
-`a name in a moved definition is found where it is now` and the module variant
-in `carp-program/test/editing.carp`.
+`a name in a moved definition is found where it is now`, the module variant and
+`what is reported about a type is reported where an edit moves it` in
+`carp-program/test/editing.carp`.
 
-### 34. a unit done again from its journal read nothing that changed [implementation]
+### 35. a unit done again from its journal read nothing that changed [implementation]
 
 `MacroExpand.expand-unit!` records what expanding a unit read and did
 (`ExpandJournal`): the names looked up and the cells read (`CtEnv.begin-reads!`,
@@ -673,7 +720,7 @@ and reads), and in `carp-program/test/editing.carp`: `an edit expands no later
 form that read nothing it changed`, and the macro, dynamic value and removal
 cases next to it.
 
-### 35. generated names are a supply [semantic]
+### 36. generated names are a supply [semantic]
 
 core's `gensym-with` reads and writes `*gensym-counter*`, so every macro that
 generates a name would depend on every one before it. the expander treats the
@@ -689,7 +736,7 @@ order.
 compile-time counter follows the inputs in order` in the session oracle; the
 fixed point.
 
-### 36. a journal applies to an environment that comes from the one it was made in [implementation]
+### 37. a journal applies to an environment that comes from the one it was made in [implementation]
 
 an effect names frames and cells by id, so it can be done only to a store that
 holds them. every expansion of a program starts from `Program.origin`, the
@@ -704,7 +751,7 @@ snapshot taken before the units ran.
 
 ## session bookkeeping
 
-### 37. a session's inputs are its program's inputs, in commit order [implementation]
+### 38. a session's inputs are its program's inputs, in commit order [implementation]
 
 `CompilerSession.inputs` holds the committed inputs after the base. every commit
 builds the candidate list of inputs (`put-in-place` keeps a replaced input where
@@ -717,7 +764,7 @@ would move it after the inputs that read it.
 **enforced by.** `multi-definition-input-upsert-is-atomic?` in the session
 suite and `refused commits leave nothing` in the oracle.
 
-### 38. binding follows the latest definition of a name [semantic]
+### 39. binding follows the latest definition of a name [semantic]
 
 a program binds a name to its last declaration, whatever the kind of each: a
 later function or value replaces an earlier one (`add-function!`,
@@ -731,7 +778,7 @@ removing it gives the uses back to the definition before.
 replaced use gives what its inputs give` in the oracle, and `a primitive
 builtin the program declares again is replaced` in the resolver suite.
 
-### 39. queries derive a program and drop it [implementation]
+### 40. queries derive a program and drop it [implementation]
 
 `infer-cell`, `emit-cell`, the `lower-cell` entries and `analysis` derive the
 session's program with the cell added and never store it; only `commit!`
@@ -746,7 +793,7 @@ committed.
 
 ## bootstrap and core loading
 
-### 40. `add-c` and `relative-include` are redefined after core loads [implementation]
+### 41. `add-c` and `relative-include` are redefined after core loads [implementation]
 
 in `load-with-core` in `driver-load.carp`: core's `Dynamic.carp` defines
 `add-c` through a `Project` `cmod` setting this compiler does not track. the
@@ -754,7 +801,7 @@ compiler's own definitions have to come after `(load "Core.carp")`, or core's
 version wins and programs that use `add-c` fail obscurely. only construction
 order and a comment enforce it.
 
-### 41. the compiler prelude is an input of programs that load core [implementation]
+### 42. the compiler prelude is an input of programs that load core [implementation]
 
 `boot-inputs` in `driver-load.carp` puts `ModuleLoader.compiler-prelude-text`,
 generic `prefix` and `suffix` built on core's `slice`, after the boot text,
@@ -764,7 +811,7 @@ compiler and `Session.create` both start from `boot-inputs`.
 `ModuleLoader.with-compiler-prelude` adds the same forms to a module a test
 builds by hand.
 
-### 42. core is read through its own loads [implementation]
+### 43. core is read through its own loads [implementation]
 
 a program that loads core reads `Core.carp` and follows its `load` forms through
 the loader callback (`load-target`, `resolve-load-target`), so the files core
@@ -776,7 +823,7 @@ own, to run core's files one at a time, and follows a change to them by hand.
 
 ## building the compiler itself
 
-### 43. never write a `let` with several body forms [semantic, about the reference compiler]
+### 44. never write a `let` with several body forms [semantic, about the reference compiler]
 
 the reference compiler drops every `let` body form after the first, silently:
 
@@ -789,7 +836,7 @@ load graph that relies on a second body form therefore behaves differently in
 a compiler built through the reference and in one built by itself. use
 `let-do`. the fixed point is the gate.
 
-### 44. a `sig` before its definition can make the reference reject sound code [accident, about the reference compiler]
+### 45. a `sig` before its definition can make the reference reject sound code [accident, about the reference compiler]
 
 with a `sig` placed before its `defn`, the reference's ownership check can tie
 a borrow to a value its own scope ends and reject code that is sound. the same
@@ -818,3 +865,30 @@ the reference reports that "the reference `(Box.peek left)` is no longer
 valid". in `bootstrap.carp`'s load graph, declare a function used before its
 definition with `private` and `hidden` where it can be, and keep `sig` for the
 functions that need their type stated. the reference build in CI is the gate.
+
+### 46. the reference can tie a loop's borrow to a value made inside the loop [accident, about the reference compiler]
+
+when the body of a loop over a collection makes a value and fills it, by
+reference, from references into that collection, the reference's ownership
+check can take the collection's borrow to depend on the new value, and reject
+the next turn of the loop:
+
+```clojure
+(defn count-all []
+  (let-do [records [[(Pair.init 1 @"a")]]
+           total 0]
+    (for [i 0 (Array.length &records)]
+      (let-do [record (Array.unsafe-nth &records i)
+               spans (the (Map Int String) (Map.create))]
+        (for [j 0 (Array.length record)]
+          (let [node (Array.unsafe-nth record j)]
+            (Map.put! &spans (Pair.a node) (Pair.b node))))
+        (set! total (+ total (Map.length &spans)))))
+    total))
+```
+
+the reference reports that "the reference `(ref records)` is no longer valid
+because the value it depends on (`spans`) has been moved or deleted". this
+compiler accepts it. in `bootstrap.carp`'s load graph, fill the value in a
+function of its own that returns it, as `ProgramQuery.node-spans` does. the
+reference build in CI is the gate.

@@ -378,6 +378,43 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(sorted(d["range"]["start"]["line"] for d in found), [4, 9])
         self.assertTrue(all("ownership" in d["message"] for d in found))
 
+    def test_a_broken_type_does_not_hide_other_errors(self):
+        self.start()
+        path = self.write("project.carp",
+                          "(deftype Bad [x 3])\n"
+                          "(deftype Loop [x Loop])\n"
+                          '(defn one [] (Int.+ 1 "one"))\n')
+        self.server.open(path)
+        found = self.server.diagnostics(uri(path), has_error)
+        self.assertEqual(sorted(d["range"]["start"]["line"] for d in found), [0, 1, 2])
+        phases = sorted(d["message"].split(":")[0] for d in found)
+        self.assertEqual(phases, ["infer", "resolve", "validate"])
+
+    def test_an_error_in_a_type_follows_the_type_when_it_moves(self):
+        self.start()
+        text = ("(deftype Bad [x 3])\n"
+                "(deftype Loop [x Loop])\n"
+                "(defn one [] 1)\n")
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        lines = lambda found: sorted(d["range"]["start"]["line"] for d in found)
+        self.server.diagnostics(uri(path), lambda found: lines(found) == [0, 1])
+        self.server.change(path, "\n\n" + text)
+        self.server.diagnostics(uri(path), lambda found: lines(found) == [2, 3])
+        self.server.change(path, "\n\n" + text.replace("1)", "2)"))
+        self.assertEqual(lines(self.server.settled(uri(path))), [2, 3])
+
+    def test_every_missing_implementation_is_reported(self):
+        self.start()
+        path = self.write("project.carp",
+                          "(definterface blurgh (Fn [a] Bool))\n"
+                          '(defn one [] (blurgh "x"))\n'
+                          "(defn two [] (blurgh 1))\n")
+        self.server.open(path)
+        found = self.server.diagnostics(uri(path), has_error)
+        self.assertEqual(sorted(d["range"]["start"]["line"] for d in found), [1, 2])
+        self.assertTrue(all("no implementation" in d["message"] for d in found))
+
     def test_a_load_that_names_no_file_is_reported_at_the_load(self):
         self.start()
         path = self.write("project.carp", '(defn main [] 1)\n(load "nowhere.carp")\n')

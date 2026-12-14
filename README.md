@@ -91,6 +91,12 @@ change. `gt.carp` is what a glamorous toolkit session loads.
   expect to fail also fail here, with different text.
 - returning a reference to a by-value parameter is an error. the reference
   accepts it, and the caller reads freed memory.
+- giving away the value of a global is an error, because a global keeps its
+  value: copy it with `@`. the reference accepts some of these, such as two
+  `match`es on the same global, and the program aborts when it runs.
+- a type that names nothing declared is an error where it is written. the
+  reference reports it in the members of a type and leaves it to the c
+  compiler elsewhere.
 - there is no cross-compilation. `host-arch` and `host-os` are those of the
   machine the compiler was built on.
 - `Project.config` takes every key the reference takes, and acts on

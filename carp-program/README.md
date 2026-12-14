@@ -14,10 +14,11 @@ loaded like any other.
 
 `Program.derive` builds a program from its roots, asking a loader callback for
 each file a load names. every phase goes on after an error, so a program with
-a broken form or an ill-typed definition still has the rest of its forms
-expanded, resolved and typed. what goes wrong is a `Diagnostic` on the input,
-form or definition it belongs to; `Program.all-diagnostics` collects them in
-program order.
+a broken form, a type that does not resolve or is not valid, or an ill-typed
+definition still has the rest of its forms expanded, resolved and typed. what
+goes wrong is a `Diagnostic` on the input, form or definition it belongs to, or
+a finding of the program's types if it belongs to none;
+`Program.all-diagnostics` collects them in program order.
 
 `Program.with-inputs` returns the program with some inputs replaced, and keeps
 what the change does not touch. the program expands a unit at a time: a
@@ -38,9 +39,15 @@ inferred for the whole program. the change itself is returned as
 `ProgramChange` values.
 
 `Program.with-instances` specializes the program from the functions its roots
-name and checks the ownership of every instance. an instance is kept while the
+name and checks the ownership of every instance. an instance is a global at a
+concrete type: a function or value with its specialized body, or a builtin with
+the instances its implementation needs. an instance is kept while the
 definition it was made from and what dispatch reads are unchanged, and kept
-instances are not checked again.
+instances are not checked again. only what is missing is specialized: the roots
+without an instance, and what a kept instance uses that is no longer there.
+that goes in rounds, each over the part of the program that holds the
+definitions asked for, so an edit costs the instances it changes and not the
+program.
 
 ids are unique in the process, so no two versions of a program reuse one for
 something else. a global keeps its id from one version to the next while a

@@ -17,6 +17,17 @@ an interface call is resolved to a matching registered implementation before
 an instance is emitted. builtins are leaf instances; functions continue to
 contribute body dependencies.
 
+`Specialize.part-with-context` specializes a module that holds only some of a
+program's definitions, which is how a program specializes what an edit changed
+without assembling all of itself. a use of a definition the module does not
+hold gets an instance with no body, and the demand for it comes back with the
+instance's symbol, to be specialized in a part that holds the definition.
+
+specialization goes on after an error. a demand that fails takes the body of
+the instance it came from with it, an instance whose own body cannot be
+specialized keeps its symbol and gets no body, and the errors come back with
+the result. the entries that specialize a whole program return the first.
+
 `Specialize.prepare` builds an invocation-owned `SpecializeContext` for one
 unchanged core/inference input. it owns the scheme index, owner and call buckets, interface implementation buckets, the
 ownership facts of the module, and a snapshot of native naming policy. the
