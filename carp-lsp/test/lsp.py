@@ -131,6 +131,13 @@ class Server:
         items = result["items"] if isinstance(result, dict) else result
         return {item["label"]: item for item in items}
 
+    def at(self, method, path, text, needle, inside=1, **more):
+        """Returns the result of the request `method` at the first `needle`
+        of `text`."""
+        params = {"textDocument": {"uri": uri(path)}, "position": position(text, needle, inside)}
+        params.update(more)
+        return self.request(method, params, timeout=120).get("result")
+
     def held_kilobytes(self):
         """Returns the memory the server holds.
 
@@ -170,6 +177,13 @@ def position(text, needle, inside=0):
     line = before.count("\n")
     column = before[before.rfind("\n") + 1:]
     return {"line": line, "character": len(column.encode("utf-16-le")) // 2}
+
+
+def text_at(text, found):
+    """Returns the text of `text` that the protocol range `found` covers, for a
+    range on one line of plain characters."""
+    line = text.split("\n")[found["start"]["line"]]
+    return line[found["start"]["character"]:found["end"]["character"]]
 
 
 def has_error(found):
@@ -451,6 +465,122 @@ class ServerTests(unittest.TestCase):
         path = self.root / "lib.carp"
         self.server.open(path, text)
         self.assertIn("twice", self.server.complete(path, text, "(twi"))
+
+    def test_definition_of_a_function_of_another_file_is_its_name_there(self):
+        answer = self.start()
+        self.assertTrue(answer["result"]["capabilities"].get("definitionProvider"))
+        path = self.root / "project.carp"
+        self.server.open(path)
+        found = self.server.at("textDocument/definition", path, PROGRAM, "Lib.twice", 5)
+        self.assertEqual(found["uri"], uri(self.root / "lib.carp"))
+        self.assertEqual(text_at(LIBRARY, found["range"]), "twice")
+
+    def test_definition_of_a_local_is_its_binder(self):
+        self.start()
+        text = '(load "lib.carp")\n(defn main []\n  (let [number (Lib.twice 2)]\n    (IO.println &(str number))))\n'
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        found = self.server.at("textDocument/definition", path, text, "number))")
+        self.assertEqual(found["uri"], uri(path))
+        self.assertEqual(found["range"]["start"], position(text, "number (Lib"))
+
+    def test_definition_beside_a_name_is_null(self):
+        self.start()
+        path = self.root / "project.carp"
+        self.server.open(path)
+        self.assertIsNone(self.server.at("textDocument/definition", path, PROGRAM, "\n(defn", 0))
+
+    def test_references_are_found_in_every_file(self):
+        answer = self.start()
+        self.assertTrue(answer["result"]["capabilities"].get("referencesProvider"))
+        library = "(defmodule Lib\n  (defn twice [x] (Int.+ x x))\n  (defn four [] (twice 2)))\n"
+        self.write("lib.carp", library)
+        path = self.root / "project.carp"
+        self.server.open(path)
+        found = self.server.at("textDocument/references", path, PROGRAM, "Lib.twice", 5,
+                               context={"includeDeclaration": True})
+        places = sorted((Path(item["uri"]).name, item["range"]["start"]["line"]) for item in found)
+        self.assertEqual(places, [("lib.carp", 1), ("lib.carp", 2), ("project.carp", 3)])
+        uses = self.server.at("textDocument/references", path, PROGRAM, "Lib.twice", 5,
+                              context={"includeDeclaration": False})
+        self.assertEqual(len(uses), 2)
+
+    def test_highlights_stay_in_the_file(self):
+        self.start()
+        text = '(load "lib.carp")\n(defn main []\n  (let [number (Lib.twice 2)]\n    (IO.println &(str (Int.+ number number)))))\n'
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        found = self.server.at("textDocument/documentHighlight", path, text, "number (Lib")
+        self.assertEqual([text_at(text, item["range"]) for item in found], ["number"] * 3)
+
+    def test_rename_edits_the_definition_and_every_use(self):
+        answer = self.start()
+        self.assertTrue(answer["result"]["capabilities"]["renameProvider"]["prepareProvider"])
+        path = self.root / "project.carp"
+        self.server.open(path)
+        prepared = self.server.at("textDocument/prepareRename", path, PROGRAM, "Lib.twice", 5)
+        self.assertEqual(text_at(PROGRAM, prepared), "twice")
+        found = self.server.at("textDocument/rename", path, PROGRAM, "Lib.twice", 5, newName="double")
+        changes = found["changes"]
+        self.assertEqual(sorted(Path(name).name for name in changes), ["lib.carp", "project.carp"])
+        here = changes[uri(path)]
+        self.assertEqual([(text_at(PROGRAM, edit["range"]), edit["newText"]) for edit in here],
+                         [("twice", "double")])
+        there = changes[uri(self.root / "lib.carp")]
+        self.assertEqual([text_at(LIBRARY, edit["range"]) for edit in there], ["twice"])
+
+    def test_rename_of_a_local_reaches_where_it_is_set(self):
+        self.start()
+        text = '(defn main []\n  (let-do [count 1]\n    (set! count (Int.+ count 1))\n    (IO.println &(str count))))\n'
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        found = self.server.at("textDocument/rename", path, text, "count 1]", newName="total")
+        edits = found["changes"][uri(path)]
+        self.assertEqual(sorted(edit["range"]["start"]["line"] for edit in edits), [1, 2, 2, 3])
+
+    def test_a_core_function_cannot_be_renamed(self):
+        self.start()
+        path = self.root / "project.carp"
+        self.server.open(path)
+        self.assertIsNone(self.server.at("textDocument/prepareRename", path, PROGRAM, "IO.println", 4))
+        self.assertIsNone(self.server.at("textDocument/rename", path, PROGRAM, "IO.println", 4, newName="say"))
+
+    def test_document_symbols_list_the_definitions_of_a_file(self):
+        answer = self.start()
+        self.assertTrue(answer["result"]["capabilities"].get("documentSymbolProvider"))
+        text = "(deftype Point [x Int y Int])\n(defmodule Lib\n  (def base 2)\n  (defn twice [x] (Int.* x base)))\n(defn main [] 0)\n"
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        self.server.settled(uri(path))
+        found = self.server.request("textDocument/documentSymbol",
+                                    {"textDocument": {"uri": uri(path)}}, timeout=120)["result"]
+        self.assertEqual([(item["name"], item["detail"]) for item in found],
+                         [("Point", "deftype"), ("Lib", "defmodule"), ("Lib.base", "def"),
+                          ("Lib.twice", "defn"), ("main", "defn")])
+        self.assertEqual(found[1]["range"]["end"]["line"], 3)
+
+    def test_signature_help_shows_the_call_being_written(self):
+        answer = self.start()
+        self.assertIn("signatureHelpProvider", answer["result"]["capabilities"])
+        text = '(defn add [a b] (Int.+ a b))\n(defn main [] (IO.println &(str (add 1 2))))\n'
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        found = self.server.at("textDocument/signatureHelp", path, text, "2))))", 0)
+        signature = found["signatures"][0]
+        self.assertEqual(signature["label"], "add : (Fn [Int Int] Int)")
+        self.assertEqual(found["activeParameter"], 1)
+        start, end = signature["parameters"][1]["label"]
+        self.assertEqual(signature["label"][start:end], "Int")
+        self.assertEqual(len(signature["parameters"]), 2)
+
+    def test_signature_help_works_in_an_unfinished_call(self):
+        self.start()
+        text = '(defn add [a b] (Int.+ a b))\n(defn main [] (add 1 '
+        path = self.root / "project.carp"
+        self.server.open(path, text)
+        found = self.server.at("textDocument/signatureHelp", path, text, "add 1 ", len("add 1 "))
+        self.assertEqual(found["signatures"][0]["label"].split(" : ")[0], "add")
+        self.assertEqual(found["activeParameter"], 1)
 
     def test_closing_a_file_clears_its_diagnostics(self):
         self.start()

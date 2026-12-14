@@ -73,7 +73,9 @@ speak the protocol. it checks each open file as the program it belongs to,
 with core, through every phase, and publishes what each phase finds: reading,
 expansion, resolution, type and ownership errors. it answers hover with what
 the name under the cursor is and its type, and completion with the names that
-can be written there.
+can be written there. it finds where a name is defined and every place it is
+written, renames a name the project defines, lists the definitions of a file,
+and shows the type of the function whose call is being written.
 
 ## as a library
 

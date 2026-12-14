@@ -50,6 +50,10 @@ to it between edits.
 `ProgramQuery` answers editor questions from the records: what the name at an
 offset is and its type (`describe`), what can be written there (`complete`),
 what each written name is (`roles`) and which globals an input uses (`uses`).
+`name-at` gives the binding a written name names, `definition-site` where it is
+defined and `sites` every place it is written, `set!` targets and pattern
+constructors included. `symbols` lists the definitions written in a file, and
+`signature-at` the call being written at an offset.
 
 ```bash
 carp -x test/carp-program.carp

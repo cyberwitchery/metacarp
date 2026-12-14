@@ -238,6 +238,31 @@ units. A position past the end of its line is the end of the line.")
       i)))
 
 (doc LspProject "finds the program a source file belongs to.")
+(defmodule LspText
+  (doc parameters "returns where each parameter type is written in the function
+type `type`, as Carp writes it, such as `(Fn [Int (Ref String)] Bool)`: the bytes
+of each, in order. Anything else has none.")
+  (defn parameters [type]
+    (let-do [found (the (Array (Pair Int Int)) [])
+             depth 0
+             start -1
+             going (String.starts-with? type "(Fn [")
+             i 5]
+      (while-do (and going (Int.< i (String.length type)))
+        (let [c (String.char-at type i)]
+          (if (and (Int.= depth 0) (or (= c \space) (= c \])))
+            (do
+              (when (Int.>= start 0)
+                (Array.push-back! &found (Pair.init start i)))
+              (set! start -1)
+              (when (= c \]) (set! going false)))
+            (do
+              (when (Int.< start 0) (set! start i))
+              (when (or (= c \() (= c \[)) (set! depth (Int.inc depth)))
+              (when (or (= c \)) (= c \])) (set! depth (Int.dec depth))))))
+        (set! i (Int.inc i)))
+      found)))
+
 (defmodule LspProject
   (doc root-of "returns the nearest directory at or above the file `path` that
 holds a `.git`, or the empty string.")
@@ -751,6 +776,317 @@ there, each replacing that word.")
                                                                 (JSON.Str @(ProgramCandidate.name candidate)))]))])))))))
       (JSON.Arr items)))
 
+  (private location-json)
+  (hidden location-json)
+  (doc location-json "returns `span` as a location of the protocol: the uri of
+its file and its range there.")
+  (defn location-json [server span]
+    (let [path (SourceSpan.source-id span)
+          text (text-of server path)]
+      (JSON.obj
+        [(JSON.entry @"uri" (JSON.Str (uri-of server path)))
+         (JSON.entry @"range"
+                     (range-json &text
+                                 @(SourceSpan.start span)
+                                 @(SourceSpan.end span)))])))
+
+  (private definition)
+  (hidden definition)
+  (doc definition "returns the answer to a definition request at the byte
+`offset` of the file `path`: where the name written there is defined, or null.")
+  (defn definition [server path offset]
+    (let [index (program-for server path)]
+      (if (Int.< index 0)
+        (JSON.Null)
+        (let [program (LspProgram.program
+                (Array.unsafe-nth (LspServer.programs server) index))]
+          (match (ProgramQuery.name-at program path offset)
+            (Maybe.Nothing) (JSON.Null)
+            (Maybe.Just name)
+              (match (ProgramQuery.definition-site program &name)
+                (Maybe.Just span) (location-json server &span)
+                (Maybe.Nothing) (JSON.Null)))))))
+
+  (private sites-of)
+  (hidden sites-of)
+  (doc sites-of "returns every place the name written at the byte `offset` of
+the file `path` is written, its definition first if `declared`, or nothing if no
+name is written there.")
+  (defn sites-of [server path offset declared]
+    (let-do [found (the (Array SourceSpan) [])
+             index (program-for server path)]
+      (when (Int.>= index 0)
+        (let [program (LspProgram.program
+                (Array.unsafe-nth (LspServer.programs server) index))]
+          (match (ProgramQuery.name-at program path offset)
+            (Maybe.Nothing) ()
+            (Maybe.Just name)
+              (let-do [all (ProgramQuery.sites program &name)
+                       defined (ProgramQuery.definition-site program &name)]
+                (for [i 0 (Array.length &all)]
+                  (let [span (Array.unsafe-nth &all i)]
+                    (when (or declared
+                              (match-ref &defined
+                                (Maybe.Just site)
+                                  (not
+                                    (and
+                                      (String.= (SourceSpan.source-id site)
+                                                (SourceSpan.source-id span))
+                                      (Int.= @(SourceSpan.start site)
+                                             @(SourceSpan.start span))))
+                                (Maybe.Nothing) true))
+                      (Array.push-back! &found @span))))))))
+      found))
+
+  (private references)
+  (hidden references)
+  (doc references "returns the answer to a references request at the byte
+`offset` of the file `path`: the places the name written there is written, with
+its definition if `declared`.")
+  (defn references [server path offset declared]
+    (let-do [items (the (Array (Box JSON)) [])
+             found (sites-of server path offset declared)]
+      (for [i 0 (Array.length &found)]
+        (Array.push-back! &items
+                          (Box.init
+                            (location-json server (Array.unsafe-nth &found i)))))
+      (JSON.Arr items)))
+
+  (private highlights)
+  (hidden highlights)
+  (doc highlights "returns the answer to a document highlight request at the
+byte `offset` of the file `path`: the places in that file where the name written
+there is written.")
+  (defn highlights [server path offset]
+    (let-do [items (the (Array (Box JSON)) [])
+             text (text-of server path)
+             found (sites-of server path offset true)]
+      (for [i 0 (Array.length &found)]
+        (let [span (Array.unsafe-nth &found i)]
+          (when (String.= (SourceSpan.source-id span) path)
+            (Array.push-back! &items
+                              (Box.init
+                                (JSON.obj
+                                  [(JSON.entry @"range"
+                                               (range-json &text
+                                                           @(SourceSpan.start span)
+                                                           @(SourceSpan.end span)))]))))))
+      (JSON.Arr items)))
+
+  (private last-segment)
+  (hidden last-segment)
+  (doc last-segment "returns what follows the last dot of `name`, or `name` if
+it has none or ends in one.")
+  (defn last-segment [name]
+    (let-do [at -1]
+      (for [i 0 (String.length name)]
+        (when (= (String.char-at name i) \.) (set! at i)))
+      (if (or (Int.< at 0) (Int.= at (Int.dec (String.length name))))
+        @name
+        (String.suffix name (Int.inc at)))))
+
+  (private renamed-range)
+  (hidden renamed-range)
+  (doc renamed-range "returns the bytes of the name `segment` in the text of the
+file of `span`, if what is written at `span` is that name, alone or after the
+modules it is in.")
+  (defn renamed-range [server span segment]
+    (let [text (text-of server (SourceSpan.source-id span))
+          start @(SourceSpan.start span)
+          end @(SourceSpan.end span)
+          from (Int.- end (String.length segment))]
+      (if (and
+          (and (Int.<= 0 start) (Int.<= end (String.length &text)))
+          (and (Int.<= start from)
+               (and
+                 (String.= &(String.byte-slice &text from end) segment)
+                 (or (Int.= from start)
+                     (= (String.char-at &text (Int.dec from)) \.)))))
+        (Maybe.Just (Pair.init from end))
+        (Maybe.Nothing))))
+
+  (private prepare-rename)
+  (hidden prepare-rename)
+  (doc prepare-rename
+    "returns the answer to a prepare rename request at the byte
+`offset` of the file `path`: the range of the name written there, if the program
+defines it in a file of the project, or null.")
+  (defn prepare-rename [server path offset]
+    (let-do [answer (JSON.Null)
+             index (program-for server path)]
+      (when (Int.>= index 0)
+        (let [program (LspProgram.program
+                (Array.unsafe-nth (LspServer.programs server) index))
+              inside (String.append &(LspProject.root-of path) "/")]
+          (match (ProgramQuery.name-at program path offset)
+            (Maybe.Nothing) ()
+            (Maybe.Just name)
+              (match (ProgramQuery.definition-site program &name)
+                (Maybe.Nothing) ()
+                (Maybe.Just defined)
+                  (when (String.starts-with? (SourceSpan.source-id &defined)
+                                             &inside)
+                    (match (renamed-range server
+                                          (ProgramName.span &name)
+                                          &(last-segment
+                                            (CoreRef.name (ProgramName.reference &name))))
+                      (Maybe.Just range)
+                        (set! answer
+                              (range-json &(text-of server path)
+                                          @(Pair.a &range)
+                                          @(Pair.b &range)))
+                      (Maybe.Nothing) ()))))))
+      answer))
+
+  (private rename)
+  (hidden rename)
+  (doc rename "returns the answer to a rename request at the byte `offset` of
+the file `path`: the edits that write `new-name` wherever the name written there
+is written, by file, or null if it cannot be renamed (see `prepare-rename`).
+Where a macro wrote the name, nothing is edited.")
+  (defn rename [server path offset new-name]
+    (match (prepare-rename server path offset)
+      (JSON.Null) (JSON.Null)
+      _
+        (let-do [index (program-for server path)
+                 program (LspProgram.program
+                   (Array.unsafe-nth (LspServer.programs server) index))
+                 files (the (Array String) [])
+                 edits (the (Array (Array (Box JSON))) [])]
+          (match (ProgramQuery.name-at program path offset)
+            (Maybe.Nothing) ()
+            (Maybe.Just name)
+              (let [segment (last-segment
+                      (CoreRef.name (ProgramName.reference &name)))
+                    found (ProgramQuery.sites program &name)]
+                (for [i 0 (Array.length &found)]
+                  (let [span (Array.unsafe-nth &found i)
+                        file (SourceSpan.source-id span)]
+                    (match (renamed-range server span &segment)
+                      (Maybe.Just range)
+                        (let-do [at (match (Array.index-of &files file)
+                                   (Maybe.Just held) held
+                                   (Maybe.Nothing)
+                                     (do
+                                       (Array.push-back! &files @file)
+                                       (Array.push-back! &edits [])
+                                       (Int.dec (Array.length &files))))]
+                          (Array.push-back! (Array.unsafe-nth &edits at)
+                                            (Box.init
+                                              (JSON.obj
+                                                [(JSON.entry @"range"
+                                                             (range-json &(text-of server
+                                                                                   file)
+                                                                         @(Pair.a &range)
+                                                                         @(Pair.b &range)))
+                                                 (JSON.entry @"newText"
+                                                             (JSON.Str @new-name))]))))
+                      (Maybe.Nothing) ())))))
+          (let-do [changes (the (Array (Pair String (Box JSON))) [])]
+            (for [i 0 (Array.length &files)]
+              (Array.push-back! &changes
+                                (JSON.entry
+                                  (uri-of server (Array.unsafe-nth &files i))
+                                  (JSON.Arr @(Array.unsafe-nth &edits i)))))
+            (JSON.obj [(JSON.entry @"changes" (JSON.obj changes))])))))
+
+  (private symbol-kind)
+  (hidden symbol-kind)
+  (doc symbol-kind "returns the protocol's kind of a symbol whose form has the
+head `kind`: module, struct, interface, variable or function.")
+  (defn symbol-kind [kind]
+    (cond
+      (String.= kind "defmodule") 2.0
+      (or (String.= kind "deftype") (String.= kind "register-type")) 23.0
+      (String.= kind "definterface") 11.0
+      (or (String.= kind "def") (String.= kind "defdynamic")) 13.0
+      12.0))
+
+  (private document-symbols)
+  (hidden document-symbols)
+  (doc document-symbols "returns the answer to a document symbol request for the
+file `path`: the definitions written in it, in order.")
+  (defn document-symbols [server path]
+    (let-do [items (the (Array (Box JSON)) [])
+             index (program-for server path)
+             text (text-of server path)]
+      (when (Int.>= index 0)
+        (let [found (ProgramQuery.symbols
+                (LspProgram.program
+                  (Array.unsafe-nth (LspServer.programs server) index))
+                path)]
+          (for [i 0 (Array.length &found)]
+            (let [symbol (Array.unsafe-nth &found i)
+                  span (ProgramSymbol.span symbol)
+                  range (range-json &text
+                                    @(SourceSpan.start span)
+                                    @(SourceSpan.end span))]
+              (Array.push-back! &items
+                                (Box.init
+                                  (JSON.obj
+                                    [(JSON.entry @"name"
+                                                 (JSON.Str @(ProgramSymbol.name symbol)))
+                                     (JSON.entry @"detail"
+                                                 (JSON.Str @(ProgramSymbol.kind symbol)))
+                                     (JSON.entry @"kind"
+                                                 (JSON.Num
+                                                   (symbol-kind (ProgramSymbol.kind symbol))))
+                                     (JSON.entry @"range" @&range)
+                                     (JSON.entry @"selectionRange" range)])))))))
+      (JSON.Arr items)))
+
+  (private signature-help)
+  (hidden signature-help)
+  (doc signature-help "returns the answer to a signature help request at the
+byte `offset` of the file `path`: the call being written there, with its type
+and the argument at the offset, or null.")
+  (defn signature-help [server path offset]
+    (let [index (program-for server path)]
+      (if (Int.< index 0)
+        (JSON.Null)
+        (match (ProgramQuery.signature-at
+            (LspProgram.program
+              (Array.unsafe-nth (LspServer.programs server) index))
+            path
+            offset)
+          (Maybe.Nothing) (JSON.Null)
+          (Maybe.Just found)
+            (let-do [label (fmt "%s : %s"
+                                (ProgramSignature.name &found)
+                                (ProgramSignature.type &found))
+                     parameters (the (Array (Box JSON)) [])
+                     written (LspText.parameters (ProgramSignature.type &found))
+                     shift (Int.+
+                       (String.length (ProgramSignature.name &found))
+                       3)]
+              (for [i 0 (Array.length &written)]
+                (let [bounds (Array.unsafe-nth &written i)]
+                  (Array.push-back! &parameters
+                                    (Box.init
+                                      (JSON.obj
+                                        [(JSON.entry @"label"
+                                                     (JSON.Arr
+                                                       [(Box.init
+                                                          (JSON.Num
+                                                            (Double.from-int (Int.+ shift
+                                                                                    @(Pair.a bounds)))))
+                                                        (Box.init
+                                                          (JSON.Num
+                                                            (Double.from-int (Int.+ shift
+                                                                                    @(Pair.b bounds)))))]))])))))
+              (JSON.obj
+                [(JSON.entry @"signatures"
+                             (JSON.Arr
+                               [(Box.init
+                                  (JSON.obj
+                                    [(JSON.entry @"label" (JSON.Str label))
+                                     (JSON.entry @"parameters"
+                                                 (JSON.Arr parameters))]))]))
+                 (JSON.entry @"activeSignature" (JSON.Num 0.0))
+                 (JSON.entry @"activeParameter"
+                             (JSON.Num
+                               (Double.from-int @(ProgramSignature.argument &found))))]))))))
+
   (private string-at)
   (hidden string-at)
   (defn string-at [message keys]
@@ -802,6 +1138,18 @@ The server asks for whole texts, so that is the new text of the file.")
                                      (JSON.entry @"change" (JSON.Num 1.0))
                                      (JSON.entry @"save" (JSON.Bool true))]))
                       (JSON.entry @"hoverProvider" (JSON.Bool true))
+                      (JSON.entry @"definitionProvider" (JSON.Bool true))
+                      (JSON.entry @"referencesProvider" (JSON.Bool true))
+                      (JSON.entry @"documentHighlightProvider" (JSON.Bool true))
+                      (JSON.entry @"documentSymbolProvider" (JSON.Bool true))
+                      (JSON.entry @"renameProvider"
+                                  (JSON.obj
+                                    [(JSON.entry @"prepareProvider"
+                                                 (JSON.Bool true))]))
+                      (JSON.entry @"signatureHelpProvider"
+                                  (JSON.obj
+                                    [(JSON.entry @"triggerCharacters"
+                                                 (JSON.Arr [(Box.init (JSON.Str @" "))]))]))
                       (JSON.entry @"completionProvider"
                                   (JSON.obj
                                     [(JSON.entry @"triggerCharacters"
@@ -810,6 +1158,20 @@ The server asks for whole texts, so that is the new text of the file.")
                    (JSON.obj
                      [(JSON.entry @"name" (JSON.Str @"metacarp"))
                       (JSON.entry @"version" (JSON.Str @version))]))]))
+
+  (private positional-requests)
+  (hidden positional-requests)
+  (doc positional-requests "holds the methods of the requests about a position
+in a file.")
+  (def positional-requests
+    [@"textDocument/hover"
+     @"textDocument/completion"
+     @"textDocument/definition"
+     @"textDocument/references"
+     @"textDocument/documentHighlight"
+     @"textDocument/prepareRename"
+     @"textDocument/rename"
+     @"textDocument/signatureHelp"])
 
   (doc handle! "acts on the message `message` of the client.")
   (defn handle! [server message]
@@ -846,8 +1208,11 @@ The server asks for whole texts, so that is the new text of the file.")
         (mark-pending! server &path)
         (String.= &method "textDocument/didClose")
         (do (drop-text! server &path) (publish! &uri []))
-        (or (String.= &method "textDocument/hover")
-            (String.= &method "textDocument/completion"))
+        (String.= &method "textDocument/documentSymbol")
+        (match id
+          (Maybe.Just request) (reply! request (document-symbols server &path))
+          (Maybe.Nothing) ())
+        (Array.contains? &positional-requests &method)
         (match id
           (Maybe.Nothing) ()
           (Maybe.Just request)
@@ -859,9 +1224,33 @@ The server asks for whole texts, so that is the new text of the file.")
                                                    @"position"
                                                    @"character"]))]
               (reply! request
-                      (if (String.= &method "textDocument/hover")
-                        (hover server &path offset)
-                        (completion server &path offset)))))
+                      (cond
+                        (String.= &method "textDocument/hover")
+                          (hover server &path offset)
+                        (String.= &method "textDocument/completion")
+                          (completion server &path offset)
+                        (String.= &method "textDocument/definition")
+                          (definition server &path offset)
+                        (String.= &method "textDocument/references")
+                          (references server
+                                      &path
+                                      offset
+                                      (match (JSON.get-in message
+                                                          &[@"params"
+                                                            @"context"
+                                                            @"includeDeclaration"])
+                                        (Maybe.Just (JSON.Bool wanted)) wanted
+                                        _ true))
+                        (String.= &method "textDocument/documentHighlight")
+                          (highlights server &path offset)
+                        (String.= &method "textDocument/prepareRename")
+                          (prepare-rename server &path offset)
+                        (String.= &method "textDocument/rename")
+                          (rename server
+                                  &path
+                                  offset
+                                  &(string-at message &[@"params" @"newName"]))
+                        (signature-help server &path offset)))))
         ; a request the server does not know gets an answer, a notification
         ; does not
         (match id
