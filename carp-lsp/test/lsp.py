@@ -198,6 +198,10 @@ LIBRARY = "(defmodule Lib\n  (defn twice [x] (Int.+ x x)))\n"
 PROGRAM = '(load "lib.carp")\n\n(defn main []\n  (IO.println &(str (Lib.twice 2))))\n'
 
 
+LOOP = ("(defn- total [xs]\n  (let-do [sum 0]\n    (for [i 0 (Array.length xs)]\n"
+        "      (set! sum (+ sum @(Array.unsafe-nth xs i))))\n    sum))\n")
+
+
 class ServerTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -333,6 +337,50 @@ class ServerTests(unittest.TestCase):
         found = self.server.diagnostics(uri(path), has_error)
         self.assertIn("Lib.twice", found[0]["message"])
 
+    def test_a_file_another_open_file_loads_is_checked_there(self):
+        (self.root / "project.carp").unlink()
+        part_text = "(defn shout [] (IO.println &(greeting)))\n"
+        part = self.write("part.carp", part_text)
+        whole = self.write("whole.carp",
+                           '(defn greeting [] @"hi")\n(load "part.carp")\n(defn start [] (shout))\n')
+        self.start()
+        self.server.open(part)
+        self.assertIn("greeting", self.server.settled(uri(part))[0]["message"])
+        self.server.open(whole)
+        self.assertEqual(self.server.settled(uri(part)), [])
+        self.server.change(part, part_text + "\n")
+        self.assertEqual(self.server.settled(uri(part)), [])
+        self.server.notify("textDocument/didClose", {"textDocument": {"uri": uri(whole)}})
+        self.assertIn("greeting", self.server.settled(uri(part))[0]["message"])
+
+    def test_an_edit_reaches_every_program_that_loads_the_file(self):
+        halves = "(defmodule Lib\n  (defn halve [x] (Int./ x 2)))\n"
+        self.write("lib.carp", halves)
+        self.write("project.carp", '(load "lib.carp")\n(defn main [] (IO.println &(str (Lib.halve 2))))\n')
+        check = self.write("test/check.carp", '(load "lib.carp")\n(defn check [] (Lib.halve 3))\n')
+        lib = self.root / "lib.carp"
+        self.start()
+        self.server.open(check)
+        self.server.open(lib)
+        self.assertEqual(self.server.settled(uri(check)), [])
+        self.server.change(lib, halves.replace("halve", "split"))
+        self.assertIn("Lib.halve", self.server.settled(uri(check))[0]["message"])
+        self.assertIn("Lib.halve", self.server.shown[uri(self.root / "project.carp")][0]["message"])
+        self.server.change(lib, halves)
+        self.assertEqual(self.server.settled(uri(check)), [])
+        self.assertEqual(self.server.shown[uri(self.root / "project.carp")], [])
+
+    def test_closing_the_last_file_of_a_program_clears_what_it_showed(self):
+        self.write("lib.carp", LIBRARY.replace("x x", 'x "no"'))
+        self.start()
+        path = self.root / "project.carp"
+        self.server.open(path)
+        self.server.settled(uri(path))
+        self.assertTrue(has_error(self.server.shown[uri(self.root / "lib.carp")]))
+        self.server.notify("textDocument/didClose", {"textDocument": {"uri": uri(path)}})
+        self.server.settled(uri(path))
+        self.assertEqual(self.server.shown[uri(self.root / "lib.carp")], [])
+
     def test_every_error_of_a_file_is_reported(self):
         self.start()
         path = self.write("project.carp",
@@ -456,6 +504,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.server.hover(path, PROGRAM, "\n\n(defn"), "")
         self.assertNotEqual(self.server.hover(path, PROGRAM, "Lib.twice"), "")
 
+    def test_hover_in_a_macro_call_shows_only_what_is_written(self):
+        self.start()
+        path = self.write("project.carp", LOOP)
+        self.server.open(path)
+        self.assertEqual(self.server.hover(path, LOOP, "0 (Array", 0), "")
+        self.assertEqual(self.server.hover(path, LOOP, "(for", 0), "")
+        self.assertIn("xs : (Ref (Array Int))", self.server.hover(path, LOOP, "xs)]"))
+        self.assertIsNone(self.server.at("textDocument/definition", path, LOOP, "0 (Array", 0))
+
     def test_hover_follows_the_unsaved_text(self):
         self.start()
         path = self.root / "lib.carp"
@@ -550,6 +607,14 @@ class ServerTests(unittest.TestCase):
         found = self.server.at("textDocument/documentHighlight", path, text, "number (Lib")
         self.assertEqual([text_at(text, item["range"]) for item in found], ["number"] * 3)
 
+    def test_highlights_in_a_macro_call_are_the_written_names(self):
+        self.start()
+        path = self.write("project.carp", LOOP)
+        self.server.open(path)
+        found = self.server.at("textDocument/documentHighlight", path, LOOP, "sum 0")
+        self.assertEqual([text_at(LOOP, item["range"]) for item in found], ["sum"] * 4)
+        self.assertIsNone(self.server.at("textDocument/signatureHelp", path, LOOP, "0 (Array", 0))
+
     def test_rename_edits_the_definition_and_every_use(self):
         answer = self.start()
         self.assertTrue(answer["result"]["capabilities"]["renameProvider"]["prepareProvider"])
@@ -565,6 +630,20 @@ class ServerTests(unittest.TestCase):
                          [("twice", "double")])
         there = changes[uri(self.root / "lib.carp")]
         self.assertEqual([text_at(LIBRARY, edit["range"]) for edit in there], ["twice"])
+
+    def test_rename_reaches_every_program_that_loads_the_file(self):
+        check_text = '(load "lib.carp")\n(defn check [] (Lib.twice 3))\n'
+        check = self.write("test/check.carp", check_text)
+        lib = self.root / "lib.carp"
+        self.start()
+        self.server.open(check)
+        self.server.open(lib)
+        answer = self.server.at("textDocument/rename", lib, LIBRARY, "twice", newName="double")
+        self.assertEqual(sorted(Path(key[7:]).name for key in answer["changes"]),
+                         ["check.carp", "lib.carp", "project.carp"])
+        found = self.server.at("textDocument/references", check, check_text, "Lib.twice", 5)
+        self.assertEqual(sorted(Path(item["uri"][7:]).name for item in found),
+                         ["check.carp", "lib.carp", "project.carp"])
 
     def test_rename_of_a_local_reaches_where_it_is_set(self):
         self.start()
