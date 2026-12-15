@@ -556,11 +556,33 @@ accessor.
 **enforced by.** `definition-shadows-the-derived-constructor?` in the resolve
 suite.
 
+### 27. a member belongs to the longest declared type its name starts with [semantic]
+
+a type declared more than once has generations, and every name under it binds
+the generation live where it is written: `generation-qualify` rewrites the type
+in a dotted name, and `live-generation-member?` drops candidates of another
+generation. the type a name belongs to is the longest declared type name it
+goes on from (`member-owner`), so `JSON.ParseError.init` belongs to
+`JSON.ParseError`, not to `JSON`. a type declared in the module of another has
+generations of its own, and what it derives is named after it alone
+(`event-generation-name`).
+
+**failure mode.** with the enclosing type rewritten instead, declaring `JSON`
+again makes the constructor of `JSON.ParseError` unfindable, and the program
+fails with "missing nominal constructor reference" at a declaration that did
+not change. a session sees it when a cell declares again what a loaded file
+declares.
+
+**enforced by.** `nested-type-outlives-its-module-type?` and
+`nested-type-is-redefined-with-its-module-type?` in the resolve suite, and `a
+second input declares a type and the type in its module again` in
+`carp-program/test/editing.carp`.
+
 ---
 
 ## compile-time language
 
-### 27. `ExpandConfig.init [@"Dynamic"]` is required at every driver that loads core [implementation]
+### 28. `ExpandConfig.init [@"Dynamic"]` is required at every driver that loads core [implementation]
 
 the sites are the `ExpandConfig.init` calls in `driver.carp` and
 `driver-llvm.carp`, and `Session.create` in carp-session. marking `Dynamic` a
@@ -572,7 +594,7 @@ binding `reduce`", only for macros that use a backtick, far from the omission.
 enforce it for the existing drivers. a new driver has no guard until it copies
 the configuration.
 
-### 28. there are two compile-time file stacks, and they are not interchangeable [implementation]
+### 29. there are two compile-time file stacks, and they are not interchangeable [implementation]
 
 `*ct-load-stack*` drives the meaning of `current-file` and `relative-to`
 through the `Unsafe.load-stack` builtin. `*ct-step-files*` attributes trace
@@ -582,7 +604,7 @@ attributes trace steps to the wrong file. the session's macro-provenance tests
 (`macro-generated-errors-anchor-to-invocations?` and its neighbours) enforce
 it.
 
-### 29. compile-time dispatch order is the reference's: builtins beat definitions of the same name [semantic]
+### 30. compile-time dispatch order is the reference's: builtins beat definitions of the same name [semantic]
 
 `apply-builtin` runs before environment lookup, in `run-call-values`, and a
 macro bound to the same name still beats both. there is one call path, so the
@@ -596,7 +618,7 @@ compile-time strings are indexed by unicode character, as in the reference's
 `Commands.hs`, while runtime strings are indexed by byte. these asymmetries
 are the reference's and are not ours to normalize.
 
-### 30. transient expansion runs against a copy of the snapshot [implementation]
+### 31. transient expansion runs against a copy of the snapshot [implementation]
 
 expanding against an `ExpandSnapshot` copies it and leaves it unchanged, so
 compile-time `set!` effects and failures in transient source cannot change the
@@ -608,9 +630,9 @@ copy path, or those tests fail.
 
 compiled compile-time code is shared between copies, not copied: closures and
 macros hold it by `Rc`, and the only state in it, its inline caches, answers
-only for the frame and environment epoch it was filled for (see 32).
+only for the frame and environment epoch it was filled for (see 33).
 
-### 31. compile-time arithmetic is the reference's [semantic]
+### 32. compile-time arithmetic is the reference's [semantic]
 
 the evaluator mirrors the reference (`commandArith`, `commandDiv` and
 `commandRound` in `Commands.hs`, `promoteNumber` in `Types.hs`): `CtNumber`
@@ -627,7 +649,7 @@ observable.
 expansion diff, and `expands-float-macro-arithmetic?` in the integration
 suite.
 
-### 32. inline-cache soundness rests on what `define-local!` does not bump [semantic]
+### 33. inline-cache soundness rests on what `define-local!` does not bump [semantic]
 
 `CtIR.Sym` and `CallSym` with a `CtRef.Free` cache an environment resolution
 under a base frame and an epoch, where the base is the frame the body was
@@ -653,7 +675,7 @@ caches never hit. that fails quietly as lost speed, not as a wrong answer.
 all of which a mis-scoped local breaks loudly. `CARP_DEBUG_CT` reports hit and
 miss counts when the question is whether the caches work at all.
 
-### 33. a unit is a top-level form, or one form of the body of a module written with a name [implementation]
+### 34. a unit is a top-level form, or one form of the body of a module written with a name [implementation]
 
 `Program` reads each input into units (`InputUnit`): a top-level form, or, for
 `(defmodule Name ...)`, an opening, one unit per form of the body and a
@@ -672,7 +694,7 @@ have to be expanded again too.
 `carp-program/test/editing.carp`; the reference suite, whose outputs and
 inferred types are the same with and without units.
 
-### 34. a record's spans are where its form was when the record was made [implementation]
+### 35. a record's spans are where its form was when the record was made [implementation]
 
 `FormRecord.anchor` is the byte its form started at when its records were
 made, and `Program.shifts` how far each form has moved since. every span a form
@@ -697,7 +719,7 @@ in a program; lines and columns come from the text.
 `what is reported about a type is reported where an edit moves it` in
 `carp-program/test/editing.carp`.
 
-### 35. a unit done again from its journal read nothing that changed [implementation]
+### 36. a unit done again from its journal read nothing that changed [implementation]
 
 `MacroExpand.expand-unit!` records what expanding a unit read and did
 (`ExpandJournal`): the names looked up and the cells read (`CtEnv.begin-reads!`,
@@ -720,7 +742,7 @@ and reads), and in `carp-program/test/editing.carp`: `an edit expands no later
 form that read nothing it changed`, and the macro, dynamic value and removal
 cases next to it.
 
-### 36. generated names are a supply [semantic]
+### 37. generated names are a supply [semantic]
 
 core's `gensym-with` reads and writes `*gensym-counter*`, so every macro that
 generates a name would depend on every one before it. the expander treats the
@@ -736,7 +758,7 @@ order.
 compile-time counter follows the inputs in order` in the session oracle; the
 fixed point.
 
-### 37. a journal applies to an environment that comes from the one it was made in [implementation]
+### 38. a journal applies to an environment that comes from the one it was made in [implementation]
 
 an effect names frames and cells by id, so it can be done only to a store that
 holds them. every expansion of a program starts from `Program.origin`, the
@@ -751,7 +773,7 @@ snapshot taken before the units ran.
 
 ## session bookkeeping
 
-### 38. a session's inputs are its program's inputs, in commit order [implementation]
+### 39. a session's inputs are its program's inputs, in commit order [implementation]
 
 `CompilerSession.inputs` holds the committed inputs after the base. every commit
 builds the candidate list of inputs (`put-in-place` keeps a replaced input where
@@ -764,7 +786,7 @@ would move it after the inputs that read it.
 **enforced by.** `multi-definition-input-upsert-is-atomic?` in the session
 suite and `refused commits leave nothing` in the oracle.
 
-### 39. binding follows the latest definition of a name [semantic]
+### 40. binding follows the latest definition of a name [semantic]
 
 a program binds a name to its last declaration, whatever the kind of each: a
 later function or value replaces an earlier one (`add-function!`,
@@ -778,7 +800,7 @@ removing it gives the uses back to the definition before.
 replaced use gives what its inputs give` in the oracle, and `a primitive
 builtin the program declares again is replaced` in the resolver suite.
 
-### 40. queries derive a program and drop it [implementation]
+### 41. queries derive a program and drop it [implementation]
 
 `infer-cell`, `emit-cell`, the `lower-cell` entries and `analysis` derive the
 session's program with the cell added and never store it; only `commit!`
@@ -793,7 +815,7 @@ committed.
 
 ## bootstrap and core loading
 
-### 41. `add-c` and `relative-include` are redefined after core loads [implementation]
+### 42. `add-c` and `relative-include` are redefined after core loads [implementation]
 
 in `load-with-core` in `driver-load.carp`: core's `Dynamic.carp` defines
 `add-c` through a `Project` `cmod` setting this compiler does not track. the
@@ -801,7 +823,7 @@ compiler's own definitions have to come after `(load "Core.carp")`, or core's
 version wins and programs that use `add-c` fail obscurely. only construction
 order and a comment enforce it.
 
-### 42. the compiler prelude is an input of programs that load core [implementation]
+### 43. the compiler prelude is an input of programs that load core [implementation]
 
 `boot-inputs` in `driver-load.carp` puts `ModuleLoader.compiler-prelude-text`,
 generic `prefix` and `suffix` built on core's `slice`, after the boot text,
@@ -811,7 +833,7 @@ compiler and `Session.create` both start from `boot-inputs`.
 `ModuleLoader.with-compiler-prelude` adds the same forms to a module a test
 builds by hand.
 
-### 43. core is read through its own loads [implementation]
+### 44. core is read through its own loads [implementation]
 
 a program that loads core reads `Core.carp` and follows its `load` forms through
 the loader callback (`load-target`, `resolve-load-target`), so the files core
@@ -823,7 +845,7 @@ own, to run core's files one at a time, and follows a change to them by hand.
 
 ## building the compiler itself
 
-### 44. never write a `let` with several body forms [semantic, about the reference compiler]
+### 45. never write a `let` with several body forms [semantic, about the reference compiler]
 
 the reference compiler drops every `let` body form after the first, silently:
 
@@ -836,7 +858,7 @@ load graph that relies on a second body form therefore behaves differently in
 a compiler built through the reference and in one built by itself. use
 `let-do`. the fixed point is the gate.
 
-### 45. a `sig` before its definition can make the reference reject sound code [accident, about the reference compiler]
+### 46. a `sig` before its definition can make the reference reject sound code [accident, about the reference compiler]
 
 with a `sig` placed before its `defn`, the reference's ownership check can tie
 a borrow to a value its own scope ends and reject code that is sound. the same
@@ -866,7 +888,7 @@ valid". in `bootstrap.carp`'s load graph, declare a function used before its
 definition with `private` and `hidden` where it can be, and keep `sig` for the
 functions that need their type stated. the reference build in CI is the gate.
 
-### 46. the reference can tie a loop's borrow to a value made inside the loop [accident, about the reference compiler]
+### 47. the reference can tie a loop's borrow to a value made inside the loop [accident, about the reference compiler]
 
 when the body of a loop over a collection makes a value and fills it, by
 reference, from references into that collection, the reference's ownership
