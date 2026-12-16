@@ -25,8 +25,9 @@
     (IO.println
       "                        from Project.config, out/Untitled unless set)")
     (IO.println
-      "  --emit c|llvm         the backend (llvm only in metacarp); llvm without")
-    (IO.println "                        -b/-x writes textual IR")
+      "  --emit c|wasm|llvm    the backend (llvm only in metacarp); wasm emits")
+    (IO.println
+      "                        a wasm32-wasi module (uses a WASI runner for -x)")
     (IO.println
       "  --optimize            build -b/-x executables with clang -O3 -D NDEBUG")
     (IO.println
@@ -141,12 +142,54 @@ on failure.")
 `.c` appended.")
 (defn debug-c-path [binary] (String.append binary ".c"))
 
+(doc wasm-binary-path "returns the default output path for a build, appending
+`.wasm` when `wasm` is true.")
+(defn wasm-binary-path [wasm]
+  (let [base (project-binary)]
+    (if wasm (String.append &base ".wasm") base)))
+
+(doc executable-in-path? "checks whether the command `name` is in PATH.")
+(defn executable-in-path? [name]
+  (Int.= 0 (System.system &(fmt "command -v '%s' >/dev/null 2>&1" name))))
+
+(doc wasi-runner-command "returns the WASI runner command prefix.
+It uses CARP_WASM_RUNNER if set, then wasmtime, wasmer, wasmedge, or wasm3 from
+PATH.")
+(defn wasi-runner-command []
+  (match (IO.getenv "CARP_WASM_RUNNER")
+    (Maybe.Just runner)
+      (if (String.empty? &runner)
+        (the (Maybe String) (Maybe.Nothing))
+        (Maybe.Just @&runner))
+    (Maybe.Nothing)
+      (cond
+        (executable-in-path? "wasmtime") (Maybe.Just @"wasmtime")
+        (executable-in-path? "wasmer") (Maybe.Just @"wasmer run")
+        (executable-in-path? "wasmedge") (Maybe.Just @"wasmedge")
+        (executable-in-path? "wasm3") (Maybe.Just @"wasm3")
+        (the (Maybe String) (Maybe.Nothing)))))
+
+(doc run-wasi-binary "runs the wasm module `wasm` with a WASI runner and returns
+its exit code.")
+(defn run-wasi-binary [wasm]
+  (match (wasi-runner-command)
+    (Maybe.Nothing)
+      (do
+        (report-error
+          "no WASI runner found; install wasmtime/wasmer/wasmedge/wasm3 or set CARP_WASM_RUNNER")
+        1)
+    (Maybe.Just runner)
+      (let [status (System.system &(fmt "%s '%s'" &runner wasm))]
+        (compiler-system-exit-code status))))
+
 (doc clang-build "compiles `temp-c` with clang into `binary`, with the headers
 in `core-dir`, the program's C flags and `CARP_EXTRA_CFLAGS`. `optimize`,
-`debug` and `log-memory` add their flags. It returns whether clang succeeded.")
-(defn clang-build [core-dir binary temp-c log-memory optimize debug]
+`debug`, `log-memory` and `wasm` add their flags. It returns whether clang
+succeeded.")
+(defn clang-build [core-dir binary temp-c log-memory optimize debug wasm]
   (let [cmd (String.concat
           &[@"clang "
+            (if wasm @"--target=wasm32-wasi " @"")
             (if optimize @"-O3 -D NDEBUG " @"")
             ; -g also means -O0, and comes after -O3, so it wins
             (if debug @"-g -O0 " @"")
@@ -165,7 +208,9 @@ in `core-dir`, the program's C flags and `CARP_EXTRA_CFLAGS`. `optimize`,
             (match (IO.getenv "CARP_EXTRA_CFLAGS")
               (Maybe.Just extra) extra
               (Maybe.Nothing) @"")
-            @" -lm -o "
+            @" -lm"
+            (if wasm @" -lwasi-emulated-process-clocks" @"")
+            @" -o "
             @binary
             @" "
             @temp-c])]
@@ -187,13 +232,13 @@ code.")
 (doc build "compiles `c` to an executable at `output`, or at the project's
 binary path. A debug build keeps its C next to the executable. It returns the
 exit code.")
-(defn build [c core-dir output log-memory optimize debug]
+(defn build [c core-dir output log-memory optimize debug wasm]
   (match-ref core-dir
     (Maybe.Nothing) (do (report-error "-b requires --core <dir> or CARP_DIR") 1)
     (Maybe.Just dir)
       (let-do [binary (match-ref output
                  (Maybe.Just p) @p
-                 (Maybe.Nothing) (project-binary))
+                 (Maybe.Nothing) (wasm-binary-path wasm))
                ;; a debug build keeps its C, and keeps it where the binary says
                ;; it is; every other build compiles a temporary and removes it
                temp-c (if debug (debug-c-path &binary) (temp-c-path))
@@ -208,36 +253,42 @@ exit code.")
                                        &temp-c
                                        log-memory
                                        optimize
-                                       debug))]
+                                       debug
+                                       wasm))]
         (unless debug (compiler-remove-file &temp-c))
         (if built
           (do
-            (report &(String.append "wrote executable " &binary))
+            (report &(if wasm
+              (String.append "wrote wasm module " &binary)
+              (String.append "wrote executable " &binary)))
             (when debug (report &(String.append "kept C in " &temp-c)))
             0)
           1))))
 
 (doc execute "compiles `c` to an executable and runs it. It returns the
 program's exit code, or 1 if it could not be built.")
-(defn execute [c core-dir log-memory optimize]
+(defn execute [c core-dir log-memory optimize wasm]
   (match-ref core-dir
     (Maybe.Nothing) (do (report-error "-x requires --core <dir> or CARP_DIR") 1)
     (Maybe.Just dir)
       (let-do [temp-c (temp-c-path)
-               binary (project-binary)]
+               binary (wasm-binary-path wasm)]
         (let-do [built (and (write-temp-c c &temp-c)
                             (clang-build dir
                                          &binary
                                          &temp-c
                                          log-memory
                                          optimize
-                                         false))]
+                                         false
+                                         wasm))]
           (compiler-remove-file &temp-c)
           (if built
-            ; WEXITSTATUS of a status from a signal is 0, so a crash would
-            ; look like success. `compiler-system-exit-code` keeps signals.
-            (let [status (System.system &binary)]
-              (compiler-system-exit-code status))
+            (if wasm
+              (run-wasi-binary &binary)
+              ; WEXITSTATUS of a status from a signal is 0, so a crash would
+              ; look like success. `compiler-system-exit-code` keeps signals.
+              (let [status (System.system &binary)]
+                (compiler-system-exit-code status)))
             1)))))
 
 (doc usage-hint "prints how to get help for `command` and exits with code 2.")
@@ -616,23 +667,29 @@ Core directory.")
            optimize
            no-core
            debug
-           library]
-  (match (load-env-package-overrides!)
-    (Result.Error error)
-      (do (report-error &(String.append "package overrides: " &error)) 1)
-    (Result.Success _)
-      (cond
-        (Int.= action 3) (annotate-input input core-dir no-core)
-        (Int.= action 4) (ownership-input input core-dir no-core)
-        (run-produce input
-                     core-dir
-                     output
-                     action
-                     log-memory
-                     optimize
-                     no-core
-                     debug
-                     library))))
+           library
+           wasm]
+  (do
+    (if wasm
+      (CtEval.set-default-target! "wasm32-wasi")
+      (CtEval.set-default-target! "native"))
+    (match (load-env-package-overrides!)
+      (Result.Error error)
+        (do (report-error &(String.append "package overrides: " &error)) 1)
+      (Result.Success _)
+        (cond
+          (Int.= action 3) (annotate-input input core-dir no-core)
+          (Int.= action 4) (ownership-input input core-dir no-core)
+          (run-produce input
+                       core-dir
+                       output
+                       action
+                       log-memory
+                       optimize
+                       no-core
+                       debug
+                       library
+                       wasm)))))
 
 (doc run-produce "compiles `input` to C, then emits, builds or runs it,
 depending on `action`. It returns the exit code.")
@@ -644,7 +701,8 @@ depending on `action`. It returns the exit code.")
                    optimize
                    no-core
                    debug
-                   library]
+                   library
+                   wasm]
   (do
     ;; a debug build asks the compiler to remember where its C came from, so the
     ;; C can point back at the Carp each line was written as
@@ -653,9 +711,17 @@ depending on `action`. It returns the exit code.")
       (Maybe.Nothing) 1
       (Maybe.Just c)
         (cond
-          (Int.= action 1) (build &c core-dir output log-memory optimize debug)
-          (Int.= action 2) (execute &c core-dir log-memory optimize)
-          (emit-c &c output)))))
+          (Int.= action 1) (build &c
+                                  core-dir
+                                  output
+                                  log-memory
+                                  optimize
+                                  debug
+                                  wasm)
+          (Int.= action 2) (execute &c core-dir log-memory optimize wasm)
+          (if wasm
+            (build &c core-dir output log-memory optimize debug wasm)
+            (emit-c &c output))))))
 
 (doc compiler-main "parses the command-line arguments from index `first` and
 runs the compiler. `command` is the name shown in help and errors. `run-llvm`
@@ -674,6 +740,7 @@ handles `--emit llvm`.")
            no-core false
            library false
            llvm false
+           wasm false
            action 0
            ; 0 = compile, 1 = help, 2 = version, 3 = argument error
            mode 0
@@ -714,11 +781,18 @@ handles `--emit llvm`.")
             (if (Int.< (Int.inc i) n)
               (let-do [backend (StaticArray.unsafe-nth args (Int.inc i))]
                 (cond
-                  (String.= backend "c") (set! llvm false)
-                  (String.= backend "llvm") (set! llvm true)
-                  (do (report-error "--emit takes c or llvm") (set! mode 3)))
+                  (String.= backend "c") (do
+                    (set! llvm false)
+                    (set! wasm false))
+                  (String.= backend "llvm") (do
+                    (set! llvm true)
+                    (set! wasm false))
+                  (String.= backend "wasm") (do
+                    (set! llvm false)
+                    (set! wasm true))
+                  (do (report-error "--emit takes c, llvm or wasm") (set! mode 3)))
                 (set! i (Int.inc i)))
-              (do (report-error "--emit takes c or llvm") (set! mode 3)))
+              (do (report-error "--emit takes c, llvm or wasm") (set! mode 3)))
           (String.= &arg "--package-override")
             (if (Int.< (Int.inc i) n)
               (do
@@ -745,6 +819,9 @@ handles `--emit llvm`.")
       (report-error
         "--emit llvm cannot be combined with --library, --optimize, --annotate or --ownership")
       (set! mode 3))
+    (when-do (and wasm library (Int.= mode 0))
+      (report-error "--emit wasm cannot be combined with --library")
+      (set! mode 3))
     (cond
       (Int.= mode 1) (print-help command)
       (Int.= mode 2) (IO.println &(fmt "%s %s" command version))
@@ -765,7 +842,8 @@ handles `--emit llvm`.")
                          optimize
                          no-core
                          debug
-                         library)
+                         library
+                         wasm)
                     ;; like the reference: without a Core to load the program
                     ;; would fail on its first use of the standard library
                     (do
@@ -781,5 +859,6 @@ handles `--emit llvm`.")
                        optimize
                        no-core
                        debug
-                       library))))
+                       library
+                       wasm))))
         (Maybe.Nothing) (do (report-error "no input file") (usage-hint command))))))

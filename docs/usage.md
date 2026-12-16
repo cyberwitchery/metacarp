@@ -66,3 +66,32 @@ and locals as json. `--ownership` prints the plan of moves, borrows and
 deletes in the same way. an editor that wants these while the source changes
 should use [carp-session](../carp-session/README.md), which keeps core loaded
 between questions.
+
+## wasm
+
+`--emit wasm` selects the wasm32-wasi target for the C backend. it passes
+`--target=wasm32-wasi` and `-lwasi-emulated-process-clocks` to clang. under
+`-b` the default output path gets a `.wasm` suffix. without `-b` or `-x`, it
+writes a `.wasm` file in the same way as `-b` (unlike `--emit c`, which prints
+C).
+
+```sh
+./out/metacarp --emit wasm -x examples/squares.carp
+./out/metacarp --emit wasm -b -o squares.wasm examples/squares.carp
+```
+
+`-x` runs the module with a WASI runner. it uses `CARP_WASM_RUNNER` if set.
+otherwise it looks for `wasmtime`, `wasmer`, `wasmedge`, or `wasm3` in `PATH`.
+if no runner is found, `-x` prints an error. clang must support wasm32-wasi and
+have wasi-libc (on ubuntu: `clang`, `lld`, `wasi-libc`,
+`libclang-rt-dev-wasm32`). `--emit wasm` cannot be used with `--library`.
+`--emit llvm` is unchanged.
+
+compile-time `Project.get-config "target"` returns `"wasm32-wasi"` under
+`--emit wasm` and `"native"` otherwise. full Core needs a matching change in
+`carp-lang/Carp` `core/Platform.carp`: parse explicit target triples, add
+`wasi-target?`, `wasm-target?`, `wasm-only`, `wasi-only`, and make
+`posix-target?` false for WASI. without that change, Core emits a
+`<sys/wait.h>` include that wasi-libc does not have. `--no-core` programs do
+not need this core change. `test/wasm.carp` runs with the phase suite. it does not
+run its full-Core test when the core predicates are missing.
