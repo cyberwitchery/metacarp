@@ -255,6 +255,26 @@ class ServerTests(unittest.TestCase):
         answer = self.server.request("textDocument/noSuchThing", {})
         self.assertEqual(answer["error"]["code"], -32601)
 
+    def test_a_request_before_initialize_is_refused(self):
+        self.server = Server(str(self.root))
+        hover = {"textDocument": {"uri": uri(self.root / "lib.carp")},
+                 "position": {"line": 0, "character": 0}}
+        answer = self.server.request("textDocument/hover", hover, timeout=120)
+        self.assertEqual(answer["error"]["code"], -32002)
+        self.server.open(self.root / "lib.carp")
+        answer = self.server.request("initialize", {"rootUri": uri(self.root), "capabilities": {}})
+        self.assertIn("capabilities", answer["result"])
+        self.assertEqual(self.server.shown, {})
+
+    def test_a_request_after_shutdown_is_refused(self):
+        self.start()
+        self.server.request("shutdown")
+        hover = {"textDocument": {"uri": uri(self.root / "lib.carp")},
+                 "position": {"line": 0, "character": 0}}
+        self.assertEqual(self.server.request("textDocument/hover", hover)["error"]["code"], -32600)
+        self.server.notify("exit")
+        self.assertEqual(self.server.process.wait(timeout=30), 0)
+
     def test_a_valid_file_has_no_diagnostics(self):
         self.start()
         self.server.open(self.root / "lib.carp")
@@ -510,6 +530,7 @@ class ServerTests(unittest.TestCase):
         self.server.open(path)
         self.assertEqual(self.server.hover(path, LOOP, "0 (Array", 0), "")
         self.assertEqual(self.server.hover(path, LOOP, "(for", 0), "")
+        self.assertIn("for : macro", self.server.hover(path, LOOP, "for [i"))
         self.assertIn("xs : (Ref (Array Int))", self.server.hover(path, LOOP, "xs)]"))
         self.assertIsNone(self.server.at("textDocument/definition", path, LOOP, "0 (Array", 0))
 
@@ -644,6 +665,21 @@ class ServerTests(unittest.TestCase):
         found = self.server.at("textDocument/references", check, check_text, "Lib.twice", 5)
         self.assertEqual(sorted(Path(item["uri"][7:]).name for item in found),
                          ["check.carp", "lib.carp", "project.carp"])
+
+    def test_rename_reaches_the_forms_that_say_something_about_the_name(self):
+        self.start()
+        text = ('(defmodule Lib\n  (doc twice "doubles `x`.")\n  (sig twice (Fn [Int] Int))\n'
+                '  (defn twice [x] (Int.+ x x))\n  (private twice)\n  (defn four [] (twice 2)))\n'
+                '(defn main [] (IO.println &(str (Lib.four))))\n')
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        found = self.server.at("textDocument/rename", path, text, "twice [x]", newName="double")
+        edits = found["changes"][uri(path)]
+        self.assertEqual(sorted(edit["range"]["start"]["line"] for edit in edits), [1, 2, 3, 4, 5])
+        self.assertEqual({text_at(text, edit["range"]) for edit in edits}, {"twice"})
+        hover = self.server.at("textDocument/hover", path, text, 'twice "doubles')
+        self.assertEqual(hover["contents"]["value"],
+                         "```carp\nLib.twice : (Fn [Int] Int)\n```\n\ndoubles `x`.")
 
     def test_rename_of_a_local_reaches_where_it_is_set(self):
         self.start()

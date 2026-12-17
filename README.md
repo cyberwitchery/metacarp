@@ -72,10 +72,12 @@ repl's commands and keys.
 speak the protocol. it checks each open file as the program it belongs to,
 with core, through every phase, and publishes what each phase finds: reading,
 expansion, resolution, type and ownership errors. it answers hover with what
-the name under the cursor is and its type, and completion with the names that
-can be written there. it finds where a name is defined and every place it is
-written, renames a name the project defines, lists the definitions of a file,
-and shows the type of the function whose call is being written.
+the name under the cursor is, its type and its documentation, and completion
+with the names that can be written there. it finds where a name is defined and
+every place it is written, renames a name the project defines, lists the
+definitions of a file, and shows the type of the function whose call is being
+written. its [readme](carp-lsp/README.md) says which program a file is checked
+as and what the server leaves out.
 
 ## as a library
 
