@@ -82,6 +82,7 @@ phase_tasks() {
   emit_task . carp-session/test/memory.carp memory
   emit_task . carp-session/test/editing.carp normal
   emit_task . test/driver-load.carp normal
+  emit_task . test/wasm.carp normal
 
   for directory in \
     carp-graph carp-c-abi carp-primitives carp-module carp-ct-env \

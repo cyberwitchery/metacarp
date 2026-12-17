@@ -66,3 +66,35 @@ and locals as json. `--ownership` prints the plan of moves, borrows and
 deletes in the same way. an editor that wants these while the source changes
 should use [carp-session](../carp-session/README.md), which keeps core loaded
 between questions.
+
+## wasm
+
+`--emit wasm` builds a wasm32-wasi module with the c backend: metacarp
+generates the same c, and clang compiles it for wasi. `-b` writes the module,
+by default to the project's binary path with `.wasm` appended. so does a run
+with neither `-b` nor `-x`, since there is no wasm text to print. `-x` runs the
+module with a wasi runner: the command in `CARP_WASM_RUNNER`, or else the first
+of `wasmtime`, `wasmer`, `wasmedge` and `wasm3` on the `PATH`. `--emit wasm`
+cannot be combined with `--library`.
+
+```sh
+./out/metacarp --emit wasm -b -o squares.wasm examples/squares.carp
+wasmtime squares.wasm
+# sum of squares of the even numbers in 1..10 = 220
+```
+
+clang needs wasi-libc, the wasm32 builtins of compiler-rt, and wasm-ld. on
+macos, homebrew's `llvm`, `lld`, `wasi-libc` and `wasi-runtimes` have them,
+with homebrew's clang ahead of apple's on the `PATH`. on ubuntu, they are
+`wasi-libc`, `libclang-rt-dev-wasm32` and `lld`, or the versions of the last
+two that match your clang. current wasi-libc installs its headers for the
+target `wasm32-wasip1`, and older ones, such as ubuntu 24.04's, for
+`wasm32-wasi`, so metacarp asks clang which of the two it finds.
+
+at compile time the target is `wasm32-wasi-unknown`: `Project.get-config
+"target"` returns it, and core's `target-os` is `"wasi"`. core treats every
+target that is not windows as posix and includes `sys/wait.h` and `signal.h`
+for it. wasi-libc has no `sys/wait.h`, so metacarp gives clang an empty one,
+searched after wasi-libc's own headers, and builds with wasi-libc's signal
+emulation. a program that calls a posix function wasi lacks, such as
+`System.fork`, still fails to build.
