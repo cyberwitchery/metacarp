@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Exercise the language server through its protocol, against real Core.
+# Starts the language server and talks to it over its protocol, with the real
+# Core.
 #
-# The server checked is the compiler itself: CARP_COMPILER, or out/metacarp
-# after run-assurance.sh bootstrap has rebuilt it from the current source.
+# The server is the compiler binary: CARP_COMPILER if set, otherwise
+# out/metacarp, which run-assurance.sh bootstrap rebuilds from the current
+# source.
 set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

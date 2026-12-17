@@ -17,16 +17,17 @@ an interface call is resolved to a matching registered implementation before
 an instance is emitted. builtins are leaf instances; functions continue to
 contribute body dependencies.
 
-`Specialize.part-with-context` specializes a module that holds only some of a
-program's definitions, which is how a program specializes what an edit changed
-without assembling all of itself. a use of a definition the module does not
-hold gets an instance with no body, and the demand for it comes back with the
-instance's symbol, to be specialized in a part that holds the definition.
+`Specialize.part-with-context` specializes a module that contains only part of
+a program's definitions. a program uses it to specialize what an edit changed
+without assembling all its definitions into one module. a use of a definition
+that the module does not contain gets an instance without a body, and the
+demand is returned together with the instance's symbol, to be specialized in a
+part that contains the definition.
 
-specialization goes on after an error. a demand that fails takes the body of
-the instance it came from with it, an instance whose own body cannot be
-specialized keeps its symbol and gets no body, and the errors come back with
-the result. the entries that specialize a whole program return the first.
+specialization recovers from errors. if a demand fails, the instance it came
+from gets no body. an instance whose own body cannot be specialized keeps its
+symbol and gets no body either. the errors are returned with the result. the
+entry points that specialize a whole program return the first error.
 
 `Specialize.prepare` builds an invocation-owned `SpecializeContext` for one
 unchanged core/inference input. it owns the scheme index, owner and call buckets, interface implementation buckets, the
@@ -44,10 +45,10 @@ and does not call ownership. existing specialization entry points keep their
 arguments and results.
 
 each materialization call owns a separate `SpecializeWork`: instance buckets,
-the expression positions of the owner it is looking at, and exact-type
+the expression positions of the owner being specialized, and exact-type
 interface dispatch results. it releases that work before ownership planning.
-inference hands over trace types with no substitution left to apply, so
-specialization reads them as they are.
+the trace types that inference returns are already fully substituted, so
+specialization uses them as they are.
 
 call and expression ids repeat across owners. expression positions are rebuilt
 per owner; indexed hits still check the complete reference identity. dispatch

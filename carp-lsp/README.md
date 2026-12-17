@@ -1,50 +1,52 @@
 # metacarp lsp
 
-a language server for carp. it is for people who edit carp in an editor that
-speaks the language server protocol and want the compiler's errors, types and
-names while they type, without running a build.
+a language server for carp. it gives an editor that supports the language
+server protocol the compiler's diagnostics, types, completion and navigation
+while you edit, without running a build.
 
-`metacarp lsp` runs the server on stdin and stdout. build `out/metacarp` as the
-[top-level readme](../README.md#build) describes, then tell the editor to start
-`metacarp lsp` for files that end in `.carp`. the server reads core from
-`$CARP_DIR/core`, and `--core <dir>` names another directory.
+`metacarp lsp` runs the server on stdin and stdout. build `out/metacarp` as
+described in the [top-level readme](../README.md#build), then configure the
+editor to start `metacarp lsp` for `.carp` files. the server reads core from
+`$CARP_DIR/core`; pass `--core <dir>` to use another directory.
 
-## what a file is checked as
+## which program a file belongs to
 
-a carp file is checked as part of a program, because what its names mean
-depends on the files loaded before it. the server works out which program that
-is from where the file lies.
+the meaning of a name in a carp file depends on the files loaded before it, so
+the server cannot check a file on its own. it checks the file as part of a
+program, and chooses the program by the file's location.
 
-the repository of a file is the nearest directory at or above it that holds a
-`.git`. its program starts at the file a git load of the repository would read:
-the file named after the repository, such as `json.carp` in `json`, or else
-`main.carp`. every file that program loads is checked in it, so a library file
-sees what the entry file loaded before it.
+the repository of a file is the nearest directory at or above it that contains
+`.git`. the entry file of a repository is the file that a git load of it would
+read: the file named after the repository, such as `json.carp` in `json`, or
+`main.carp` if there is no such file. the program is the entry file and
+everything it loads. a library file that the entry file loads is therefore
+checked with the definitions that were loaded before it.
 
-a file that no such program loads, such as a test or an example, is checked as
-a program of its own that starts at that file. so is a file outside any
-repository, with relative loads taken from its own directory.
+a file that the entry file does not load, such as a test or an example, is
+checked as the entry file of a program of its own. the same applies to a file
+outside any repository, whose relative loads are resolved against its own
+directory.
 
-a file can belong to several programs, for example a library file that both the
-entry file and an open test load. an edit to it is checked in each, and its
-diagnostics are the ones any of them finds, each once.
+a file can be part of several programs, for example a library file that both
+the entry file and an open test load. it is then checked in each of them, and
+its diagnostics are those found in any of them, without duplicates.
 
-open files are read from the editor, not from disk, so an unsaved edit in one
-file shows the errors it causes in another. a git dependency is read from the
-cache a build filled and is never fetched by the server, since the text that
-names it may be half typed. a load that cannot be read is reported where it is
-written:
+for an open file the server uses the text in the editor, not the file on disk,
+so an unsaved edit in one file produces diagnostics in the files that depend
+on it. git dependencies are read from the cache that a build fills. the server
+never fetches them, because the load form may be half typed. a load that
+cannot be read is reported at the load form:
 
 ```
 1:1 metacarp: load: cannot load 'git@github.com:carpentry-org/nosuchlib@0.1.0': module source not found
 ```
 
-## what it reports
+## diagnostics
 
-every phase of the compiler reports what it finds: reading, expansion,
-resolution and type inference go on after an error, so one mistake does not
-hide the others. take this file, `greeter.carp` in a repository named
-`greeter`:
+reading, expansion, resolution and type inference recover from errors and
+continue, so the server reports the errors of all of them at once, and one
+mistake does not hide the others. take this file, `greeter.carp` in a
+repository named `greeter`:
 
 ```clojure
 (doc greeting "returns a greeting for `name`.")
@@ -65,20 +67,22 @@ the server publishes one diagnostic for it:
 10:16 metacarp: infer: in function `main`: in call to `greeting`: cannot unify `(Ref String)` with `Int`
 ```
 
-ownership is checked as in a build, once nothing else is wrong, because it is
-checked on functions at the types they are used at. with `(greeting 1)` changed
-to `(greeting "you")` the server publishes:
+ownership is checked on functions specialized to the types they are used at.
+as in a build, that is only done for a program with no other errors, so
+ownership errors appear once the other errors are fixed. with `(greeting 1)`
+changed to `(greeting "you")` the server publishes:
 
 ```
 7:20 metacarp: ownership: in `twice`: a borrow of `name` is used after `name` is moved
 ```
 
-diagnostics are published for the file they are in, whether or not it is open.
+a diagnostic is published for the file it is in, whether or not that file is
+open.
 
-## what it answers
+## editor features
 
-hover shows what the name under the cursor is, the type it has there, and the
-documentation of a global. on `greeting` in `main` it answers:
+hover shows the kind of the name under the cursor, its type at that position,
+and for a global its documentation. on `greeting` in `main` the result is:
 
 ````
 ```carp
@@ -89,35 +93,36 @@ returns a greeting for `name`.
 ````
 
 a local shows its type (`moved : String`), a type shows as `type` and the head
-of a macro call as `macro`. types are shown beside errors too: a function
-keeps its type while another one fails.
+of a macro call as `macro`. hover also works in a program with type errors: a
+function keeps its inferred type while another function fails to check.
 
-completion offers the names that can be written at the cursor: locals in scope,
-the globals and macros of the program, the members of a module after its dot,
-and types where a type is written.
+completion lists the names that are valid at the cursor: locals in scope, the
+globals and macros of the program, the members of a module after its dot, and
+type names in a type.
 
-definition, references and highlights follow a name to where it is defined and
-to every place it is written, in every program that holds its definition. the
-forms that say something about a global count as places it is written: `doc`,
-`sig`, `private`, `hidden` and `implements`. rename edits all of those places
-for a name the project defines, and refuses a name that core or a dependency
-defines. a name that a macro wrote is written nowhere, so nothing is answered
-or edited inside the expansion of `for` or `defn-`, only on what the text
-holds.
+go to definition, find references and document highlights work for locals and
+globals, in every program that contains the definition. the references of a
+global include the declaration forms that mention it: `doc`, `sig`, `private`,
+`hidden` and `implements`. rename changes all of these places if the name is
+defined in the project, and is refused for a name that core or a dependency
+defines. names in macro-generated code have no position in the source, so
+inside a call to a macro such as `for` or `defn-` these features cover only
+the names that appear in the text of the call.
 
-document symbols list the definitions of a file with the modules they are in,
-and signature help shows the type of the function whose call is being written
-and which argument the cursor is on.
+document symbols list the definitions of a file with their module-qualified
+names. signature help shows the type of the function being called and the
+argument the cursor is in.
 
-## what it does not do
+## limitations
 
-types, macros and the functions a type derives, such as `Point.x` and
-`Point.init`, have no definition, references or rename. completion items carry
-no documentation. the server takes the whole text of a file on each change, it
-does not format (that is `carp-fmt`), and it offers no code actions and no
-semantic tokens. positions are counted in utf-16 code units.
+go to definition, find references and rename do not work for types, macros and
+the functions derived from a type, such as `Point.x` and `Point.init`.
+completion items have no documentation. the server uses full document sync, so
+the editor sends the whole text of a file on every change. there is no
+formatting (use `carp-fmt`), no code actions and no semantic tokens. positions
+are in utf-16 code units.
 
 ## tests
 
 `scripts/check-lsp.sh` builds the compiler and runs `carp-lsp/test/lsp.py`,
-which drives the server through its protocol against real core.
+which starts the server and talks to it over the protocol, with the real core.

@@ -7,7 +7,7 @@ libraries that own their inputs and invariants.
 ```mermaid
 flowchart TD
     Inputs[inputs: files and cells, in order] --> Program[Program: read, expand, declare, resolve, derive, infer]
-    Program --> Queries[ProgramQuery: editor questions]
+    Program --> Queries[ProgramQuery: editor queries]
     Program --> Annotated[AnnotatedModule: core plus inference]
     Annotated --> Planning[driver: specialization and ownership fixed point]
     Planning --> Plans[ownership tooling]
@@ -20,22 +20,22 @@ flowchart TD
 
 ## preparation
 
-`carp-program` builds a program from its inputs: it reads them, follows their
-loads, expands them a unit at a time (a top-level form, or one form of the
-body of a module written with a name), collects their declarations, resolves each
-definition, derives what the types need, and infers. every phase goes on after
-errors and keeps what it found per input, form and definition, and
-`Program.with-inputs` keeps what an edit does not touch (see
-`carp-program/README.md`). the batch compiler (`load-program` in
-`driver-load.carp`), sessions, the REPL and the language server all start here.
-`CarpCompiler.annotate-program` turns a program without diagnostics into an
-`AnnotatedModule` for lowering. `carp-frontend` keeps the source map and
-phase-tagged errors the drivers print.
+`carp-program` builds a program from its inputs. it reads them, follows their
+loads, expands them one unit at a time (a unit is a top-level form, or one form
+in the body of a `(defmodule Name ...)`), collects their declarations, resolves
+each definition, derives the definitions that the types need, and infers types.
+every phase recovers from errors and stores its results per input, form and
+definition, and `Program.with-inputs` reuses the results that an edit cannot
+affect (see `carp-program/README.md`). the batch compiler (`load-program` in
+`driver-load.carp`), sessions, the REPL and the language server all start from
+a program. `CarpCompiler.annotate-program` turns a program without diagnostics
+into an `AnnotatedModule` for lowering. `carp-frontend` keeps the source map
+and the phase-tagged errors that the drivers print.
 
 derivation is separate from orchestration. `Derive.type-definitions` derives
-one type at a time, from facts about the whole program, and the program keeps
-what each type derives with the type. registered foreign-type derivation
-belongs to this same library.
+the definitions of one type at a time, from facts about the whole program, and
+the program stores the derived definitions of each type with the type.
+registered foreign-type derivation belongs to this same library.
 
 concrete field-type instantiation belongs to `CoreInstantiation`, an optional
 bridge between core ir and the type algebra. derivation, specialization, c
@@ -45,15 +45,15 @@ is borrowed; inference retains its own fresh-variable and lifetime conversion.
 
 ## owned handoffs
 
-the program keeps its records, not a module: `Program.annotated` assembles the
-module for lowering from them once per compile, and the phases after it consume
-intermediate modules at function boundaries, so an earlier full-program
-representation does not stay alive through later phases. plain lowering
-returns the backend directly; incremental lowering builds the result that also
-owns an instance cache.
+the program stores records, not a module. `Program.annotated` assembles the
+module for lowering from the records once per compile, and the later phases
+consume intermediate modules at function boundaries, so an earlier full-program
+representation does not stay alive through later phases. plain lowering returns
+the backend directly; incremental lowering builds the result that also owns an
+instance cache.
 
-`RefLift` belongs to ownership preparation. the locals it makes take fresh ids,
-and it reads no driver state.
+`RefLift` belongs to ownership preparation. the locals it creates get fresh
+ids, and it reads no driver state.
 
 backend lowering retains lambda lifting's module and closure array in their
 owned pair. cleanup borrows the pair's fields and replaces each body expression
@@ -146,17 +146,18 @@ are explicit roots, known concrete instances, and echo policy.
 
 ## program storage
 
-a program keeps each definition's types on its record, with no substitution
-left to apply, so records inferred in different runs combine as they are
-(`Program.inferred-module`). versions of a program share the records an edit
-did not touch, by `Rc`, and nothing changes a record once a program holds it. a
-session is a program and the inputs committed to it; a query derives a program
-with its cell added and drops it.
+a program stores the types of each definition on the definition's record, fully
+substituted, so records inferred in different runs can be combined without
+further work (`Program.inferred-module`). versions of a program share the
+records that an edit did not affect, through `Rc`, and a record is immutable
+once a program holds it. a session is a program together with the inputs
+committed to it; a query derives a program with its cell added and discards it
+afterwards.
 
-ids are unique in the process (`CoreIR.fresh-id!`); a global keeps its id from
-one version of a program to the next (`CoreIR.global-id`). no c name is built
-from an id, so a program compiles to the same c whatever the process did
-before.
+ids are unique in the process (`CoreIR.fresh-id!`), and a global keeps its id
+from one version of a program to the next (`CoreIR.global-id`). no c name is
+built from an id, so the c that a program compiles to does not depend on what
+the process compiled before.
 
 ## state
 

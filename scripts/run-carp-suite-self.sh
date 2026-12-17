@@ -82,8 +82,8 @@ failed=0
 gaps=0
 
 # writes the inferred types of a program as sorted lines, one per definition,
-# top-level expression and local, so that runs compare with diff. extra
-# arguments go to the compiler.
+# top-level expression and local, so that two runs can be compared with diff.
+# extra arguments are passed to the compiler.
 annotate() {
   [ "${CARP_SELF_ANNOTATE:-0}" = "1" ] || return 0
   file=$1

@@ -37,8 +37,8 @@ actions and line directives all attach by id. the ir carries none of them.
 **failure mode.** a pass that clones a subtree without giving the clone fresh
 ids: ownership rejects duplicates within a context, which is loud, but the
 source map and span lookups return the first match. the debugger points at the
-wrong line, editor answers carry the wrong span, and no gate fires. a pass that
-gives real nodes new ids detaches them from their spans and their `#line`
+wrong line, editor features report the wrong span, and no gate fires. a pass
+that gives real nodes new ids detaches them from their spans and their `#line`
 mapping in the same silent way.
 
 **enforced by.** validation for globals only (`CoreIR.duplicate-global-id`, per
@@ -52,13 +52,13 @@ on the same binder are different sites with one binder id.
 
 ### 2. id ranges must never carry semantics [implementation]
 
-**invariant.** no behavior may branch on the numeric range of an id.
-provenance lives in explicit records: a `TypeRecord` keeps what derivation
-made for its type, and a `DefinitionRecord` names the form it came from.
+**invariant.** no behavior may branch on the numeric range of an id. provenance
+is stored in explicit records: a `TypeRecord` holds the definitions derived for
+its type, and a `DefinitionRecord` refers to the form it came from.
 
 **failure mode.** a range check ties correctness to the allocation strategy.
 any allocator change then changes semantics between builds, and ids depend on
-what the process did before (see 4).
+what the process compiled before (see 4).
 
 **enforced by.** convention only.
 
@@ -79,16 +79,16 @@ identity.
 
 ### 4. emitted code does not depend on id values [implementation]
 
-**invariant.** ids are unique in the process, and a program an editor derives
-many times gets different ids each time, so no c name is built from one. a
-local is named by its carp name, with a counter per c function where names
-repeat (`CBackend.local-symbol`); match temporaries count per function; a
-lifted lambda's symbol is its owner's symbol, its place in the owner and its
-type (`lifted-symbol`).
+**invariant.** no c name is built from an id. ids are unique in the process, so
+a program that an editor derives many times gets different ids each time. a
+local is named by its carp name, with a counter per c function for repeated
+names (`CBackend.local-symbol`). match temporaries are numbered per function.
+the symbol of a lifted lambda is built from its owner's symbol, its position in
+the owner and its type (`lifted-symbol`).
 
 **failure mode.** a name built from an id makes the same program compile to
-different c depending on what the process did before. a cold compile cannot
-show it, since it derives the program once.
+different c depending on what the process compiled before. a single batch
+compile cannot show this, because it derives the program once.
 
 **enforced by.** `the code of a cell does not depend on what was edited before`
 in the session oracle and `cross-session-emits-are-deterministic?` in the
@@ -101,37 +101,41 @@ session suite. the byte-identical fixed point of generations 2 and 3
 
 ## inference
 
-### 5. inference traces are solved before anything stores them [implementation]
+### 5. inference results are fully substituted before they are stored [implementation]
 
 **invariant.** every type in an `InferredModule` is final: inference applies
-its solution before it returns, and the module has no substitution. a program
-combines the types of runs: `reinfer!` infers only the definitions an edit
-touched, against the schemes of the rest, and the records it did not infer
-again keep the types an earlier run gave them. `Program.inferred-module` joins
-them for lowering, and specialization reads them as they are.
+its substitution before it returns, and the module carries no substitution. a
+program combines types from different inference runs: `reinfer!` infers only
+the definitions affected by an edit, against the schemes of the others, and the
+records that were not inferred again keep the types from an earlier run.
+`Program.inferred-module` joins them for lowering, and specialization uses them
+as they are.
 
-**failure mode.** a trace that keeps a solver variable specializes as a
-variable of another run. it fails with an unresolved-variable or non-concrete
-rejection, or unifies with an unrelated variable of the same number, and only
-in a program edited into that state.
+**failure mode.** a stored type that still contains a solver variable is read
+by specialization as a variable of a different run. specialization then fails
+with an unresolved-variable or non-concrete rejection, or unifies the variable
+with an unrelated one that has the same number. this happens only in a program
+that reached that state through edits.
 
-**enforced by.** the type, which has nothing to apply, and the edit tests of
-the program and session suites, which lower after partial inference.
+**enforced by.** the type `InferredModule`, which has no substitution that
+could be applied later, and the edit tests of the program and session suites,
+which lower after partial inference.
 
 **before changing.** anything in carp-infer that returns trace types before
 the final solution is applied.
 
-### 6. records are shared between versions of a program and never changed once shared [implementation]
+### 6. records are shared between versions of a program and immutable once shared [implementation]
 
-`Program.with-inputs` keeps the inputs, forms, definitions, types and instances
-an edit does not touch by sharing their `Rc` records with the version it starts
-from, and several versions are alive at once: the language server's base
-program and the program of each open file, a session's program and the
-candidate a commit derives. a record is changed only while it is built, before
-it is wrapped; one taken from a program is copied before it is changed
-(`expand-program` copies the old form records it declares again). changing a
-shared record changes every version that holds it, and the version it was not
-meant for answers with types or diagnostics of another edit.
+`Program.with-inputs` reuses the inputs, forms, definitions, types and
+instances that an edit does not affect by sharing their `Rc` records with the
+previous version. several versions are alive at once: the language server's
+base program and the program of each open file, or a session's program and the
+candidate that a commit derives. a record may be mutated only while it is being
+built, before it is wrapped in an `Rc`. a record taken from a program is copied
+before it is changed (`expand-program` copies the old form records whose
+declarations it collects again). mutating a shared record changes every version
+that holds it, and the other versions then report types or diagnostics that
+belong to a different edit.
 
 **enforced by.** convention, and the session oracle, which compares an edited
 session with one built fresh.
@@ -151,21 +155,23 @@ element sharing in a mutable array breaks.
 **enforced by.** code, and the higher-order and `copy-map` fixtures. this is
 standard hindley-milner and must not be simplified away.
 
-### 8. top-level definitions are typed in the order they read each other; a value is typed by its body [semantic]
+### 8. top-level definitions are typed in dependency order; a value is typed by its body [semantic]
 
-**invariant.** `Infer.infer-definitions` puts functions and values in one
-dependency graph and infers it group by group, each group of mutually
-recursive definitions together, and generalizes a group before the definitions
-that read it. a value without a signature gets the type of its body, generalized
-(`generalize-local`), and each reader instantiates it: `(def v (Maybe.Nothing))`
-is `(Maybe a)`, and readers may use it at `Int` and at `Bool`. specialization
-makes one global for each type it is used at, as the reference does. a reader
-that uses a value at a type its body rules out is the one blamed.
+**invariant.** `Infer.infer-definitions` puts functions and values into one
+dependency graph and infers it group by group. each group of mutually recursive
+definitions is inferred together and generalized before the definitions that
+refer to it. a value without a signature gets the generalized type of its body
+(`generalize-local`), and each use instantiates it: `(def v (Maybe.Nothing))`
+has the type `(Maybe a)` and can be used at `Int` and at `Bool`. specialization
+creates one global for each type the value is used at, as the reference does.
+if a use requires a type that the value's body rules out, the error is reported
+at the use.
 
-**why.** this is what the reference does. inferring values after all functions
-made every reader share a value's type variable: a value used at two types was
-rejected, a reader misusing `(def x 1)` got the error blamed on `x`, and an edit
-to any reader of a value had to infer it again with everything that reads it.
+**why.** the reference behaves this way. if values were inferred after all
+functions, every use of a value would share the value's type variable: a value
+used at two types would be rejected, a misuse of `(def x 1)` would be reported
+at `x` instead of at the use, and an edit to any definition that uses a value
+would require inferring the value and all its other users again.
 
 **enforced by.** the session meaning test "a value's type is its body's, and
 each reader uses it at its own type", and the edit tests of the program suite.
@@ -195,11 +201,12 @@ fields does. `derive-delete!` attaches a `CoreSignature (Fn [T] Unit)` to the
 deleter of each concrete type. the deleter it derives for a generic type has
 none, because whether an instance owns memory depends on its arguments. that
 deleter takes each constructor apart and binds no field, ownership planning
-deletes the owned fields in each specialization, and specialization makes the
-instances on demand, so no instance needs a deleter of its own. the copy
-`derive-copy!` makes has the signature `(Fn [(Ref T)] T)` with an inferred
-lifetime: it ties the copy to its type without pinning a lifetime that the
-lifetime variable of the `copy` interface cannot unify with.
+deletes the owned fields in each specialization, and specialization creates the
+instances on demand, so no instance needs a deleter of its own. the copy that
+`derive-copy!` generates has the signature `(Fn [(Ref T)] T)` with an inferred
+lifetime. the signature ties the copy to its type, and leaving the lifetime to
+inference avoids a concrete lifetime that the lifetime variable of the `copy`
+interface could not unify with.
 
 **failure mode.** with a signature on the deleter of a generic type, every
 instance classifies as owned, `(Pair Int Bool)` included. with a concrete
@@ -218,50 +225,56 @@ for the rest. the leak direction only trips the memory suites.
 signatures), `owns-through-fields?`, and the signatures `derive-delete!` and
 `derive-copy!` attach.
 
-### 11. a definition keeps its types only while what inferring it read is unchanged [implementation]
+### 11. a definition keeps its types only as long as everything its inference depended on is unchanged [implementation]
 
-`annotation-of` keeps every record's types when no definition was resolved
-anew and the program's declarations (`declarations-key`: its types, recursive
-types, constructors and includes) are what they were. when only functions,
-values and top-level expressions were resolved anew or went away, and none of
-the functions and values that came or went changes what `Resolve.assemble`
-declares (`Resolve.declaring?`: a name of a primitive or a declared builtin, or
-a module function whose last segment names an interface), `reinfer!` infers a
-set of definitions together against the schemes of the rest. the set starts
-with those resolved anew and the readers of the globals that went away, and is
-closed under two rules, applied until it no longer grows:
+`annotation-of` reuses the types on every record if no definition was resolved
+again and the program's declarations are unchanged (`declarations-key`: its
+types, recursive types, constructors and includes). if the only definitions
+that were resolved again or removed are functions, values and top-level
+expressions, and none of the added or removed functions and values changes what
+`Resolve.assemble` declares (`Resolve.declaring?`: the name of a primitive or
+of a declared builtin, or a module function whose last segment is the name of
+an interface), `reinfer!` infers a set of definitions together, against the
+schemes of the others. the set starts with the definitions that were resolved
+again and the definitions that refer to removed globals. it is then extended by
+two rules until it stops growing:
 
-1. a function or value in a recursive group with one of the set is in it,
-   because inference types a group together, and inferring one member against
-   the generalized scheme of another accepts uses that the group rejects.
-2. a reader of a global in the set whose scheme changed is in it.
+1. a function or value in a recursive group with a member of the set is added,
+   because inference types a group together: inferring one member against the
+   generalized scheme of another would accept uses that the group as a whole
+   rejects.
+2. a definition that refers to a global in the set whose scheme changed is
+   added.
 
-the program keeps its declarations, with the overloads its definitions now
-resolve names to, and its types. readers are found through each record's
-`references` and the derived functions' bodies, with a reference to an overload
-counting as one to each candidate. anything else infers the whole program.
+the program keeps its declarations, updated with the overload sets that its
+definitions now resolve to, and its types. the definitions that refer to a
+global are found through each record's `references` and through the bodies of
+the derived functions; a reference to an overload set counts as a reference to
+each candidate. in every other case the whole program is inferred.
 
-what validating, deriving and inferring find wrong outside any definition
-(`ProgramAnnotation.findings`: a type that is not valid, an error in a derived
-function) is kept with the types, since it depends on the same things. a
-finding names the global it is about, and is placed where the version that
-reports it writes that global. `reinfer!` cannot say what holds outside the
-definitions, so it does not type a program in which inference has such a
-finding, before the round or in it.
+errors from validation, derivation and inference that belong to no definition
+(`ProgramAnnotation.findings`: an invalid type, an error in a derived function)
+are stored with the types, because they depend on the same things. a finding
+refers to the global it concerns and is reported at that global's definition in
+the version that reports it. `reinfer!` cannot tell whether such an error still
+applies, so it does not handle a program in which inference has reported one,
+either before the round or during it.
 
-**failure mode.** a scheme change accepted without inferring its users again
-leaves their call types, and so their instances, at the old type, and a group
-member inferred alone gives a type the group does not. specialization then fails
-or picks the wrong implementation, only in a program edited into that state.
+**failure mode.** if a scheme change is accepted without inferring the users of
+the global again, their call types, and with them their instances, keep the old
+type. a group member inferred on its own gets a type that inferring the group
+would not give it. specialization then fails or picks the wrong implementation,
+and only in a program that reached this state through edits.
 
-a finding reported through the diagnostics of one version only is gone after
-the next edit that keeps the types, though what it is about is still wrong.
+a finding that is only reported through the diagnostics of one version
+disappears after the next edit that reuses the types, although the error is
+still present.
 
 **enforced by.** the edit tests of the program suite and the session oracle,
-which compare edited programs with ones built fresh from the same inputs.
+which compare edited programs with programs built fresh from the same inputs.
 
 **before changing.** what `declarations-key` covers, what `Resolve.assemble`
-reads of functions, the order in which carp-infer types definitions (see
+reads from functions, the order in which carp-infer types definitions (see
 invariant 8), and the closure in `reinfer!`.
 
 ### 12. an overload choice is filtered again only when the solver has changed its type or a candidate's [implementation]
@@ -286,24 +299,25 @@ integration suite.
 
 ### 13. deriving one type reads the whole program [implementation]
 
-**invariant.** `Derive.type-definitions` derives one type at a time, but what
-it derives depends on `DeriveFacts`, gathered from the whole module: which types
-own memory, through their fields and transitively, which have a deleter of
-their own, which of `T.copy`, `T.str` and the like the program defines, and its
-builtins. a type whose constructors are unchanged can need other derived
-functions when another type or a definition changes. the program therefore
-derives every type whenever it infers the whole program, and keeps the derived
-definitions only on the paths of 11 that cannot change a fact derivation reads.
+**invariant.** `Derive.type-definitions` derives one type at a time, but the
+result depends on `DeriveFacts`, which are collected from the whole module:
+which types own memory (through their fields, transitively), which have a
+deleter defined by the program, which of `T.copy`, `T.str` and similar
+functions the program defines, and its builtins. a type whose constructors are
+unchanged can therefore need different derived functions after another type or
+a definition changes. the program derives every type whenever it infers the
+whole program, and reuses derived definitions only on the paths of 11 that
+cannot change any of these facts.
 
-**failure mode.** reusing one type's derived definitions because its own
-constructors are unchanged keeps a shallow copy for a type whose field started
-owning memory, which double-frees once branch deletes fire, or keeps a derived
-`str` next to one the program now defines.
+**failure mode.** reusing the derived definitions of a type because its own
+constructors are unchanged keeps a shallow copy for a type one of whose fields
+now owns memory, which leads to a double free once branch deletes run, or keeps
+a derived `str` alongside one that the program now defines.
 
 **enforced by.** the session oracle, and the derivation tests of the
 integration suite.
 
-**before changing.** `Derive.facts`, and which paths of 11 keep
+**before changing.** `Derive.facts`, and which paths of 11 reuse
 `Program.types`.
 
 ### 14. ownership reports; only the driver iterates [implementation]
@@ -396,53 +410,54 @@ they differ. a context used against a different core or inferred module (one
 that a cell has since appended to, or another module entirely) answers
 positions into arrays it was not built from, which the suites would show as a
 wrong type or a wrong dispatch, not as a crash. a caller that keeps a context
-across calls has to drop it whenever either input changes. the program's
-`with-instances` and the session's ownership query each build one for the
-module they specialize and drop it after.
+across calls has to drop it whenever either input changes.
+`Program.with-instances` and the session's ownership query each build a context
+for the module they specialize and discard it afterwards.
 
 per-call state lives in `SpecializeWork`, made by each entry and released
 before it returns: the instance buckets, the trace positions of the owner being
-read and the interface dispatch memo. the memo is
-keyed by the interface id and an exact spelling of the call type, and the key
-must tell apart every pair of types unification does. `Type.render` cannot
-serve: it drops lifetimes and renames variables by order of appearance.
+specialized and the interface dispatch memo. the memo is keyed by the interface
+id and an exact spelling of the call type, and the key must tell apart every
+pair of types unification does. `Type.render` cannot serve: it drops lifetimes
+and renames variables by order of appearance.
 
 do not memoize `normalize-call` by `CallSite.id`. expression and call ids
 repeat across owners, which is why the work record's trace positions are
 rebuilt per owner, so an id-keyed memo returns one function's type for
 another's call. the specialize suites catch it.
 
-the worklist also records each new instance's dependencies, in instance
-order, and materialization reads them back by position instead of calling
+the worklist also records each new instance's dependencies, in instance order,
+and materialization reads them back by position instead of calling
 `dependencies-for` again. a new way to append an instance has to append its
 dependencies too, or materialization pairs every later instance with the wrong
-calls. it records the instance each demand comes from as well, in `owners`,
-position for position with the queue: a demand that fails takes the body of
-its owner with it, and specialization goes on with the next.
+calls. it also records the instance that each demand comes from, in `owners`,
+at the same index as the demand in the queue. if a demand fails, its owner gets
+no body, and specialization continues with the next demand.
 
-### 20. an instance is kept while its definition and dispatch are unchanged, and is specialized in a part of the program [implementation]
+### 20. an instance is reused as long as its definition and the dispatch key are unchanged; missing instances are specialized over part of the program [implementation]
 
-**invariant.** `Program.with-instances` keeps an `InstanceRecord` while the
-program holds the definition record it was specialized from and the dispatch
-key is the same (`dispatch-key`: the implementations and overloads
-specialization chooses from). it specializes only the roots without an
-instance and what a kept instance uses that has none, in rounds. a round
-specializes a module that holds the bodies asked for and only declarations for
-everything else (`part-of`). a use of a definition the part does not hold gets
-an instance with no body and comes back as a demand for the next round
-(`Specialize.part-with-context`). a builtin's instance is recorded with the
-instances its implementation needs, so what only a builtin reaches is kept as
-well. an instance that cannot be specialized has no record, so the next check
-asks for it and reports it again.
+**invariant.** `Program.with-instances` reuses an `InstanceRecord` as long as
+the program still holds the definition record it was specialized from and the
+dispatch key is the same (`dispatch-key`: the implementations and overloads
+that specialization chooses from). it specializes only the roots without an
+instance and the instances that a reused instance needs and that do not exist,
+in rounds. each round specializes a module that contains the requested bodies
+and only declarations for everything else (`part-of`). a use of a definition
+that the module does not contain gets an instance without a body and is
+returned as a demand for the next round (`Specialize.part-with-context`). the
+instance of a builtin is recorded together with the instances its
+implementation needs, so that instances reachable only through a builtin are
+reused as well. an instance that cannot be specialized gets no record, so the
+next check requests it and reports the error again.
 
-**failure mode.** an instance kept past a change to dispatch calls an
-implementation the program no longer chooses. a part without a scheme or an
-implementation its bodies read fails with a missing definition on code a build
-accepts. dropping what only builtins reach specializes it again on every
-check.
+**failure mode.** an instance that is reused after dispatch changed calls an
+implementation that the program no longer selects. a part that lacks a scheme
+or an implementation that its bodies refer to fails with a missing definition
+on code that a build accepts. if the instances reachable only through builtins
+are not recorded, they are specialized again on every check.
 
-**enforced by.** `carp-program/test/instances.carp`, and the recoveries of
-`carp-program/test/analysis.carp`.
+**enforced by.** `carp-program/test/instances.carp`, and the error recovery
+tests in `carp-program/test/analysis.carp`.
 
 **before changing.** `part-of`, `dispatch-key`, `still-held?` and `reached`.
 
@@ -482,7 +497,7 @@ says so in a comment. the template exists only for references in value
 position, such as `&Array.length` passed to a higher-order function. call
 sites always take the arm. editing one without the other makes value-position
 and call-site lengths differ for `String` and `Pattern`, which is the failure of
-entry 19 at a smaller scale. only the two comments enforce it.
+entry 21 at a smaller scale. only the two comments enforce it.
 
 ### 23. arm-only primitives have prototypes and no bodies; using one as a value must keep being rejected [implementation]
 
@@ -492,7 +507,7 @@ rejected in the backend today. if a change lets such a reference reach
 emission, the result is a link error, which the suites that assert on emitted
 strings cannot see. `never-silently-defers-primitive-value-lowering?` encodes
 the rule: reject, or emit a definition. to make `&Array.unsafe-nth` work,
-follow the `length` pattern (20), not an exemption.
+follow the `length` pattern (22), not an exemption.
 
 ---
 
@@ -521,22 +536,23 @@ either diverges.
 
 ## resolution
 
-### 25. resolution's records belong to one definition, its tables to one collection [implementation]
+### 25. resolution's per-definition records are reset for each definition, and its tables for each collection [implementation]
 
-`Resolve.begin-definition!` resets what resolving one definition records: its
-reads, scopes, uses and type regions, which the program stores on the
-definition's record right after. `Resolve.declare` resets the state of one
-form's declarations (`*private-names*`, `*definition-names*`,
+`Resolve.begin-definition!` clears the per-definition records: the lookups,
+scopes, uses and type regions, which the program stores on the definition's
+record right after resolving it. `Resolve.declare` resets the state for the
+declarations of one form (`*private-names*`, `*definition-names*`,
 `*type-decl-stamp*`, `*type-decl-events*`), and `finish-declarations!` sets the
-whole program's tables that resolution reads. `module-inner`, for the entries
-that resolve one module at once, collects through `collect-program` the same
-way. resetting in fewer places leaves one definition's records in the next
-one's, which shows as wrong hovers and completions, not as a compile error.
+program-wide tables that resolution reads. `module-inner`, used by the entry
+points that resolve a whole module at once, collects through `collect-program`
+in the same way. if any of these resets is missing, the records of one
+definition leak into the next. that shows up as wrong hover and completion
+results, not as a compile error.
 
-local binder ids come from `CoreIR.fresh-id!`, so binders of different
-resolutions never share one, and they never reach c names (see 4).
+local binder ids come from `CoreIR.fresh-id!`, so binders from different
+resolutions never share an id, and they never reach c names (see 4).
 
-**enforced by.** the query suite of carp-program, which asks for the records of
+**enforced by.** the query suite of carp-program, which checks the records of
 each definition.
 
 ### 26. a definition shadows the binding its type derived; the derived binding still exists [semantic]
@@ -556,22 +572,23 @@ accessor.
 **enforced by.** `definition-shadows-the-derived-constructor?` in the resolve
 suite.
 
-### 27. a member belongs to the longest declared type its name starts with [semantic]
+### 27. a member belongs to the longest declared type that its name starts with [semantic]
 
-a type declared more than once has generations, and every name under it binds
-the generation live where it is written: `generation-qualify` rewrites the type
-in a dotted name, and `live-generation-member?` drops candidates of another
-generation. the type a name belongs to is the longest declared type name it
-goes on from (`member-owner`), so `JSON.ParseError.init` belongs to
-`JSON.ParseError`, not to `JSON`. a type declared in the module of another has
-generations of its own, and what it derives is named after it alone
+a type that is declared more than once has generations, and every name under
+the type resolves to the generation that is live at the place of the reference:
+`generation-qualify` rewrites the type in a dotted name, and
+`live-generation-member?` drops candidates of other generations. the type a
+name belongs to is the longest declared type name that is a prefix of it
+(`member-owner`), so `JSON.ParseError.init` belongs to `JSON.ParseError`, not
+to `JSON`. a type declared inside the module of another type has generations of
+its own, and the definitions derived from it are named after it alone
 (`event-generation-name`).
 
-**failure mode.** with the enclosing type rewritten instead, declaring `JSON`
-again makes the constructor of `JSON.ParseError` unfindable, and the program
-fails with "missing nominal constructor reference" at a declaration that did
-not change. a session sees it when a cell declares again what a loaded file
-declares.
+**failure mode.** if the enclosing type were rewritten instead, declaring
+`JSON` again would make the constructor of `JSON.ParseError` impossible to
+find, and the program would fail with "missing nominal constructor reference"
+at a declaration that did not change. a session runs into this when a cell
+declares a type again that a loaded file already declares.
 
 **enforced by.** `nested-type-outlives-its-module-type?` and
 `nested-type-is-redefined-with-its-module-type?` in the resolve suite, and `a
@@ -629,8 +646,9 @@ compile-time state threaded into expansion has to be added to the snapshot's
 copy path, or those tests fail.
 
 compiled compile-time code is shared between copies, not copied: closures and
-macros hold it by `Rc`, and the only state in it, its inline caches, answers
-only for the frame and environment epoch it was filled for (see 33).
+macros hold it through `Rc`. its only mutable state is its inline caches, and a
+cache entry is valid only for the frame and environment epoch it was filled for
+(see 33).
 
 ### 32. compile-time arithmetic is the reference's [semantic]
 
@@ -675,96 +693,103 @@ caches never hit. that fails quietly as lost speed, not as a wrong answer.
 all of which a mis-scoped local breaks loudly. `CARP_DEBUG_CT` reports hit and
 miss counts when the question is whether the caches work at all.
 
-### 34. a unit is a top-level form, or one form of the body of a module written with a name [implementation]
+### 34. a unit is a top-level form, or one form in the body of a `(defmodule Name ...)` [implementation]
 
-`Program` reads each input into units (`InputUnit`): a top-level form, or, for
-`(defmodule Name ...)`, an opening, one unit per form of the body and a
-closing, recursively. the expander keeps the modules open between units
-(`ExpandEnvironment.open`) and puts what a body form yields inside a
-`defmodule` of each open module, so declaration and resolution see top-level
-forms as before. the opening holds only `(defmodule Name)`, so an edit in the
-body leaves it, and the module's frame, as they were; the closing holds the
-whole module and binds its source (`__sexpr_`). a module made by a macro stays
-one unit. if the opening compared the whole module, every member edit would
-make the module's frame again, and every member that writes into it would
-have to be expanded again too.
+`Program` splits each input into units (`InputUnit`). a unit is a top-level
+form. a `(defmodule Name ...)` form is split, recursively, into an opening
+unit, one unit per form of its body, and a closing unit. the expander keeps the
+modules open between units (`ExpandEnvironment.open`) and wraps the expansion
+of a body form in a `defmodule` for each open module, so declaration and
+resolution see ordinary top-level forms. the opening unit contains only
+`(defmodule Name)`, so an edit in the body does not change it or the module's
+frame. the closing unit contains the whole module and binds its source
+(`__sexpr_`). a module generated by a macro stays one unit. if the opening unit
+contained the whole module, every edit to a member would create the module's
+frame again, and every member that writes into the frame would have to be
+expanded again as well.
 
 **enforced by.** `editing one member of a module changes that member only` and
 `a signature an edit leaves as it was stays the record it was` in
 `carp-program/test/editing.carp`; the reference suite, whose outputs and
 inferred types are the same with and without units.
 
-### 35. a record's spans are where its form was when the record was made [implementation]
+### 35. the spans in a record refer to the text as it was when the record was created [implementation]
 
-`FormRecord.anchor` is the byte its form started at when its records were
-made, and `Program.shifts` how far each form has moved since. every span a form
-record or a definition record holds is in that frame. what the program hands
-out is moved by the form's shift: diagnostics (`Program.placed-diagnostic`),
-`Program.provenance` and `record-provenance`, every query in `ProgramQuery`,
-and the session's reports. a global's place belongs to the form of the record
-with its id (`Program.owner-of`). instances keep their errors in the frame of
-the record they were made from, so `body-record` makes them with the record's
-own spans, and they are moved when read. a reader that uses a record's spans
-directly reports stale places once an edit above the form moves it.
+`FormRecord.anchor` is the byte offset at which the form started when its
+records were created, and `Program.shifts` holds how far each form has moved
+since. every span stored in a form record or a definition record refers to the
+text as it was then. everything the program returns is shifted by the form's
+shift: diagnostics (`Program.placed-diagnostic`), `Program.provenance` and
+`record-provenance`, every query in `ProgramQuery`, and the session's reports.
+the span of a global belongs to the form of the record with the global's id
+(`Program.owner-of`). an instance stores its errors with the same span base as
+the record it was specialized from, so `body-record` creates them with the
+record's own spans, and they are shifted when they are read. code that uses the
+spans of a record directly reports stale positions once an edit above the form
+moves it.
 
-what preparing the type declarations records has no record to belong to: where
-a constructor is written, and the error of a member type that does not
-resolve. `declare-forms!` therefore adds the type declarations of a form that
-has moved where they are now (`Resolve.add-declarations!`, `Surface.move!`),
-and preparing reads current places. only byte offsets are moved, as everywhere
-in a program; lines and columns come from the text.
+two things recorded while preparing the type declarations belong to no record:
+the span of a constructor, and the error for a member type that does not
+resolve. `declare-forms!` therefore adds the type declarations of a moved form
+with their current spans (`Resolve.add-declarations!`, `Surface.move!`), so
+that preparation works with current positions. only byte offsets are shifted,
+as everywhere in a program; lines and columns are computed from the text.
 
 **enforced by.** `a definition an edit above it moves reports where it is now`,
 `a name in a moved definition is found where it is now`, the module variant and
 `what is reported about a type is reported where an edit moves it` in
 `carp-program/test/editing.carp`.
 
-### 36. a unit done again from its journal read nothing that changed [implementation]
+### 36. a unit is replayed from its journal only if nothing it read has changed [implementation]
 
-`MacroExpand.expand-unit!` records what expanding a unit read and did
-(`ExpandJournal`): the names looked up and the cells read (`CtEnv.begin-reads!`,
-in `lookup-status`, `local-cell` and `shared-cell`), the macros, modules,
-metadata, project settings and typing forms read (`CtEnv.read-key!`, in
-`macro-by-name`, the two `module-frame`s, `meta-value`, `recorded-config` and
-`special-type`), the scope it was expanded in, and what it did to the store
-(`CtEnv.collect-effect!`) and to the append-only tables. `expand-program` does a
-later unit again from its journal (`replay!`) unless `stale?` finds that it read
-something a unit expanded anew, or a unit gone or out of order, changed.
-anything the compile-time language can read must go through one of those
-chokepoints; a read that does not is invisible, and a unit that made it is
-replayed with a stale answer. what has no key, such as an import or a prelude,
-writes `*`, which makes every later unit stale. an environment is kept before
-a unit where doing the units since the last one again would cost about as much
-as keeping it (`MacroExpand.weight`); one kept before an unchanged unit stays.
+`MacroExpand.expand-unit!` records the reads and changes of a unit's expansion
+in an `ExpandJournal`. the reads are the names looked up and the cells read
+(`CtEnv.begin-reads!`, in `lookup-status`, `local-cell` and `shared-cell`), the
+macros, modules, metadata, project settings and typing forms read
+(`CtEnv.read-key!`, in `macro-by-name`, the two `module-frame`s, `meta-value`,
+`recorded-config` and `special-type`), and the scope the unit was expanded in.
+the changes are those to the store (`CtEnv.collect-effect!`) and to the
+append-only tables. `expand-program` replays a later unit from its journal
+(`replay!`) unless `stale?` finds that the unit read something that was changed
+by a unit that was expanded again, removed or reordered. every read the
+compile-time language can make has to go through one of the functions above. a
+read that does not is not recorded, and a unit that made it is replayed with a
+stale result. a change that has no key, such as an import or a prelude, is
+recorded as a write of `*`, which makes every later unit stale. a snapshot of
+the environment is kept before a unit when expanding the units since the last
+snapshot again would cost about as much as keeping it (`MacroExpand.weight`). a
+snapshot taken before a unit that did not change remains valid and is kept.
 
 **enforced by.** `carp-expand/test/journal.carp`, `carp-ct-env/test` (effects
 and reads), and in `carp-program/test/editing.carp`: `an edit expands no later
 form that read nothing it changed`, and the macro, dynamic value and removal
 cases next to it.
 
-### 37. generated names are a supply [semantic]
+### 37. the gensym counter is not recorded as a read or a change [semantic]
 
-core's `gensym-with` reads and writes `*gensym-counter*`, so every macro that
-generates a name would depend on every one before it. the expander treats the
-counter as a supply, like ids: each unit starts from the highest value it has
-had in the process (`*expand-names-issued*`), and its reads and writes of it
-are left out of the journal. generated names never repeat in a process, and
-their numbers say nothing else: a batch compile numbers them the same each
-time, an edited program numbers them differently from a fresh one. only this
-counter is a supply; a counter a program defines itself follows its inputs in
-order.
+core's `gensym-with` reads and writes `*gensym-counter*`, so by the rules of 36
+every macro that generates a name would depend on every macro expanded before
+it. the expander therefore treats the counter like the id allocator: each unit
+starts from the highest value the counter has had in the process
+(`*expand-names-issued*`), and the unit's reads and writes of the counter are
+not recorded in its journal. generated names never repeat within a process, and
+their numbers carry no other meaning: a batch compile produces the same numbers
+every time, but an edited program gets different numbers than the same program
+built fresh. this applies only to `*gensym-counter*`. a counter that a program
+defines itself is ordinary state and follows the inputs in order.
 
 **enforced by.** `generated names differ only in their numbers` and `a
 compile-time counter follows the inputs in order` in the session oracle; the
 fixed point.
 
-### 38. a journal applies to an environment that comes from the one it was made in [implementation]
+### 38. a journal can only be replayed on an environment derived from the one it was recorded in [implementation]
 
-an effect names frames and cells by id, so it can be done only to a store that
-holds them. every expansion of a program starts from `Program.origin`, the
-environment made once in `Program.empty`, or from an environment kept after it;
-a fresh `MacroExpand.environment` has another root frame, and a journal done to
-it appends to frames it does not have.
+an effect refers to frames and cells by id, so it can only be applied to a
+store that contains them. every expansion of a program starts from
+`Program.origin`, the environment created once in `Program.empty`, or from a
+snapshot taken later. a fresh `MacroExpand.environment` has a different root
+frame, and replaying a journal on it would append to frames that it does not
+have.
 
 **enforced by.** `carp-expand/test/journal.carp`, which replays onto a
 snapshot taken before the units ran.
@@ -775,38 +800,38 @@ snapshot taken before the units ran.
 
 ### 39. a session's inputs are its program's inputs, in commit order [implementation]
 
-`CompilerSession.inputs` holds the committed inputs after the base. every commit
-builds the candidate list of inputs (`put-in-place` keeps a replaced input where
-it was), derives the program from it with `Program.with-inputs`, and adopts
-both only if the candidate adds no diagnostic (`commit!`). the name-keyed
-`upsert` and `remove` act on an input that holds one definition and refuse one
-with several. replacing in place matters: dropping an input and appending it
-would move it after the inputs that read it.
+`CompilerSession.inputs` holds the committed inputs after the base. every
+commit builds the candidate list of inputs (`put-in-place` keeps a replaced
+input at its position), derives the program for it with `Program.with-inputs`,
+and adopts both only if the candidate program has no new diagnostic
+(`commit!`). `upsert` and `remove`, which work by name, apply to an input that
+contains one definition and reject an input with several. replacing an input at
+its position matters: removing it and appending the new one would move it
+behind the inputs that depend on it.
 
 **enforced by.** `multi-definition-input-upsert-is-atomic?` in the session
 suite and `refused commits leave nothing` in the oracle.
 
-### 40. binding follows the latest definition of a name [semantic]
+### 40. a name refers to its latest definition [semantic]
 
-a program binds a name to its last declaration, whatever the kind of each: a
-later function or value replaces an earlier one (`add-function!`,
-`add-value!`, `drop-value!`, `drop-function!`), and a declaration of the
-program replaces a primitive builtin of the same name (`undeclared-primitives`).
-since a session's inputs are its program's inputs in order, a definition
-committed later rebinds every use of its name, in earlier inputs too, and
-removing it gives the uses back to the definition before.
+a program binds a name to its last declaration, regardless of kind: a later
+function or value replaces an earlier one (`add-function!`, `add-value!`,
+`drop-value!`, `drop-function!`), and a declaration in the program replaces a
+primitive builtin of the same name (`undeclared-primitives`). because a
+session's inputs are its program's inputs in order, a definition committed
+later rebinds every use of its name, including uses in earlier inputs, and
+removing it makes those uses refer to the previous definition again.
 
 **enforced by.** `a name defined by two inputs follows the inputs` and `a
 replaced use gives what its inputs give` in the oracle, and `a primitive
 builtin the program declares again is replaced` in the resolver suite.
 
-### 41. queries derive a program and drop it [implementation]
+### 41. queries derive a program and discard it [implementation]
 
-`infer-cell`, `emit-cell`, the `lower-cell` entries and `analysis` derive the
-session's program with the cell added and never store it; only `commit!`
-replaces the program a session holds. a query that stored its program, or
-adopted part of it, would let a later commit read a cell that was never
-committed.
+`infer-cell`, `emit-cell`, the `lower-cell` entry points and `analysis` derive
+the session's program with the cell added and never store it. only `commit!`
+replaces the program of a session. if a query stored its program, or kept part
+of it, a later commit could see a cell that was never committed.
 
 **enforced by.** `emit-cell-is-deterministic-and-non-mutating?` and
 `warm-cells-are-transactional-and-spanned?` in the session suite.
@@ -825,21 +850,22 @@ order and a comment enforce it.
 
 ### 43. the compiler prelude is an input of programs that load core [implementation]
 
-`boot-inputs` in `driver-load.carp` puts `ModuleLoader.compiler-prelude-text`,
-generic `prefix` and `suffix` built on core's `slice`, after the boot text,
-unless the program has no core. adding it to programs without core would break
-every compile without core, including most of the integration suite. the batch
-compiler and `Session.create` both start from `boot-inputs`.
-`ModuleLoader.with-compiler-prelude` adds the same forms to a module a test
-builds by hand.
+`boot-inputs` in `driver-load.carp` adds `ModuleLoader.compiler-prelude-text`
+(generic `prefix` and `suffix` built on core's `slice`) after the boot text,
+unless the program has no core. the prelude uses core, so adding it to a
+program without core would break that compile, and with it most of the
+integration suite. the batch compiler and `Session.create` both start from
+`boot-inputs`. `ModuleLoader.with-compiler-prelude` adds the same forms to a
+module that a test builds by hand.
 
 ### 44. core is read through its own loads [implementation]
 
-a program that loads core reads `Core.carp` and follows its `load` forms through
-the loader callback (`load-target`, `resolve-load-target`), so the files core
-consists of, and their order, are the ones `Core.carp` names. nothing in the
-compiler lists them. `carp-backend/test/execute-core.carp` keeps a list of its
-own, to run core's files one at a time, and follows a change to them by hand.
+a program that loads core reads `Core.carp` and follows its `load` forms
+through the loader callback (`load-target`, `resolve-load-target`), so the set
+of core files and their order come from `Core.carp` alone. the compiler has no
+list of them. `carp-backend/test/execute-core.carp` has a list of its own, in
+order to run core's files one at a time, and has to be updated by hand when
+core's files change.
 
 ---
 
@@ -860,9 +886,10 @@ a compiler built through the reference and in one built by itself. use
 
 ### 46. a `sig` before its definition can make the reference reject sound code [accident, about the reference compiler]
 
-with a `sig` placed before its `defn`, the reference's ownership check can tie
-a borrow to a value its own scope ends and reject code that is sound. the same
-function without the `sig`, or with the `sig` after the `defn`, compiles:
+when a `sig` is placed before its `defn`, the reference's ownership check can
+treat a borrow as depending on a value whose scope ends earlier, and reject
+sound code. the same function without the `sig`, or with the `sig` after the
+`defn`, compiles:
 
 ```clojure
 (deftype P [value (Maybe (Box Int))])
@@ -884,16 +911,17 @@ function without the `sig`, or with the `sig` after the `defn`, compiles:
 ```
 
 the reference reports that "the reference `(Box.peek left)` is no longer
-valid". in `bootstrap.carp`'s load graph, declare a function used before its
-definition with `private` and `hidden` where it can be, and keep `sig` for the
-functions that need their type stated. the reference build in CI is the gate.
+valid". in `bootstrap.carp`'s load graph, declare a function that is used
+before its definition with `private` and `hidden` where possible, and use `sig`
+only for functions whose type has to be stated. the reference build in CI is
+the gate.
 
-### 47. the reference can tie a loop's borrow to a value made inside the loop [accident, about the reference compiler]
+### 47. the reference can make a loop's borrow depend on a value created inside the loop [accident, about the reference compiler]
 
-when the body of a loop over a collection makes a value and fills it, by
-reference, from references into that collection, the reference's ownership
-check can take the collection's borrow to depend on the new value, and reject
-the next turn of the loop:
+when the body of a loop over a collection creates a value and fills it, by
+reference, from references into the collection, the reference's ownership check
+can conclude that the borrow of the collection depends on the new value, and
+reject the next iteration of the loop:
 
 ```clojure
 (defn count-all []
@@ -912,5 +940,5 @@ the next turn of the loop:
 the reference reports that "the reference `(ref records)` is no longer valid
 because the value it depends on (`spans`) has been moved or deleted". this
 compiler accepts it. in `bootstrap.carp`'s load graph, fill the value in a
-function of its own that returns it, as `ProgramQuery.node-spans` does. the
+separate function that returns it, as `ProgramQuery.node-spans` does. the
 reference build in CI is the gate.

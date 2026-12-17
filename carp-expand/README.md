@@ -7,9 +7,10 @@ and are then recursively expanded. macro definitions are omitted from the
 resulting `SurfaceModule`.
 
 a macro's body is lowered and compiled when the macro is defined, and
-`ExpandMacro` holds that code; a call runs it rather than walking the body. forms that exist only at expansion time — an expansion to evaluate,
-a top-level compile-time call — go through `CtEval.eval-node`, which compiles
-them the same way.
+`ExpandMacro` holds that code; a call runs it rather than walking the body.
+forms that exist only at expansion time — an expansion to evaluate, a top-level
+compile-time call — go through `CtEval.eval-node`, which compiles them the same
+way.
 
 macros are fixed-arity or rest-parameter and unhygienic, alongside top-level
 and module-scoped `(defndynamic ...)` and `(defdynamic ...)` compile-time
@@ -18,16 +19,19 @@ source order and are omitted from the resulting `SurfaceModule`, just like
 macro definitions. reopened modules share one compile-time frame, and
 `(use Module)` imports that frame without copying its values.
 
-a program expands its inputs a unit at a time with `MacroExpand.expand-unit!`:
-a top-level form, or the opening of a module written with a name, each form of
-its body, and its closing, with the module kept open in between. the unit's
-`ExpandJournal` holds what it read (the names it looked up, the cells it read,
-the macros, modules, metadata and settings it consulted) and what it did to the
-compile-time environment. `MacroExpand.replay!` does that again in a later
-expansion, and `MacroExpand.stale?` says when a unit read something that
-changed and has to be expanded instead. core's `*gensym-counter*` is a supply:
-each unit starts from the highest value it has had in the process, so no name
-is generated twice and no unit depends on how many names another generated.
+a program expands its inputs one unit at a time with
+`MacroExpand.expand-unit!`. a unit is a top-level form. a `(defmodule Name
+...)` form is several units: the opening of the module, each form of its body,
+and its closing, and the module stays open between them. expanding a unit
+produces an `ExpandJournal`, which records the unit's reads (the names it
+looked up, the cells it read, the macros, modules, metadata and settings it
+used) and its changes to the compile-time environment. `MacroExpand.replay!`
+applies those changes in a later expansion without expanding the unit, and
+`MacroExpand.stale?` reports whether something the unit read has changed, in
+which case it has to be expanded again. core's `*gensym-counter*` is handled
+separately: each unit starts from the highest value the counter has had in the
+process, so no name is generated twice and no unit depends on how many names
+another unit generated.
 
 prelude modules are driver policy:
 

@@ -78,15 +78,14 @@ the ownership plan and the generated code of what you entered. its
 repl's commands and keys.
 
 `metacarp lsp` runs a language server on stdin and stdout, for editors that
-speak the protocol. it checks each open file as the program it belongs to,
-with core, through every phase, and publishes what each phase finds: reading,
-expansion, resolution, type and ownership errors. it answers hover with what
-the name under the cursor is, its type and its documentation, and completion
-with the names that can be written there. it finds where a name is defined and
-every place it is written, renames a name the project defines, lists the
-definitions of a file, and shows the type of the function whose call is being
-written. its [readme](carp-lsp/README.md) says which program a file is checked
-as and what the server leaves out.
+support the language server protocol. it checks each open file as part of the
+program it belongs to, including core, and publishes the errors of every
+phase: reading, expansion, resolution, type inference and ownership. it
+supports hover (the kind, type and documentation of the name under the
+cursor), completion, go to definition, find references, rename for names the
+project defines, document symbols and signature help. its
+[readme](carp-lsp/README.md) explains how the server chooses the program for a
+file and lists the limitations.
 
 ## as a library
 
@@ -102,12 +101,13 @@ change. `gt.carp` is what a glamorous toolkit session loads.
   expect to fail also fail here, with different text.
 - returning a reference to a by-value parameter is an error. the reference
   accepts it, and the caller reads freed memory.
-- giving away the value of a global is an error, because a global keeps its
-  value: copy it with `@`. the reference accepts some of these, such as two
-  `match`es on the same global, and the program aborts when it runs.
-- a type that names nothing declared is an error where it is written. the
-  reference reports it in the members of a type and leaves it to the c
-  compiler elsewhere.
+- moving a value out of a global is an error, because the global must still
+  hold a value afterwards: copy it with `@`. the reference accepts some such
+  programs, for example two `match`es on the same global, and they abort at
+  run time.
+- a type name that is not declared is an error at the place it is used. the
+  reference reports this only in the members of a type; elsewhere the error
+  comes from the c compiler.
 - there is no cross-compilation, except to wasm32-wasi with `--emit wasm`.
   `host-arch` and `host-os` are those of the machine the compiler was built on.
 - `Project.config` takes every key the reference takes, and acts on
