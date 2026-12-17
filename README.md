@@ -54,6 +54,15 @@ native executable under `-b` and `-x`:
 ./out/metacarp --emit llvm -x examples/squares.carp
 ```
 
+`--emit wasm` builds a wasm32-wasi module instead. metacarp generates the same
+c, and clang compiles it for wasi. `-x` runs the module with a wasi runner, and
+[usage](docs/usage.md#wasm) lists what clang needs for it:
+
+```sh
+./out/metacarp --emit wasm -x examples/squares.carp
+# sum of squares of the even numbers in 1..10 = 220
+```
+
 without arguments, metacarp opens the repl:
 
 ```sh
@@ -99,8 +108,8 @@ change. `gt.carp` is what a glamorous toolkit session loads.
 - a type that names nothing declared is an error where it is written. the
   reference reports it in the members of a type and leaves it to the c
   compiler elsewhere.
-- there is no cross-compilation. `host-arch` and `host-os` are those of the
-  machine the compiler was built on.
+- there is no cross-compilation, except to wasm32-wasi with `--emit wasm`.
+  `host-arch` and `host-os` are those of the machine the compiler was built on.
 - `Project.config` takes every key the reference takes, and acts on
   [some of them](docs/usage.md#project-configuration).
 
