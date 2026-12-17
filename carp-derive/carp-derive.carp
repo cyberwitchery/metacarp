@@ -67,29 +67,6 @@ keeps expression ids.")
       (CoreInstantiation.type-with core-type subst &subst-lookup)
       (MonoType.Variable 0)))
 
-  (private build-subst)
-  (hidden build-subst)
-  (doc build-subst "returns the type variable bindings that make `result-type`,
-a constructor's result, equal to the concrete `instance`.")
-  (defn build-subst [result-type instance]
-    (let-do [subst (the (Array (Pair String MonoType)) [])]
-      (match-ref result-type
-        (CoreType.Named _ rargs)
-          (match-ref instance
-            (MonoType.Named _ margs)
-              (for [i 0 (Int.min (Array.length rargs) (Array.length margs))]
-                (match-ref (Box.peek (Array.unsafe-nth rargs i))
-                  (CoreType.Variable v)
-                    (set! subst
-                          (Array.push-back subst
-                                           (Pair.init (String.copy v)
-                                                      (MonoType.copy (Box.peek (Array.unsafe-nth margs
-                                                                                                 i))))))
-                  _ ()))
-            _ ())
-        _ ())
-      subst))
-
   (private managed-mono?)
   (hidden managed-mono?)
   (private managed-instance?)
@@ -145,7 +122,7 @@ all their instances, and generic instances with a managed field.")
               (match-ref (Box.peek (CoreConstructorDeclaration.result c))
                 (CoreType.Named rname _)
                   (when (String.= rname name)
-                    (let-do [subst (build-subst
+                    (let-do [subst (PatternTyping.instance-bindings
                                (Box.peek (CoreConstructorDeclaration.result c))
                                mono)
                              fields (CoreConstructorDeclaration.arguments c)]
@@ -373,6 +350,69 @@ unmanaged types with one constructor and no fields that are not records.")
       (Maybe.Just candidate) (String.= &candidate key)
       (Maybe.Nothing) false))
 
+  (private function-named?)
+  (hidden function-named?)
+  (defn function-named? [functions name]
+    (let-do [found false
+             n (Array.length functions)]
+      (for [i 0 n]
+        (when (String.=
+            (CoreRef.name
+              (CoreFunction.reference (Array.unsafe-nth functions i)))
+            name)
+          (set! found true)))
+      found))
+
+  (private generic-delete-keys)
+  (hidden generic-delete-keys)
+  (doc generic-delete-keys "returns the base keys of the generic types that get
+a derived deleter: those without a `<type>.delete` and without a deleter
+declared for all their instances, in `owned`.")
+  (defn generic-delete-keys [core owned]
+    (let-do [result (the (Array String) [])
+             constructors (CoreModule.constructors core)]
+      (for [i 0 (Array.length constructors)]
+        (let [declared (Box.peek
+                (CoreConstructorDeclaration.result (Array.unsafe-nth constructors
+                                                                     i)))]
+          (match-ref declared
+            (CoreType.Named name arguments)
+              (when (Int.> (Array.length arguments) 0)
+                (match (core-base-type-key declared)
+                  (Maybe.Just key)
+                    (unless (or (contains-key? &result &key)
+                                (or
+                                  (contains-key? owned
+                                                 &(core-generic-key name
+                                                                    (Array.length arguments)))
+                                  (function-named? (CoreModule.functions core)
+                                                   &(String.concat &[(String.copy name)
+                                                                     @".delete"]))))
+                      (set! result (Array.push-back result key)))
+                  (Maybe.Nothing) ()))
+            _ ())))
+      result))
+
+  (private generic-delete-branch)
+  (hidden generic-delete-branch)
+  (doc generic-delete-branch "returns a match branch of the `delete` of a
+generic type: it takes `constructor` apart and binds no field. Which fields own
+memory depends on the instance, so ownership planning deletes them in each
+specialization.")
+  (defn generic-delete-branch [constructor]
+    (let-do [patterns (the (Array (Box CorePattern)) [])]
+      (for [i
+            0
+            (Array.length (CoreConstructorDeclaration.arguments constructor))]
+        (set! patterns
+              (Array.push-back patterns (Box.init (CorePattern.Ignore)))))
+      (CoreMatchBranch.init
+        (CorePattern.Constructor
+          (CoreRef.copy (CoreConstructorDeclaration.reference constructor))
+          patterns)
+        []
+        (Box.init (CoreExpr.UnitLit -1)))))
+
   (private delete-branch)
   (hidden delete-branch)
   (defn delete-branch [constructor managed delete-ref cell]
@@ -415,8 +455,11 @@ unmanaged types with one constructor and no fields that are not records.")
             (CoreExpr.Do -1 body-exprs))))))
 
   (doc deletes "returns `core` with a derived `delete` for every concrete type
-that owns memory through its fields and has no deleter of its own. Each matches
-over the constructors and deletes every managed field.")
+that owns memory through its fields and has no deleter of its own, and one for
+every generic type without one. The first kind matches over the constructors and
+deletes every managed field. The second kind has no signature and deletes what
+the instance it is specialized for owns, so an instance needs no deleter of its
+own.")
   (defn deletes [context core]
     (let-do [targets (derive-target-keys core)
              facts (OwnershipClassify.facts-from-module core)
@@ -471,6 +514,36 @@ over the constructors and deletes every managed field.")
                                                             (CoreType.Named (String.copy &type-name)
                                                                             []))]
                                                          (Box.init (CoreType.Unit)))))))))
+      (let [generic (generic-delete-keys core (OwnershipTypeFacts.owned &facts))]
+        (for [t 0 (Array.length &generic)]
+          (let-do [tkey (Array.unsafe-nth &generic t)
+                   fn-ref (CoreRef.init (next-id! &cell)
+                                        (String.concat
+                                          &[(deftype-name constructors tkey)
+                                            @".delete"])
+                                        true)
+                   param-ref (CoreRef.init (next-id! &cell) @"x" false)
+                   branches (the (Array CoreMatchBranch) [])]
+            (for [ci 0 (Array.length constructors)]
+              (let [c (Array.unsafe-nth constructors ci)]
+                (when (constructor-of? c tkey)
+                  (set! branches
+                        (Array.push-back branches (generic-delete-branch c))))))
+            (set! new-functions
+                  (Array.push-back new-functions
+                                   (CoreFunction.init (CoreRef.copy &fn-ref)
+                                                      [(CoreRef.copy &param-ref)]
+                                                      (Box.init
+                                                        (CoreExpr.Match -1
+                                                                        false
+                                                                        (Box.init
+                                                                          (CoreExpr.Reference -1
+                                                                                              (CoreRef.copy &param-ref)))
+                                                                        branches)))))
+            (set! new-impls
+                  (Array.push-back new-impls
+                                   (CoreImplementation.init (CoreRef.copy &delete-ref)
+                                                            (CoreRef.copy &fn-ref)))))))
       (finish-indexing context
                        (CoreModule.init new-functions
                                         @(CoreModule.values core)
@@ -722,8 +795,8 @@ String Int))`. Function types are not searched.")
     (match-ref type
       (MonoType.Named _ arguments)
         (do
-          ;; only what owns memory: a deleter demanded for an instance that
-          ;; owns nothing — `(Pair Bool Double)` — has none to dispatch to
+          ;; only what owns memory: an instance that owns nothing —
+          ;; `(Pair Bool Double)` — needs no copier of its own
           (when (and
               (managed-mono? type constructors base-managed)
               (and (generic-instance? type) (not (instance-listed? acc type))))
@@ -738,114 +811,32 @@ String Int))`. Function types are not searched.")
         (queue-instances! (Box.peek inner) constructors base-managed acc)
       _ ()))
 
-  (private generic-branch)
-  (hidden generic-branch)
-  (defn generic-branch [constructor
-                        inst
-                        constructors
-                        base-managed
-                        delete-ref
-                        cell
-                        new-insts]
-    (let-do [subst (build-subst
-               (Box.peek (CoreConstructorDeclaration.result constructor))
-               inst)
-             fields (CoreConstructorDeclaration.arguments constructor)
-             nf (Array.length fields)
-             patterns (the (Array (Box CorePattern)) [])
-             bindings (the (Array CoreRef) [])
-             body-exprs (the (Array (Box CoreExpr)) [])]
-      (for [fi 0 nf]
-        (let [field-mono (core->mono (Box.peek (Array.unsafe-nth fields fi))
-                                     &subst)]
-          ;; unmanaged fields have nothing to delete: an `Ignore` slot instead
-          ;; of an unused binding keeps the emitted C warning-free.
-          (if (managed-mono? &field-mono constructors base-managed)
-            (let-do [fref (CoreRef.init (next-id! cell)
-                                        (String.concat &[@"field" (Int.str fi)])
-                                        false)]
-              (set! patterns
-                    (Array.push-back patterns
-                                     (Box.init (CorePattern.Bind (CoreRef.copy &fref)))))
-              (set! bindings (Array.push-back bindings (CoreRef.copy &fref)))
-              (set! body-exprs
-                    (Array.push-back body-exprs
-                                     (Box.init
-                                       (CoreExpr.Call -1
-                                                      (Box.init
-                                                        (CoreExpr.Reference -1
-                                                                            (CoreRef.copy delete-ref)))
-                                                      [(Box.init
-                                                         (CoreExpr.Reference -1
-                                                                             (CoreRef.copy &fref)))]))))
-              (queue-instances! &field-mono constructors base-managed new-insts))
-            (set! patterns
-                  (Array.push-back patterns (Box.init (CorePattern.Ignore)))))))
-      (CoreMatchBranch.init
-        (CorePattern.Constructor
-          (CoreRef.copy (CoreConstructorDeclaration.reference constructor))
-          patterns)
-        bindings
-        (Box.init
-          (if (Int.= 0 (Array.length &body-exprs))
-            (CoreExpr.UnitLit -1)
-            (CoreExpr.Do -1 body-exprs))))))
-
-  (private instance-deleter!)
-  (hidden instance-deleter!)
-  (doc instance-deleter! "adds the deleter of the managed generic instance
-`inst`, with its implementation and signature, and returns the generic instances
-its managed fields hold.")
-  (defn instance-deleter! [inst
-                           constructors
-                           base-managed
-                           delete-ref
-                           cell
-                           functions
-                           impls
-                           sigs]
-    (match-ref inst
-      (MonoType.Named base-name _)
-        (let-do [fn-ref (CoreRef.init (next-id! cell)
-                                      (String.concat &[(String.copy base-name)
-                                                       @".delete"])
-                                      true)
-                 param-ref (CoreRef.init (next-id! cell) @"x" false)
-                 branches (the (Array CoreMatchBranch) [])
-                 new-insts (the (Array MonoType) [])
-                 cn (Array.length constructors)]
-          (for [ci 0 cn]
-            (let [c (Array.unsafe-nth constructors ci)]
-              (when (constructor-base-is? c base-name)
-                (set! branches
-                      (Array.push-back branches
-                                       (generic-branch c
-                                                       inst
-                                                       constructors
-                                                       base-managed
-                                                       delete-ref
-                                                       cell
-                                                       &new-insts))))))
-          (Array.push-back! functions
-                            (CoreFunction.init (CoreRef.copy &fn-ref)
-                                               [(CoreRef.copy &param-ref)]
-                                               (Box.init
-                                                 (CoreExpr.Match -1
-                                                                 false
-                                                                 (Box.init
-                                                                   (CoreExpr.Reference -1
-                                                                                       (CoreRef.copy &param-ref)))
-                                                                 branches))))
-          (Array.push-back! impls
-                            (CoreImplementation.init (CoreRef.copy delete-ref)
-                                                     (CoreRef.copy &fn-ref)))
-          (Array.push-back! sigs
-                            (CoreSignature.init (CoreRef.copy &fn-ref)
-                                                (Box.init
-                                                  (CoreType.Function [(Box.init (mono->core inst))]
-                                                                     (Box.init (CoreType.Unit))))))
-          new-insts)
-      _ (the (Array MonoType) [])))
+  (private field-instances)
+  (hidden field-instances)
+  (doc field-instances "returns the managed generic instances that the managed
+fields of the generic instance `inst` hold, nested ones included.")
+  (defn field-instances [inst constructors base-managed]
+    (let-do [result (the (Array MonoType) [])]
+      (match-ref inst
+        (MonoType.Named base-name _)
+          (for [i 0 (Array.length constructors)]
+            (let [constructor (Array.unsafe-nth constructors i)]
+              (when (constructor-base-is? constructor base-name)
+                (let [subst (PatternTyping.instance-bindings
+                        (Box.peek
+                          (CoreConstructorDeclaration.result constructor))
+                        inst)
+                      fields (CoreConstructorDeclaration.arguments constructor)]
+                  (for [j 0 (Array.length fields)]
+                    (let [field (core->mono (Box.peek (Array.unsafe-nth fields j))
+                                            &subst)]
+                      (when (managed-mono? &field constructors base-managed)
+                        (queue-instances! &field
+                                          constructors
+                                          base-managed
+                                          &result))))))))
+        _ ())
+      result))
 
   (private generic-copy-branch)
   (hidden generic-copy-branch)
@@ -860,7 +851,7 @@ and blitting the rest. Managed generic fields are added to the worklist.")
                              deref-ref
                              cell
                              new-insts]
-    (let-do [subst (build-subst
+    (let-do [subst (PatternTyping.instance-bindings
                (Box.peek (CoreConstructorDeclaration.result constructor))
                inst)
              fields (CoreConstructorDeclaration.arguments constructor)
@@ -930,19 +921,6 @@ and blitting the rest. Managed generic fields are added to the worklist.")
                                  (CoreRef.name (CoreBuiltin.reference builtin)))
             (Array.push-back! &result (CoreBuiltin.copy builtin)))))
       result))
-
-  (private function-named?)
-  (hidden function-named?)
-  (defn function-named? [functions name]
-    (let-do [found false
-             n (Array.length functions)]
-      (for [i 0 n]
-        (when (String.=
-            (CoreRef.name
-              (CoreFunction.reference (Array.unsafe-nth functions i)))
-            name)
-          (set! found true)))
-      found))
 
   (private implementation-exists?)
   (hidden implementation-exists?)
@@ -1090,7 +1068,7 @@ added to the worklist.")
                              ref-ref
                              concat-ref
                              new-insts]
-    (let-do [subst (build-subst
+    (let-do [subst (PatternTyping.instance-bindings
                (Box.peek (CoreConstructorDeclaration.result constructor))
                inst)
              fields (CoreConstructorDeclaration.arguments constructor)
@@ -1379,35 +1357,15 @@ Types with a `str` of their own keep it. Without `String.concat`, it returns
   (hidden worklist-generate)
   (private polymorphic-core-type?)
   (hidden polymorphic-core-type?)
-  (private generic-delete-declared?)
-  (hidden generic-delete-declared?)
-  (doc generic-delete-declared? "checks whether `sigs` declare a
-`<base-name>.delete` for every instance of the type, such as Core's for `Box`.
-That deleter specializes for every instance, so no per-instance one is derived.")
-  (defn generic-delete-declared? [sigs constructors base-name]
-    (let-do [found false
-             name (String.concat &[(String.copy base-name) @".delete"])
-             indirect (CoreIR.indirection-nominal? constructors base-name)
-             n (Array.length sigs)]
-      (for [i 0 n]
-        (let [candidate (Array.unsafe-nth sigs i)]
-          (when (and indirect
-                     (and
-                       (String.=
-                         (CoreRef.name (CoreSignature.reference candidate))
-                         &name)
-                       (polymorphic-core-type?
-                         (Box.peek (CoreSignature.signature candidate)))))
-            (set! found true))))
-      found))
-
+  (doc worklist-generate "returns `core` with a `copy` for each generic instance
+in `worklist` and each one their fields hold, unless the module has a `copy`
+for all instances of the type.")
   (defn worklist-generate [context core worklist base-managed]
     (let-do [functions (Array.copy (CoreModule.functions core))
              impls (Array.copy (CoreModule.implementations core))
              sigs (Array.copy (CoreModule.signatures core))
              constructors (CoreModule.constructors core)
              builtins (CoreModule.builtins core)
-             delete-ref (PrimitiveRegistry.delete-reference)
              copy-ref (PrimitiveRegistry.reference 0 "copy")
              deref-ref (PrimitiveRegistry.reference 6 "deref")
              cell (the (Array Int)
@@ -1426,21 +1384,7 @@ That deleter specializes for every instance, so no per-instance one is derived."
                                (constructors-declared? constructors base-name)
                              _ false)))
             (set! done (Array.push-back done key))
-            (let-do [base-name (match-ref inst
-                       (MonoType.Named name _) (String.copy name)
-                       _ (String.copy ""))
-                     new-insts (if (generic-delete-declared? &sigs
-                                                             constructors
-                                                             &base-name)
-                       (the (Array MonoType) [])
-                       (instance-deleter! inst
-                                          constructors
-                                          &base-managed
-                                          &delete-ref
-                                          &cell
-                                          &functions
-                                          &impls
-                                          &sigs))
+            (let-do [new-insts (field-instances inst constructors &base-managed)
                      copy-name (match-ref inst
                        (MonoType.Named base-name _)
                          (String.concat &[(String.copy base-name) @".copy"])
@@ -1505,8 +1449,8 @@ the result and the inference base to `finish`. If inference fails, `finish` gets
       (Result.Error _)
         (~finish core (the (Maybe InferenceBase) (Maybe.Nothing)))))
 
-  (doc close-generics "returns `core` with a `copy`, `delete`, `str` and `prn`
-for every concrete managed generic instance the program uses, and the inference
+  (doc close-generics "returns `core` with a `copy`, `str` and `prn` for every
+concrete managed generic instance the program uses, and the inference
 base, as a pair. It infers `core` to find the instances. The derived functions
 take over builtin declarations under their ids, so `Infer.module-from-base` can
 infer the result from the base. If inference fails, it returns `core` unchanged

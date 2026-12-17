@@ -18,9 +18,12 @@ an instance is emitted. builtins are leaf instances; functions continue to
 contribute body dependencies.
 
 `Specialize.prepare` builds an invocation-owned `SpecializeContext` for one
-unchanged core/inference input. it owns the scheme index, owner and call buckets, interface implementation buckets, and a
-snapshot of native naming policy. the driver reuses this context for named
-roots, specialization/ownership closure rounds, and echo demands.
+unchanged core/inference input. it owns the scheme index, owner and call buckets, interface implementation buckets, the
+ownership facts of the module, and a snapshot of native naming policy. the
+driver reuses this context for named roots, specialization/ownership closure
+rounds, and echo demands, and ownership planning reads the same facts. the
+array templates ask the facts whether an element type owns memory before they
+depend on its deleter.
 
 `SpecializationDemands` retains deduplicated copier and deleter requests across
 ownership-closure rounds. `Specialize.module-with-demands` borrows these streams
