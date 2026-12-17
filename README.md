@@ -54,20 +54,14 @@ native executable under `-b` and `-x`:
 ./out/metacarp --emit llvm -x examples/squares.carp
 ```
 
-`--emit wasm` builds a wasm32-wasi module with the C backend. The compiler
-still generates C. clang then compiles that C to wasm. `-x` runs the module
-with a WASI runner from `CARP_WASM_RUNNER` or one found in `PATH` (`wasmtime`,
-`wasmer`, `wasmedge`, `wasm3`):
+`--emit wasm` builds a wasm32-wasi module instead. metacarp generates the same
+c, and clang compiles it for wasi. `-x` runs the module with a wasi runner, and
+[usage](docs/usage.md#wasm) lists what clang needs for it:
 
 ```sh
-./out/metacarp --emit wasm -b -o squares.wasm examples/squares.carp
 ./out/metacarp --emit wasm -x examples/squares.carp
+# sum of squares of the even numbers in 1..10 = 220
 ```
-
-Programs built with `--no-core` do not need core changes. Full-Core wasm needs
-the target predicates in `core/Platform.carp`: `wasi-target?`, `wasm-target?`,
-`wasm-only`, `wasi-only`, and `posix-target?` must be false for WASI. This
-needs a matching change in the reference `carp-lang/Carp` core.
 
 without arguments, metacarp opens the repl:
 
@@ -97,9 +91,8 @@ change. `gt.carp` is what a glamorous toolkit session loads.
   expect to fail also fail here, with different text.
 - returning a reference to a by-value parameter is an error. the reference
   accepts it, and the caller reads freed memory.
-- there is no generic cross-compilation. `host-arch` and `host-os` are the
-  machine the compiler runs on. `--emit wasm` is the exception: it sets the
-  compile-time target to wasm32-wasi.
+- there is no cross-compilation, except to wasm32-wasi with `--emit wasm`.
+  `host-arch` and `host-os` are those of the machine the compiler was built on.
 - `Project.config` takes every key the reference takes, and acts on
   [some of them](docs/usage.md#project-configuration).
 
