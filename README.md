@@ -82,8 +82,9 @@ support the language server protocol. it checks each open file as part of the
 program it belongs to, including core, and publishes the errors of every
 phase: reading, expansion, resolution, type inference and ownership. it
 supports hover (the kind, type and documentation of the name under the
-cursor), completion, go to definition, find references, rename for names the
-project defines, document symbols and signature help. its
+cursor), completion, go to definition, find references and rename for names the
+project defines, including types, modules and macros, document symbols and
+signature help. its
 [readme](carp-lsp/README.md) explains how the server chooses the program for a
 file and lists the limitations.
 

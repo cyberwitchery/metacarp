@@ -539,8 +539,11 @@ either diverges.
 ### 25. resolution's per-definition records are reset for each definition, and its tables for each collection [implementation]
 
 `Resolve.begin-definition!` clears the per-definition records: the lookups,
-scopes, uses and type regions, which the program stores on the definition's
-record right after resolving it. `Resolve.declare` resets the state for the
+scopes, uses, mentions, type names and type regions, which the program stores
+on the definition's record right after resolving it. `collect-constructors`
+clears the records it makes for the whole program: the types that type
+declarations name, the declared types, and the field, case or type name that
+each derived function comes from. `Resolve.declare` resets the state for the
 declarations of one form (`*private-names*`, `*definition-names*`,
 `*type-decl-stamp*`, `*type-decl-events*`), and `finish-declarations!` sets the
 program-wide tables that resolution reads. `module-inner`, used by the entry

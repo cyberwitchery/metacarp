@@ -92,22 +92,42 @@ greeting : (Fn [(Ref String)] String)
 returns a greeting for `name`.
 ````
 
-a local shows its type (`moved : String`), a type shows as `type` and the head
-of a macro call as `macro`. hover also works in a program with type errors: a
-function keeps its inferred type while another function fails to check.
+a local shows its type (`moved : String`), a type shows as `type` and a module
+as `module`. a macro or a dynamic function shows its qualified name and what it
+is, such as `Tools.bump : macro`. hover also works in a program with type
+errors: a function keeps its inferred type while another function fails to
+check.
 
 completion lists the names that are valid at the cursor: locals in scope, the
 globals and macros of the program, the members of a module after its dot, and
-type names in a type.
+type names in a type. the documentation of an item is sent when the editor asks
+for that item, so the list does not carry the documentation of every name.
 
-go to definition, find references and document highlights work for locals and
-globals, in every program that contains the definition. the references of a
-global include the declaration forms that mention it: `doc`, `sig`, `private`,
-`hidden` and `implements`. rename changes all of these places if the name is
-defined in the project, and is refused for a name that core or a dependency
-defines. names in macro-generated code have no position in the source, so
-inside a call to a macro such as `for` or `defn-` these features cover only
-the names that appear in the text of the call.
+go to definition, find references, document highlights and rename work for
+locals, globals, types, modules, macros and dynamic functions, in every program
+that contains the definition. each part of a qualified name is a name of its
+own: in `Point.x` the cursor on `Point` is on the type, and the cursor on `x` is
+on the function. the references of a global include the declaration forms that
+mention it: `doc`, `sig`, `private`, `hidden` and `implements`. the references
+of a type or a module include the types it is written in, the `defmodule`,
+`use` and `with` forms that name it, and that part of every qualified name. a
+type and the module of the same name are one name.
+
+a function that a type declaration derives is defined where the declaration
+names it. the functions of a field, such as `Point.x`, `Point.set-x` and
+`Point.update-x`, are defined at the field. the constructor of a case is
+defined at the case. `init`, `copy` and `str` are defined at the name of the
+type.
+
+rename changes every place a name is written if the name is defined in the
+project, and is refused for a name that core or a dependency defines. the
+functions of a field take their names from the field, so renaming one of them
+renames the field and the others with it. `init`, `copy` and `str` cannot be
+renamed.
+
+names in macro-generated code have no position in the source, so inside a call
+to a macro such as `for` or `defn-` these features cover only the names that
+appear in the text of the call.
 
 document symbols list the definitions of a file with their module-qualified
 names. signature help shows the type of the function being called and the
@@ -115,10 +135,10 @@ argument the cursor is in.
 
 ## limitations
 
-go to definition, find references and rename do not work for types, macros and
-the functions derived from a type, such as `Point.x` and `Point.init`.
-completion items have no documentation. the server uses full document sync, so
-the editor sends the whole text of a file on every change. there is no
+hover and navigation do not cover the parameters and locals of a macro or a
+dynamic function, or the names in quoted code, such as `'Int.inc` in the body
+of a macro. the server uses full document sync, so the editor sends the whole
+text of a file on every change. there is no
 formatting (use `carp-fmt`), no code actions and no semantic tokens. positions
 are in utf-16 code units.
 
