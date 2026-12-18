@@ -10,6 +10,33 @@ reference compiler passes when run through it. it is not a drop-in replacement
 for the reference, and the [differences](#differences-from-the-reference) are
 listed below.
 
+## install
+
+the [releases](https://github.com/cyberwitchery/metacarp/releases) page has two
+archives each for linux x86-64 and macos arm64, a full install and a partial
+one. both need `clang`.
+
+`metacarp-<version>-<os>-<arch>.tar.gz` is the full install. its `bin/metacarp`
+has both backends, the repl and the language server. it links the `libLLVM` it
+was built against and uses the `clang` of that llvm, so it only runs where that
+llvm and libedit are installed. the `PROVENANCE` file in the archive names the
+llvm version. on macos that llvm is homebrew's `llvm`, and on linux it is the
+llvm and clang packages of that version from apt.llvm.org, with
+`/usr/lib/llvm-<major>/bin` on the path.
+
+`carp-compiler-<version>-<os>-<arch>.tar.gz` is the partial install. its
+`bin/carp-compiler` has the c backend only, so it runs without llvm.
+
+each archive brings the core it was built against. you pass it with `-c`
+(`--core` for the repl and the language server), or you set `CARP_DIR` to the
+unpacked directory:
+
+```sh
+tar xzf metacarp-<version>-darwin-aarch64.tar.gz
+cd metacarp-<version>-darwin-aarch64
+./bin/metacarp -x -c core hello.carp
+```
+
 ## build
 
 you need the reference carp compiler, `clang`, llvm 21 or later with its
