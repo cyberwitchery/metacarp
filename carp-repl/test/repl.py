@@ -456,6 +456,7 @@ class ReplTests(unittest.TestCase):
             terminal.send(b"\x03")
             terminal.next_prompt()
 
+    def test_type_annotations_do_not_query_the_value_namespace(self):
         with Terminal() as terminal:
             terminal.send(b"(let [a 42] (the a a))\x01")
             terminal.send(b"\x06" * len("(let [a 42] (the a"))
