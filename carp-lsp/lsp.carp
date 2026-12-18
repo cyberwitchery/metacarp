@@ -306,6 +306,14 @@ if the program belongs to a single file (see `LspServer.check!`).")
                      root String
                      program Program])
 
+(doc LspAnchor "is a name that every program can be asked about. `file` and
+`offset` are a position at which each program that has the name finds it.
+`identity` tells it apart from the other names at that position (see
+`ProgramQuery.identity`), and is empty if there is no name.")
+(deftype LspAnchor [file String
+                    offset Int
+                    identity String])
+
 (doc LspServer "is the state of the language server. `core` is the Core
 directory. `base` is the program that contains only Core; every other program is
 derived from it. `programs` holds the programs the server checks (see
@@ -846,7 +854,8 @@ variable.")
   (hidden completion)
   (doc completion "returns the result of a completion request at the byte
 `offset` of the file `path`: the names that complete the word ending at that
-position. Each item replaces the whole word.")
+position. Each item replaces the whole word. An item that can have documentation
+carries the file and its subject as `data`, for `resolve-completion`.")
   (defn completion [server path offset]
     (let-do [items (the (Array (Box JSON)) [])
              index (program-for server path)
@@ -866,6 +875,14 @@ position. Each item replaces the whole word.")
                                   (JSON.obj
                                     [(JSON.entry @"label"
                                                  (JSON.Str @(ProgramCandidate.name candidate)))
+                                     (JSON.entry @"data"
+                                                 (if (String.empty? (ProgramCandidate.subject candidate))
+                                                   (JSON.Null)
+                                                   (JSON.obj
+                                                     [(JSON.entry @"path"
+                                                                  (JSON.Str @path))
+                                                      (JSON.entry @"subject"
+                                                                  (JSON.Str @(ProgramCandidate.subject candidate)))])))
                                      (JSON.entry @"kind"
                                                  (JSON.Num
                                                    (candidate-kind (ProgramCandidate.detail candidate))))
@@ -880,6 +897,35 @@ position. Each item replaces the whole word.")
                                                     (JSON.entry @"newText"
                                                                 (JSON.Str @(ProgramCandidate.name candidate)))]))])))))))
       (JSON.Arr items)))
+
+  (private resolve-completion)
+  (hidden resolve-completion)
+  (doc resolve-completion "returns the result of a completion item resolve
+request for `item`, an item that `completion` returned: the item, with the
+documentation of its subject added if there is any.")
+  (defn resolve-completion [server item]
+    (let-do [answer @item
+             path (match (JSON.get-in item &[@"data" @"path"])
+               (Maybe.Just value) (Maybe.from (JSON.as-str &value) @"")
+               (Maybe.Nothing) @"")
+             subject (match (JSON.get-in item &[@"data" @"subject"])
+               (Maybe.Just value) (Maybe.from (JSON.as-str &value) @"")
+               (Maybe.Nothing) @"")
+             index (if (String.empty? &subject) -1 (program-for server &path))]
+      (when (Int.>= index 0)
+        (match (ProgramQuery.subject-documentation
+            (LspProgram.program
+              (Array.unsafe-nth (LspServer.programs server) index))
+            &subject)
+          (Maybe.Just text)
+            (set! answer
+                  (JSON.set-key answer
+                                "documentation"
+                                (JSON.obj
+                                  [(JSON.entry @"kind" (JSON.Str @"markdown"))
+                                   (JSON.entry @"value" (JSON.Str text))])))
+          (Maybe.Nothing) ()))
+      answer))
 
   (private file?)
   (hidden file?)
@@ -929,13 +975,14 @@ defined, or null.")
 
   (private anchor)
   (hidden anchor)
-  (doc anchor "returns the position to use when asking every program about the
-name at the byte `offset` of the file `path`. If the name refers to a global
-that is defined in a real file, that is the global's definition, because more
-programs may include the defining file than include `path`. Otherwise it is the
-position itself.")
+  (doc anchor "returns where and as what to ask every program about the name at
+the byte `offset` of the file `path`: a position and the identity of the name
+(see `ProgramQuery.identity`), which is empty if there is no name there. If the
+name stands for anything but a local and that is defined in a real file, the
+position is that of the definition, because more programs may include the
+defining file than include `path`. Otherwise it is the position itself.")
   (defn anchor [server path offset]
-    (let-do [place (Pair.init @path offset)
+    (let-do [place (LspAnchor.init @path offset @"")
              index (program-for server path)]
       (when (Int.>= index 0)
         (let [program (LspProgram.program
@@ -943,14 +990,17 @@ position itself.")
           (match (ProgramQuery.name-at program path offset)
             (Maybe.Nothing) ()
             (Maybe.Just name)
-              (when @(CoreRef.global (ProgramName.reference &name))
-                (match (ProgramQuery.definition-site program &name)
-                  (Maybe.Just span)
-                    (when (file? &span)
-                      (set! place
-                            (Pair.init @(SourceSpan.source-id &span)
-                                       @(SourceSpan.start &span))))
-                  (Maybe.Nothing) ())))))
+              (do
+                (LspAnchor.set-identity! &place
+                                         (ProgramQuery.identity program &name))
+                (when (ProgramQuery.global? &name)
+                  (match (ProgramQuery.definition-site program &name)
+                    (Maybe.Just span)
+                      (when-do (file? &span)
+                        (LspAnchor.set-file! &place
+                                             @(SourceSpan.source-id &span))
+                        (LspAnchor.set-offset! &place @(SourceSpan.start &span)))
+                    (Maybe.Nothing) ()))))))
       place))
 
   (private sites-of)
@@ -958,21 +1008,27 @@ position itself.")
   (doc sites-of "returns every occurrence of the name at the byte `offset` of
 the file `path` that is in a real file, collected from all programs that include
 its `anchor`, without duplicates. The definition is included if `declared` is
-true. Returns an empty array if there is no name at that position.")
-  (defn sites-of [server path offset declared]
+true. If `renaming` is true, the result is the spans to replace in order to
+rename it instead (see `ProgramQuery.rename-sites`). Returns an empty array if
+there is no name at that position.")
+  (defn sites-of [server path offset declared renaming]
     (let-do [found (the (Array SourceSpan) [])
              from (anchor server path offset)
-             file (Pair.a &from)
-             at @(Pair.b &from)
+             file (LspAnchor.file &from)
              held (holders server file)]
       (for [h 0 (Array.length &held)]
         (let [program (LspProgram.program
                 (Array.unsafe-nth (LspServer.programs server)
                                   @(Array.unsafe-nth &held h)))]
-          (match (ProgramQuery.name-at program file at)
+          (match (ProgramQuery.name-as program
+                                       file
+                                       @(LspAnchor.offset &from)
+                                       (LspAnchor.identity &from))
             (Maybe.Nothing) ()
             (Maybe.Just name)
-              (let-do [all (ProgramQuery.sites program &name)
+              (let-do [all (if renaming
+                         (ProgramQuery.rename-sites program &name)
+                         (ProgramQuery.sites program &name))
                        defined (ProgramQuery.definition-site program &name)]
                 (for [i 0 (Array.length &all)]
                   (let-do [span (Array.unsafe-nth &all i)
@@ -995,7 +1051,7 @@ true. Returns an empty array if there is no name at that position.")
 that position, including its definition if `declared` is true.")
   (defn references [server path offset declared]
     (let-do [items (the (Array (Box JSON)) [])
-             found (sites-of server path offset declared)]
+             found (sites-of server path offset declared false)]
       (for [i 0 (Array.length &found)]
         (Array.push-back! &items
                           (Box.init
@@ -1010,7 +1066,7 @@ in the same file.")
   (defn highlights [server path offset]
     (let-do [items (the (Array (Box JSON)) [])
              text (text-of server path)
-             found (sites-of server path offset true)]
+             found (sites-of server path offset true false)]
       (for [i 0 (Array.length &found)]
         (let [span (Array.unsafe-nth &found i)]
           (when (String.= (SourceSpan.source-id span) path)
@@ -1023,46 +1079,16 @@ in the same file.")
                                                            @(SourceSpan.end span)))]))))))
       (JSON.Arr items)))
 
-  (private last-segment)
-  (hidden last-segment)
-  (doc last-segment "returns the part of `name` after its last dot, or `name`
-itself if it contains no dot or ends in one.")
-  (defn last-segment [name]
-    (let-do [at -1]
-      (for [i 0 (String.length name)]
-        (when (= (String.char-at name i) \.) (set! at i)))
-      (if (or (Int.< at 0) (Int.= at (Int.dec (String.length name))))
-        @name
-        (String.suffix name (Int.inc at)))))
-
-  (private renamed-range)
-  (hidden renamed-range)
-  (doc renamed-range "returns the byte range of `segment` at the end of `span`,
-if the text at `span` is that name, either on its own or qualified with its
-modules. Returns `Nothing` otherwise.")
-  (defn renamed-range [server span segment]
-    (let [text (text-of server (SourceSpan.source-id span))
-          start @(SourceSpan.start span)
-          end @(SourceSpan.end span)
-          from (Int.- end (String.length segment))]
-      (if (and
-          (and (Int.<= 0 start) (Int.<= end (String.length &text)))
-          (and (Int.<= start from)
-               (and
-                 (String.= &(String.byte-slice &text from end) segment)
-                 (or (Int.= from start)
-                     (= (String.char-at &text (Int.dec from)) \.)))))
-        (Maybe.Just (Pair.init from end))
-        (Maybe.Nothing))))
-
-  (private prepare-rename)
-  (hidden prepare-rename)
-  (doc prepare-rename
-    "returns the result of a prepare rename request at the byte `offset` of the
-file `path`: the range of the name at that position, if the name is defined in a
-file of the project. Returns null otherwise.")
-  (defn prepare-rename [server path offset]
-    (let-do [answer (JSON.Null)
+  (private renamed-here)
+  (hidden renamed-here)
+  (doc renamed-here "returns the span that a rename started at the byte
+`offset` of the file `path` replaces at that position, if the name there can be
+renamed: it is defined in a file of the project, and one of the spans to replace
+(see `ProgramQuery.rename-sites`) is in the name at that position. For a
+function derived from a field of a type that span is the field's part of the
+name.")
+  (defn renamed-here [server path offset]
+    (let-do [found (the (Maybe SourceSpan) (Maybe.Nothing))
              index (program-for server path)]
       (when (Int.>= index 0)
         (let [program (LspProgram.program
@@ -1076,69 +1102,74 @@ file of the project. Returns null otherwise.")
                 (Maybe.Just defined)
                   (when (String.starts-with? (SourceSpan.source-id &defined)
                                              &inside)
-                    (match (renamed-range server
-                                          (ProgramName.span &name)
-                                          &(last-segment
-                                            (CoreRef.name (ProgramName.reference &name))))
-                      (Maybe.Just range)
-                        (set! answer
-                              (range-json &(text-of server path)
-                                          @(Pair.a &range)
-                                          @(Pair.b &range)))
-                      (Maybe.Nothing) ()))))))
-      answer))
+                    (let [here (ProgramName.span &name)
+                          sites (ProgramQuery.rename-sites program &name)]
+                      (for [i 0 (Array.length &sites)]
+                        (let [site (Array.unsafe-nth &sites i)]
+                          (when (and
+                              (String.= (SourceSpan.source-id site)
+                                        (SourceSpan.source-id here))
+                              (and
+                                (Int.<= @(SourceSpan.start here)
+                                        @(SourceSpan.start site))
+                                (Int.<= @(SourceSpan.end site)
+                                        @(SourceSpan.end here))))
+                            (set! found (Maybe.Just @site)))))))))))
+      found))
+
+  (private prepare-rename)
+  (hidden prepare-rename)
+  (doc prepare-rename
+    "returns the result of a prepare rename request at the byte `offset` of the
+file `path`: the range that the rename replaces at that position (see
+`renamed-here`), or null if the name there cannot be renamed.")
+  (defn prepare-rename [server path offset]
+    (match (renamed-here server path offset)
+      (Maybe.Just span)
+        (range-json &(text-of server path)
+                    @(SourceSpan.start &span)
+                    @(SourceSpan.end &span))
+      (Maybe.Nothing) (JSON.Null)))
 
   (private rename)
   (hidden rename)
   (doc rename "returns the result of a rename request at the byte `offset` of
-the file `path`: edits, grouped by file, that replace every occurrence of the
-name at that position with `new-name` (see `sites-of`). Returns null if the name
-cannot be renamed (see `prepare-rename`).")
+the file `path`: edits, grouped by file, that replace the name at that position
+with `new-name` everywhere it is written (see `sites-of`). Returns null if the
+name cannot be renamed (see `renamed-here`).")
   (defn rename [server path offset new-name]
-    (match (prepare-rename server path offset)
-      (JSON.Null) (JSON.Null)
-      _
-        (let-do [index (program-for server path)
-                 program (LspProgram.program
-                   (Array.unsafe-nth (LspServer.programs server) index))
-                 files (the (Array String) [])
-                 edits (the (Array (Array (Box JSON))) [])]
-          (match (ProgramQuery.name-at program path offset)
-            (Maybe.Nothing) ()
-            (Maybe.Just name)
-              (let [segment (last-segment
-                      (CoreRef.name (ProgramName.reference &name)))
-                    found (sites-of server path offset true)]
-                (for [i 0 (Array.length &found)]
-                  (let [span (Array.unsafe-nth &found i)
-                        file (SourceSpan.source-id span)]
-                    (match (renamed-range server span &segment)
-                      (Maybe.Just range)
-                        (let-do [at (match (Array.index-of &files file)
-                                   (Maybe.Just held) held
-                                   (Maybe.Nothing)
-                                     (do
-                                       (Array.push-back! &files @file)
-                                       (Array.push-back! &edits [])
-                                       (Int.dec (Array.length &files))))]
-                          (Array.push-back! (Array.unsafe-nth &edits at)
-                                            (Box.init
-                                              (JSON.obj
-                                                [(JSON.entry @"range"
-                                                             (range-json &(text-of server
-                                                                                   file)
-                                                                         @(Pair.a &range)
-                                                                         @(Pair.b &range)))
-                                                 (JSON.entry @"newText"
-                                                             (JSON.Str @new-name))]))))
-                      (Maybe.Nothing) ())))))
-          (let-do [changes (the (Array (Pair String (Box JSON))) [])]
-            (for [i 0 (Array.length &files)]
-              (Array.push-back! &changes
-                                (JSON.entry
-                                  (uri-of server (Array.unsafe-nth &files i))
-                                  (JSON.Arr @(Array.unsafe-nth &edits i)))))
-            (JSON.obj [(JSON.entry @"changes" (JSON.obj changes))])))))
+    (match (renamed-here server path offset)
+      (Maybe.Nothing) (JSON.Null)
+      (Maybe.Just _)
+        (let-do [files (the (Array String) [])
+                 edits (the (Array (Array (Box JSON))) [])
+                 changes (the (Array (Pair String (Box JSON))) [])
+                 found (sites-of server path offset true true)]
+          (for [i 0 (Array.length &found)]
+            (let-do [span (Array.unsafe-nth &found i)
+                     file (SourceSpan.source-id span)
+                     at (match (Array.index-of &files file)
+                       (Maybe.Just held) held
+                       (Maybe.Nothing)
+                         (do
+                           (Array.push-back! &files @file)
+                           (Array.push-back! &edits [])
+                           (Int.dec (Array.length &files))))]
+              (Array.push-back! (Array.unsafe-nth &edits at)
+                                (Box.init
+                                  (JSON.obj
+                                    [(JSON.entry @"range"
+                                                 (range-json &(text-of server
+                                                                       file)
+                                                             @(SourceSpan.start span)
+                                                             @(SourceSpan.end span)))
+                                     (JSON.entry @"newText" (JSON.Str @new-name))])))))
+          (for [i 0 (Array.length &files)]
+            (Array.push-back! &changes
+                              (JSON.entry
+                                (uri-of server (Array.unsafe-nth &files i))
+                                (JSON.Arr @(Array.unsafe-nth &edits i)))))
+          (JSON.obj [(JSON.entry @"changes" (JSON.obj changes))]))))
 
   (private symbol-kind)
   (hidden symbol-kind)
@@ -1305,7 +1336,9 @@ file.")
                       (JSON.entry @"completionProvider"
                                   (JSON.obj
                                     [(JSON.entry @"triggerCharacters"
-                                                 (JSON.Arr [(Box.init (JSON.Str @"."))]))]))]))
+                                                 (JSON.Arr [(Box.init (JSON.Str @"."))]))
+                                     (JSON.entry @"resolveProvider"
+                                                 (JSON.Bool true))]))]))
        (JSON.entry @"serverInfo"
                    (JSON.obj
                      [(JSON.entry @"name" (JSON.Str @"metacarp"))
@@ -1365,6 +1398,14 @@ file.")
         (String.= &method "textDocument/documentSymbol")
         (match id
           (Maybe.Just request) (reply! request (document-symbols server &path))
+          (Maybe.Nothing) ())
+        (String.= &method "completionItem/resolve")
+        (match id
+          (Maybe.Just request)
+            (reply! request
+                    (match (JSON.get message "params")
+                      (Maybe.Just item) (resolve-completion server &item)
+                      (Maybe.Nothing) (JSON.Null)))
           (Maybe.Nothing) ())
         (Array.contains? &positional-requests &method)
         (match id

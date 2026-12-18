@@ -15,6 +15,40 @@ being expanded, each with its role: macro calls and quoted syntax seen during
 expansion, and the special forms and binders of compile-time code.")
 (def *ct-uses* (the (Array SourceUse) []))
 
+(doc CtNameKind "says what a `CtName` is. `Defines` is the name in the
+definition of a macro or a dynamic binding. `Bound` is a name that expansion
+resolved, the head of a macro call. `Free` is a name in compile-time code that
+is not a local; it is looked up when the code runs.")
+(deftype CtNameKind
+  (Defines [])
+  (Bound [])
+  (Free []))
+
+(doc CtName "is a name in the source that stands for a compile-time binding: a
+macro or a dynamic binding. `span` is its span. For `Defines` and `Bound`,
+`name` is the name of the binding and `frame` the id of the frame that binds it.
+For `Free`, `name` is the name as written, which may be qualified, and `frame`
+the id of the frame it is looked up from.")
+(deftype CtName [span SourceSpan
+                 name String
+                 frame Int
+                 kind CtNameKind])
+
+(doc CtRecorded "holds what was recorded between `CtLower.begin-form!` and
+`CtLower.end-form!`: the scopes, the uses and the names.")
+(deftype CtRecorded
+  [scopes (Array CtScope)
+   uses (Array SourceUse)
+   names (Array CtName)])
+
+(doc *ct-names* "holds the names of compile-time bindings recorded since
+`CtLower.begin-form!`.")
+(def *ct-names* (the (Array CtName) []))
+
+(doc *ct-frame* "is the id of the frame that the code being lowered looks its
+free names up from, or -1 if it is not known.")
+(def *ct-frame* -1)
+
 (doc *ct-recording* "is true between `CtLower.begin-form!` and
 `CtLower.end-form!`. Nothing is recorded outside of that.")
 (def *ct-recording* false)
@@ -25,18 +59,38 @@ reached. A form with its own rule about which arguments are evaluated becomes
 `CtIR.Special`, and a malformed form becomes `CtIR.Fail`, which reports when it
 runs.")
 (defmodule CtLower
-  (doc begin-form! "starts recording the scopes and uses of one form.")
+  (doc begin-form! "starts recording the scopes, uses and names of one form.")
   (defn begin-form! []
-    (do (set! *ct-scopes* []) (set! *ct-uses* []) (set! *ct-recording* true)))
-
-  (doc end-form! "stops recording and returns the scopes and the uses recorded
-since `begin-form!`.")
-  (defn end-form! []
-    (let-do [recorded (Pair.init @&*ct-scopes* @&*ct-uses*)]
+    (do
       (set! *ct-scopes* [])
       (set! *ct-uses* [])
+      (set! *ct-names* [])
+      (set! *ct-recording* true)))
+
+  (doc end-form! "stops recording and returns what was recorded since
+`begin-form!`.")
+  (defn end-form! []
+    (let-do [recorded (CtRecorded.init @&*ct-scopes* @&*ct-uses* @&*ct-names*)]
+      (set! *ct-scopes* [])
+      (set! *ct-uses* [])
+      (set! *ct-names* [])
       (set! *ct-recording* false)
       recorded))
+
+  (doc in-frame! "declares that the code lowered next looks its free names up
+from the frame with the id `frame`.")
+  (defn in-frame! [frame] (set! *ct-frame* frame))
+
+  (doc record-name! "records that `node` is a name of the compile-time binding
+`name` of the kind `kind` (see `CtName`), if recording is on and `node` has a
+span in the source.")
+  (defn record-name! [node name frame kind]
+    (when *ct-recording*
+      (match (SurfaceSpan.original-in-source (SurfaceNode.span node) "")
+        (Maybe.Just written)
+          (Array.push-back! &*ct-names*
+                            (CtName.init written (String.copy name) frame kind))
+        (Maybe.Nothing) ())))
 
   (doc record-use! "records the role `role` for `node`, if recording is on and
 `node` has a span in the source.")
@@ -239,6 +293,14 @@ places.")
         (set! frame-index (Int.dec frame-index)))
       found))
 
+  (private record-free!)
+  (hidden record-free!)
+  (doc record-free! "records `node`, the symbol `name`, as a free name, unless
+it is a local of `scope` or the frame it is looked up from is not known.")
+  (defn record-free! [node scope name]
+    (unless (or (Int.< *ct-frame* 0) (local? scope name))
+      (record-name! node name *ct-frame* (CtNameKind.Free))))
+
   (private ref-for)
   (hidden ref-for)
   (doc ref-for "returns how to reach `name` from `scope`.")
@@ -389,6 +451,7 @@ does.")
           (SurfaceForm.Symbol segments)
             (let-do [name (String.join "." segments)]
               (when (local? locals &name) (record-use! node "local"))
+              (record-free! node locals &name)
               (CtIR.Sym @&name (ref-for locals &name) @(SurfaceNode.span node)))
           (SurfaceForm.Array items)
             (CtIR.Coll
@@ -672,9 +735,11 @@ macros and builtins.")
         (let [name (String.join "." segments)]
           (if (local? locals &name)
             (CtIR.Sym @&name (ref-for locals &name) @(SurfaceNode.span node))
-            (CtIR.ArgSym @&name
-                         (ref-for locals &name)
-                         (Box.init (SurfaceNode.copy node)))))
+            (do
+              (record-free! node locals &name)
+              (CtIR.ArgSym @&name
+                           (ref-for locals &name)
+                           (Box.init (SurfaceNode.copy node))))))
       _ (lower node locals)))
 
   (private sexpr-argument?)
@@ -703,12 +768,14 @@ argument of `Dynamic.curry*` does.")
           (Array.push-back! &raws (Box.init (SurfaceNode.copy argument)))))
       (match head-name
         (Maybe.Just name)
-          (CtIR.CallSym @&name
-                        (ref-for locals &name)
-                        (builtin-id &name)
-                        args
-                        raws
-                        (Box.init (SurfaceNode.copy node)))
+          (do
+            (record-free! (Box.peek (Array.unsafe-nth items 0)) locals &name)
+            (CtIR.CallSym @&name
+                          (ref-for locals &name)
+                          (builtin-id &name)
+                          args
+                          raws
+                          (Box.init (SurfaceNode.copy node))))
         (Maybe.Nothing)
           (CtIR.CallExpr
             (Box.init (lower (Box.peek (Array.unsafe-nth items 0)) locals))

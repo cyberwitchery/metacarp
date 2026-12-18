@@ -202,6 +202,33 @@ LOOP = ("(defn- total [xs]\n  (let-do [sum 0]\n    (for [i 0 (Array.length xs)]\
         "      (set! sum (+ sum @(Array.unsafe-nth xs i))))\n    sum))\n")
 
 
+SHAPES = (
+    "(deftype Point [x Int y Int])\n"
+    "(deftype Shape\n  (Circle [Int])\n  Dot)\n"
+    "(defmodule Point\n  (defn sum [p] (Int.+ @(Point.x p) @(Point.y p))))\n"
+    "(sig origin (Fn [] Point))\n"
+    "(defn origin [] (Point.init 0 0))\n"
+    "(defn area [s]\n  (match-ref s\n    (Shape.Circle r) @r\n    (Shape.Dot) 0))\n"
+    "(defn main []\n  (let [p (Point.set-x (origin) 3)\n        s (Shape.Circle 2)]\n"
+    "    (IO.println &(str (Int.+ (Point.sum &p) (area &s))))))\n"
+)
+
+
+TOOLS = (
+    "(defmodule Tools\n  (defndynamic wrap [form] (list 'Int.inc form))\n"
+    "  (defmacro bump [form] (wrap form)))\n"
+    "(defmacro twice [form] (list 'do form form))\n"
+    "(defn main []\n  (twice (IO.println &(str (Tools.bump 1)))))\n"
+)
+
+
+def written(text, found):
+    """Returns the line and the text of each of the protocol ranges or edits
+    `found` in `text`, in order."""
+    ranges = [item.get("range", item) for item in found]
+    return sorted((item["start"]["line"], text_at(text, item)) for item in ranges)
+
+
 class ServerTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -497,9 +524,10 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(answer["result"]["capabilities"].get("hoverProvider"))
         path = self.root / "project.carp"
         self.server.open(path)
-        shown = self.server.hover(path, PROGRAM, "Lib.twice")
+        shown = self.server.hover(path, PROGRAM, "Lib.twice", 5)
         self.assertIn("Lib.twice", shown)
         self.assertIn("(Fn [Int] Int)", shown)
+        self.assertIn("Lib : module", self.server.hover(path, PROGRAM, "Lib.twice"))
 
     def test_hover_shows_the_type_of_a_local(self):
         self.start()
@@ -512,7 +540,7 @@ class ServerTests(unittest.TestCase):
         self.start()
         path = self.root / "project.carp"
         self.server.open(path)
-        shown = self.server.hover(path, PROGRAM, "IO.println")
+        shown = self.server.hover(path, PROGRAM, "IO.println", 4)
         self.assertIn("IO.println", shown)
         self.assertIn("String", shown)
 
@@ -696,6 +724,169 @@ class ServerTests(unittest.TestCase):
         self.server.open(path)
         self.assertIsNone(self.server.at("textDocument/prepareRename", path, PROGRAM, "IO.println", 4))
         self.assertIsNone(self.server.at("textDocument/rename", path, PROGRAM, "IO.println", 4, newName="say"))
+
+    def test_definition_of_a_type_is_its_name_in_its_declaration(self):
+        self.start()
+        path = self.write("project.carp", SHAPES)
+        self.server.open(path)
+        found = self.server.at("textDocument/definition", path, SHAPES, "[] Point)", 4)
+        self.assertEqual(found["range"]["start"], position(SHAPES, "Point [x"))
+        self.assertEqual(text_at(SHAPES, found["range"]), "Point")
+        qualifier = self.server.at("textDocument/definition", path, SHAPES, "Point.init", 1)
+        self.assertEqual(qualifier["range"], found["range"])
+
+    def test_references_of_a_type_are_its_uses_its_module_and_its_qualified_names(self):
+        self.start()
+        path = self.write("project.carp", SHAPES)
+        self.server.open(path)
+        found = self.server.at("textDocument/references", path, SHAPES, "Point [x",
+                               context={"includeDeclaration": True})
+        self.assertEqual(written(SHAPES, found),
+                         [(line, "Point") for line in (0, 4, 5, 5, 6, 7, 13, 15)])
+
+    def test_rename_of_a_type_edits_its_module_and_its_qualified_names(self):
+        self.start()
+        path = self.write("project.carp", SHAPES)
+        self.server.open(path)
+        prepared = self.server.at("textDocument/prepareRename", path, SHAPES, "Point.sum &p", 1)
+        self.assertEqual(text_at(SHAPES, prepared), "Point")
+        found = self.server.at("textDocument/rename", path, SHAPES, "Point.sum &p", 1, newName="Vec")
+        edits = found["changes"][uri(path)]
+        self.assertEqual(written(SHAPES, edits),
+                         [(line, "Point") for line in (0, 4, 5, 5, 6, 7, 13, 15)])
+        self.assertEqual({edit["newText"] for edit in edits}, {"Vec"})
+
+    def test_a_type_in_a_type_declaration_is_a_use_of_it(self):
+        self.start()
+        text = "(deftype Point [x Int])\n(deftype Line [from Point to Point])\n"
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        self.assertIn("Point", self.server.hover(path, text, "Point to"))
+        found = self.server.at("textDocument/references", path, text, "Point to",
+                               context={"includeDeclaration": True})
+        self.assertEqual(written(text, found), [(0, "Point"), (1, "Point"), (1, "Point")])
+
+    def test_a_module_is_defined_where_it_is_opened_and_renamed_with_its_uses(self):
+        self.start()
+        program = '(load "lib.carp")\n(use Lib)\n(defn main []\n  (IO.println &(str (Lib.twice (twice 2)))))\n'
+        path = self.write("project.carp", program)
+        self.server.open(path)
+        found = self.server.at("textDocument/definition", path, program, "Lib.twice", 1)
+        self.assertEqual(found["uri"], uri(self.root / "lib.carp"))
+        self.assertEqual(text_at(LIBRARY, found["range"]), "Lib")
+        renamed = self.server.at("textDocument/rename", path, program, "Lib.twice", 1, newName="Library")
+        changes = renamed["changes"]
+        self.assertEqual(written(program, changes[uri(path)]), [(1, "Lib"), (3, "Lib")])
+        self.assertEqual(written(LIBRARY, changes[uri(self.root / "lib.carp")]), [(0, "Lib")])
+
+    def test_definition_of_a_function_derived_from_a_type_is_what_it_derives_from(self):
+        self.start()
+        path = self.write("project.carp", SHAPES)
+        self.server.open(path)
+        field = self.server.at("textDocument/definition", path, SHAPES, "Point.set-x", 7)
+        self.assertEqual(field["range"]["start"], position(SHAPES, "x Int"))
+        self.assertEqual(text_at(SHAPES, field["range"]), "x")
+        case = self.server.at("textDocument/definition", path, SHAPES, "Shape.Circle r", 7)
+        self.assertEqual(case["range"]["start"], position(SHAPES, "Circle [Int]"))
+        made = self.server.at("textDocument/definition", path, SHAPES, "Point.init", 7)
+        self.assertEqual(made["range"]["start"], position(SHAPES, "Point [x"))
+
+    def test_references_of_a_derived_function_are_its_own_uses(self):
+        self.start()
+        path = self.write("project.carp", SHAPES)
+        self.server.open(path)
+        setter = self.server.at("textDocument/references", path, SHAPES, "Point.set-x", 7,
+                                context={"includeDeclaration": True})
+        self.assertEqual(written(SHAPES, [found["range"] for found in setter]),
+                         [(0, "x"), (13, "set-x")])
+        made = self.server.at("textDocument/references", path, SHAPES, "Point.init", 7,
+                              context={"includeDeclaration": False})
+        self.assertEqual(written(SHAPES, [found["range"] for found in made]), [(7, "init")])
+        field = self.server.at("textDocument/references", path, SHAPES, "x Int", 0,
+                               context={"includeDeclaration": False})
+        self.assertEqual(written(SHAPES, [found["range"] for found in field]), [(5, "x")])
+
+    def test_rename_of_a_field_renames_the_functions_derived_from_it(self):
+        self.start()
+        path = self.write("project.carp", SHAPES)
+        self.server.open(path)
+        prepared = self.server.at("textDocument/prepareRename", path, SHAPES, "Point.set-x", 7)
+        self.assertEqual(prepared["start"], position(SHAPES, "Point.set-x", 10))
+        self.assertEqual(text_at(SHAPES, prepared), "x")
+        found = self.server.at("textDocument/rename", path, SHAPES, "Point.set-x", 7, newName="left")
+        edits = found["changes"][uri(path)]
+        self.assertEqual(written(SHAPES, edits), [(0, "x"), (5, "x"), (13, "x")])
+        self.assertEqual({edit["newText"] for edit in edits}, {"left"})
+
+    def test_rename_of_a_case_edits_its_patterns_and_its_calls(self):
+        self.start()
+        path = self.write("project.carp", SHAPES)
+        self.server.open(path)
+        found = self.server.at("textDocument/rename", path, SHAPES, "Circle [Int]", newName="Round")
+        self.assertEqual(written(SHAPES, found["changes"][uri(path)]),
+                         [(2, "Circle"), (10, "Circle"), (14, "Circle")])
+
+    def test_a_function_named_after_nothing_in_its_type_cannot_be_renamed(self):
+        self.start()
+        path = self.write("project.carp", SHAPES)
+        self.server.open(path)
+        self.assertIsNone(self.server.at("textDocument/prepareRename", path, SHAPES, "Point.init", 7))
+        self.assertIsNone(self.server.at("textDocument/rename", path, SHAPES, "Point.init", 7, newName="make"))
+
+    def test_definition_of_a_macro_is_its_name_in_its_definition(self):
+        self.start()
+        path = self.write("project.carp", TOOLS)
+        self.server.open(path)
+        found = self.server.at("textDocument/definition", path, TOOLS, "(twice (IO", 2)
+        self.assertEqual(found["range"]["start"], position(TOOLS, "twice [form]"))
+        member = self.server.at("textDocument/definition", path, TOOLS, "Tools.bump", 7)
+        self.assertEqual(member["range"]["start"], position(TOOLS, "bump [form]"))
+        helper = self.server.at("textDocument/definition", path, TOOLS, "(wrap form)", 2)
+        self.assertEqual(helper["range"]["start"], position(TOOLS, "wrap [form]"))
+
+    def test_references_of_a_macro_are_its_definition_and_its_calls(self):
+        self.start()
+        path = self.write("project.carp", TOOLS)
+        self.server.open(path)
+        found = self.server.at("textDocument/references", path, TOOLS, "twice [form]",
+                               context={"includeDeclaration": True})
+        self.assertEqual(written(TOOLS, found), [(3, "twice"), (5, "twice")])
+        helper = self.server.at("textDocument/references", path, TOOLS, "wrap [form]",
+                                context={"includeDeclaration": True})
+        self.assertEqual(written(TOOLS, helper), [(1, "wrap"), (2, "wrap")])
+
+    def test_rename_of_a_macro_edits_its_definition_and_its_calls(self):
+        self.start()
+        path = self.write("project.carp", TOOLS)
+        self.server.open(path)
+        prepared = self.server.at("textDocument/prepareRename", path, TOOLS, "Tools.bump", 7)
+        self.assertEqual(text_at(TOOLS, prepared), "bump")
+        found = self.server.at("textDocument/rename", path, TOOLS, "Tools.bump", 7, newName="raise")
+        self.assertEqual(written(TOOLS, found["changes"][uri(path)]), [(2, "bump"), (5, "bump")])
+        module = self.server.at("textDocument/rename", path, TOOLS, "Tools.bump", 1, newName="Kit")
+        self.assertEqual(written(TOOLS, module["changes"][uri(path)]), [(0, "Tools"), (5, "Tools")])
+
+    def test_a_core_macro_cannot_be_renamed(self):
+        self.start()
+        path = self.write("project.carp", LOOP)
+        self.server.open(path)
+        self.assertIsNone(self.server.at("textDocument/prepareRename", path, LOOP, "(for [i", 2))
+        found = self.server.at("textDocument/definition", path, LOOP, "(for [i", 2)
+        self.assertTrue(found["uri"].endswith("Array.carp"))
+
+    def test_completion_resolves_the_documentation_of_an_item(self):
+        answer = self.start()
+        self.assertTrue(answer["result"]["capabilities"]["completionProvider"]["resolveProvider"])
+        text = ('(doc twice "doubles `x`.")\n(defn twice [x] (Int.+ x x))\n'
+                "(defn main [] (IO.println &(str (twi 2))))\n")
+        path = self.write("project.carp", text)
+        self.server.open(path)
+        item = self.server.complete(path, text, "(twi")["twice"]
+        resolved = self.server.request("completionItem/resolve", item)["result"]
+        self.assertEqual(resolved["label"], "twice")
+        self.assertEqual(resolved["documentation"], {"kind": "markdown", "value": "doubles `x`."})
+        core = self.server.complete(path, text, "IO.println")["IO.println"]
+        self.assertIn("documentation", self.server.request("completionItem/resolve", core)["result"])
 
     def test_document_symbols_list_the_definitions_of_a_file(self):
         answer = self.start()
