@@ -17,25 +17,26 @@ archives each for linux x86-64 and macos arm64, a full install and a partial
 one. both need `clang`.
 
 `metacarp-<version>-<os>-<arch>.tar.gz` is the full install. its `bin/metacarp`
-has both backends, the repl and the language server. it links the `libLLVM` it
-was built against and uses the `clang` of that llvm, so it only runs where that
-llvm and libedit are installed. the `PROVENANCE` file in the archive names the
-llvm version. on macos that llvm is homebrew's `llvm`, and on linux it is the
-llvm and clang packages of that version from apt.llvm.org, with
-`/usr/lib/llvm-<major>/bin` on the path.
+has both backends, the repl and the language server. it needs libedit and the
+llvm (the required version is in the archive’s `PROVENANCE`, and on macos we
+assume homebrew-installed llvm).
 
 `carp-compiler-<version>-<os>-<arch>.tar.gz` is the partial install. its
-`bin/carp-compiler` has the c backend only, so it runs without llvm.
+`bin/carp-compiler` has the c backend only, so it runs without llvm. it does not
+have the lsp or repl.
 
-each archive brings the core it was built against. you pass it with `-c`
-(`--core` for the repl and the language server), or you set `CARP_DIR` to the
-unpacked directory:
+to install an archive, unpack it and add its `bin` to your `PATH`. set
+`CARP_DIR` to the same directory, so the compiler finds the core that ships
+with it:
 
 ```sh
-tar xzf metacarp-<version>-darwin-aarch64.tar.gz
-cd metacarp-<version>-darwin-aarch64
-./bin/metacarp -x -c core hello.carp
+mkdir -p ~/.local/opt/metacarp
+tar xzf metacarp-<version>-<os>-<arch>.tar.gz -C ~/.local/opt/metacarp --strip-components 1
+export PATH="$HOME/.local/opt/metacarp/bin:$PATH"
+export CARP_DIR="$HOME/.local/opt/metacarp"
 ```
+
+the two `export` lines go in your shell's startup file.
 
 ## build
 
@@ -54,8 +55,8 @@ carp -b --optimize bootstrap.carp
 ./out/metacarp-bootstrap -c "$CARP_DIR/core" --optimize -b -o out/metacarp main.carp
 ```
 
-this gives you `out/metacarp`. from then on metacarp rebuilds itself from the
-current source:
+this gives you `out/metacarp`, which you install by copying it onto your
+`PATH`. from then on metacarp rebuilds itself from the current source:
 
 ```sh
 ./scripts/run-assurance.sh bootstrap
