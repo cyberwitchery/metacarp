@@ -77,6 +77,17 @@ the ownership plan and the generated code of what you entered. its
 `metacarp --help` lists the options, and `metacarp repl --help` lists the
 repl's commands and keys.
 
+`metacarp lsp` runs a language server on stdin and stdout, for editors that
+support the language server protocol. it checks each open file as part of the
+program it belongs to, including core, and publishes the errors of every
+phase: reading, expansion, resolution, type inference and ownership. it
+supports hover (the kind, type and documentation of the name under the
+cursor), completion, go to definition, find references and rename for names the
+project defines, including types, modules and macros, document symbols and
+signature help. its
+[readme](carp-lsp/README.md) explains how the server chooses the program for a
+file and lists the limitations.
+
 ## as a library
 
 `metacarp.carp` is the compiler as a library, and
@@ -91,6 +102,13 @@ change. `gt.carp` is what a glamorous toolkit session loads.
   expect to fail also fail here, with different text.
 - returning a reference to a by-value parameter is an error. the reference
   accepts it, and the caller reads freed memory.
+- moving a value out of a global is an error, because the global must still
+  hold a value afterwards: copy it with `@`. the reference accepts some such
+  programs, for example two `match`es on the same global, and they abort at
+  run time.
+- a type name that is not declared is an error at the place it is used. the
+  reference reports this only in the members of a type; elsewhere the error
+  comes from the c compiler.
 - there is no cross-compilation, except to wasm32-wasi with `--emit wasm`.
   `host-arch` and `host-os` are those of the machine the compiler was built on.
 - `Project.config` takes every key the reference takes, and acts on

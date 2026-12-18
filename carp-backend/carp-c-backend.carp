@@ -27,10 +27,94 @@ skipped.")
 ;; C rendering for the backend model of carp-backend.carp, which loads this
 ;; file after `BackendLower`.
 
-(doc *plain-local-ids* "holds the binder ids that keep their plain Carp name as
-C name in the function being rendered: the first binder of each name that can.
-Plain names let `Unsafe.C.asm` macros name locals.")
-(def *plain-local-ids* (the (Array Int) []))
+(doc *local-names* "maps each binder of the C function being rendered to its C
+name. The first binder with a given Carp name keeps that name if it is usable in
+C, so that `Unsafe.C.asm` code can refer to locals by name. Later binders with
+the same name are numbered, in the order they are named. A function's local
+names therefore depend only on that function.")
+(def *local-names* (the (Map Int String) (Map.create)))
+(doc *local-name-counts* "counts how many binders of each name have been named
+in the C function being rendered.")
+(def *local-name-counts* (the (Map String Int) (Map.create)))
+(doc *plain-locals* "is true if binders of the C function being rendered may
+keep their Carp names. It is false for the global initializer, which holds the
+locals of every global's initializer in one function.")
+(def *plain-locals* true)
+(doc *match-serial* "numbers the `match` temporaries of the C function being
+rendered.")
+(def *match-serial* 0)
+
+(doc c-reserved-word? "checks whether `name` is a C keyword.")
+(defn c-reserved-word? [name]
+  (let-do [found false
+           keywords [@"auto"
+                     @"break"
+                     @"case"
+                     @"char"
+                     @"const"
+                     @"continue"
+                     @"default"
+                     @"do"
+                     @"double"
+                     @"else"
+                     @"enum"
+                     @"extern"
+                     @"float"
+                     @"for"
+                     @"goto"
+                     @"if"
+                     @"inline"
+                     @"int"
+                     @"long"
+                     @"register"
+                     @"restrict"
+                     @"return"
+                     @"short"
+                     @"signed"
+                     @"sizeof"
+                     @"static"
+                     @"struct"
+                     @"switch"
+                     @"typedef"
+                     @"union"
+                     @"unsigned"
+                     @"void"
+                     @"volatile"
+                     @"while"
+                     ;; macros the runtime headers define with lowercase
+                     ;; names: as a binder's name they would expand (`true`
+                     ;; and `false` are literals, never binders)
+                     @"bool"
+                     @"errno"
+                     ;; identifiers the rendered C already claims in scope
+                     @"argc"
+                     @"argv"
+                     @"main"
+                     @"_env"]
+           n (Array.length &keywords)]
+    (for [i 0 n]
+      (when (String.= (Array.unsafe-nth &keywords i) name) (set! found true)))
+    found))
+
+(doc plain-name-eligible? "checks whether a binder's Carp name can be used as
+its C name. It has to start with a lowercase letter or an underscore, so that it
+cannot collide with the runtime's capitalized typedefs, and it must not be a C
+keyword, a runtime macro or an identifier C reserves.")
+(defn plain-name-eligible? [name]
+  (and (Int.> (String.length name) 0)
+       (and (not (c-reserved-word? name))
+            (let [first-char (Char.to-int (String.char-at name 0))]
+              (or
+                (and (Int.>= first-char 97) (Int.<= first-char 122))
+                (and (Int.= first-char 95) (not (implementation-reserved? name))))))))
+
+(doc implementation-reserved? "checks whether C reserves `name` for the
+implementation: an underscore followed by a capital letter or a second
+underscore.")
+(defn implementation-reserved? [name]
+  (and (Int.> (String.length name) 1)
+       (let [second (Char.to-int (String.char-at name 1))]
+         (or (Int.= second 95) (and (Int.>= second 65) (Int.<= second 90))))))
 
 (doc LineMap "marks places in emitted C whose line belongs to the C itself.")
 (defmodule LineMap
@@ -110,8 +194,6 @@ the array that `expression` refers to, if any.")
   (private constant-global-initializer?)
   (hidden constant-global-initializer?)
 
-  (private local-symbol)
-  (hidden local-symbol)
   (private specialized-type)
   (hidden specialized-type)
   (private render-call-arguments)
@@ -274,7 +356,6 @@ the array that `expression` refers to, if any.")
        (Fn
          [(Ref BackendModule)
           (Ref StringBuf)
-          Int
           Bool
           (Ref SpecializedExpr)
           (Ref (Array SpecializedMatchBranch))
@@ -377,21 +458,44 @@ deduplicated source-requested system includes.")
       (Result.Error error)
         (Result.Error (BackendError.init @(CAbiError.message &error)))))
 
-  (doc plain-local? "checks whether binder `id` keeps its plain Carp name in C.")
-  (defn plain-local? [id]
-    (let-do [found false
-             n (Array.length &*plain-local-ids*)]
-      (for [i 0 n]
-        (when (Int.= @(Array.unsafe-nth &*plain-local-ids* i) id)
-          (set! found true)))
-      found))
+  (doc begin-function! "resets local naming for a new C function. If `plain` is
+false, no binder keeps its Carp name.")
+  (defn begin-function! [plain]
+    (do
+      (set! *plain-locals* plain)
+      (set! *local-names* (Map.create))
+      (set! *local-name-counts* (Map.create))
+      (set! *match-serial* 0)))
 
+  (doc next-match-temporary! "returns the name of a new `match` temporary of the
+C function being rendered.")
+  (defn next-match-temporary! []
+    (let-do [serial *match-serial*]
+      (set! *match-serial* (Int.inc serial))
+      (fmt "match_%d" serial)))
+
+  (doc local-symbol "returns the C name of the binder `reference` in the C
+function being rendered, and assigns one on first use.")
   (defn local-symbol [reference]
-    (let [name (CAbi.component (CoreRef.name reference))
-          id (CAbi.component &(Int.str @(CoreRef.id reference)))]
-      (if (plain-local? @(CoreRef.id reference))
-        name
-        (String.concat &[@"L" (Int.str (String.length &name)) @"_" name @"_" id]))))
+    (match (Map.get-maybe &*local-names* (CoreRef.id reference))
+      (Maybe.Just named) named
+      (Maybe.Nothing)
+        (let-do [name (CAbi.component (CoreRef.name reference))
+                 count (Map.get-with-default &*local-name-counts* &name &0)
+                 named (if (and *plain-locals*
+                                (and (Int.= count 0)
+                                     (plain-name-eligible? &name)))
+                   (String.copy &name)
+                   (String.concat
+                     &[@"L"
+                       (Int.str (String.length &name))
+                       @"_"
+                       (String.copy &name)
+                       @"_"
+                       (Int.str count)]))]
+          (Map.put! &*local-name-counts* &name &(Int.inc count))
+          (Map.put! &*local-names* (CoreRef.id reference) &named)
+          named)))
 
   (defn specialized-type [expression] (Specialize.expression-type expression))
 

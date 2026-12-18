@@ -1,11 +1,18 @@
 (load "../carp-surface/carp-surface.carp")
 
-(doc CtRef "is how lowered code finds the value of a name. `Name` looks the name
-up through the frames, from the current one out. `Free` holds the index of an
-inline cache that remembers where the name resolved.")
+(doc CtCache "is an inline cache for a name lookup: the result (`cell`, a cell
+index or a code from `CtCacheCode`), and the frame and environment epoch it is
+valid for.")
+(deftype CtCache [frame Int
+                  epoch Int
+                  cell Int])
+
+(doc CtRef "is the way lowered code looks up a name. `Name` walks the frames
+outwards from the current one. `Free` carries an inline cache of where the name
+resolved. The code that contains the reference owns the cache.")
 (deftype CtRef
   (Name [])
-  (Free [Int]))
+  (Free [(Rc CtCache)]))
 
 (doc CtBind "is one `let` binding in lowered code. `name` is the name it binds,
 `value` the code of its value and `span` its span.")
@@ -21,7 +28,8 @@ position, which stays as syntax if it resolves to nothing. `Coll` is an array
 literal. `If`, `When`, `And`, `Or`, `Seq`, `While` and `SetName` are those
 forms. `Let` and `LetDo` hold the bindings and the body. `Cond` holds the
 alternating tests and branches, and the form, which is the result if no branch
-matches. `Fn` holds the index of a lambda's prototype. `CallSym` is a call with
+matches. `Fn` is a lambda: its fixed parameters, its rest parameter and its
+lowered body, which compile into the code that makes it. `CallSym` is a call with
 a name as head: the name, how to reach it, its builtin id or -1, the lowered
 arguments, the argument syntax for macros, and the call form. `CallExpr` is a
 call with a computed head. `Special` is a form with its own rule about which
@@ -46,7 +54,7 @@ else is evaluated, as the first argument of `Dynamic.curry*`.")
   (Cond [(Array (Box CtIR)) (Box SurfaceNode)])
   (While [(Box CtIR) (Box CtIR) SurfaceSpan])
   (SetName [String (Box CtIR) SurfaceSpan])
-  (Fn [Int SurfaceSpan])
+  (Fn [(Array String) (Maybe String) (Box CtIR) SurfaceSpan])
   (CallSym
     [String
      CtRef
@@ -64,29 +72,6 @@ else is evaluated, as the first argument of `Dynamic.curry*`.")
 (doc CtParameterNames "the names a compile-time parameter array binds.")
 (deftype CtParameterNames [fixed (Array String)
                            rest (Maybe String)])
-
-(doc CtProto "is a compile-time lambda, lowered and compiled once where it is
-written. `parameters` and `rest` are its parameters. `code` is the id of its
-bytecode. `body` is its syntax. A closure is a prototype index and a frame id.")
-(deftype CtProto
-  [parameters (Array String)
-   rest (Maybe String)
-   code Int
-   body (Box SurfaceNode)])
-
-(doc *ct-protos* "holds every lowered lambda, by the prototype index `CtIR.Fn`
-holds.")
-(def *ct-protos* (the (Array (Box CtProto)) []))
-
-(doc *ct-cache-frame* "holds the frame each inline cache answers for. A cache
-answers only for that frame and its epoch.")
-(def *ct-cache-frame* (the (Array Int) []))
-(doc *ct-cache-epoch* "holds the environment epoch each inline cache answers
-for.")
-(def *ct-cache-epoch* (the (Array Int) []))
-(doc *ct-cache-cell* "holds each inline cache's answer: a cell index, or a code
-from `CtCacheCode`.")
-(def *ct-cache-cell* (the (Array Int) []))
 
 (doc *ct-cache-hits* "counts inline cache hits, for `CARP_DEBUG_CT`.")
 (def *ct-cache-hits* 0)
@@ -154,7 +139,7 @@ the two tables must agree, the way the builtin table does.")
       (CtIR.Cond _ node) @(SurfaceNode.span (Box.peek node))
       (CtIR.While _ _ span) @span
       (CtIR.SetName _ _ span) @span
-      (CtIR.Fn _ span) @span
+      (CtIR.Fn _ _ _ span) @span
       (CtIR.CallSym _ _ _ _ _ node) @(SurfaceNode.span (Box.peek node))
       (CtIR.CallExpr _ _ _ node) @(SurfaceNode.span (Box.peek node))
       (CtIR.Special _ _ _ node) @(SurfaceNode.span (Box.peek node))
@@ -162,29 +147,17 @@ the two tables must agree, the way the builtin table does.")
       (CtIR.Case _ _ node) @(SurfaceNode.span (Box.peek node))
       (CtIR.SexprArg node _) @(SurfaceNode.span (Box.peek node)))))
 
-(doc CtIRStore "manages the prototype and inline cache tables.")
+(doc CtIRStore "creates and reads inline caches, and counts their hits and
+misses.")
 (defmodule CtIRStore
-  (doc reset! "empties the prototype and cache tables. Nothing calls it.")
-  (defn reset! []
-    (do
-      (set! *ct-protos* [])
-      (set! *ct-cache-frame* [])
-      (set! *ct-cache-epoch* [])
-      (set! *ct-cache-cell* [])))
+  (doc fresh-cache! "returns a new, empty inline cache.")
+  (defn fresh-cache! [] (Rc.new (CtCache.init -1 -1 -1)))
 
-  (doc fresh-cache! "allocates an inline cache line and returns its id.")
-  (defn fresh-cache! []
-    (let-do [id (Array.length &*ct-cache-cell*)]
-      (Array.push-back! &*ct-cache-frame* -1)
-      (Array.push-back! &*ct-cache-epoch* -1)
-      (Array.push-back! &*ct-cache-cell* -1)
-      id))
-
-  (doc cache-hit? "whether cache line `id` answers for `frame` at `epoch`.")
-  (defn cache-hit? [id frame epoch]
-    (let-do [hit (and
-               (Int.= @(Array.unsafe-nth &*ct-cache-frame* id) frame)
-               (Int.= @(Array.unsafe-nth &*ct-cache-epoch* id) epoch))]
+  (doc cache-hit? "checks whether `cache` is valid for `frame` at `epoch`.")
+  (defn cache-hit? [cache frame epoch]
+    (let-do [line (Rc.value-ref cache)
+             hit (and (Int.= @(CtCache.frame line) frame)
+                      (Int.= @(CtCache.epoch line) epoch))]
       (if hit
         (set! *ct-cache-hits* (Int.inc *ct-cache-hits*))
         (set! *ct-cache-misses* (Int.inc *ct-cache-misses*)))
@@ -197,26 +170,18 @@ the two tables must agree, the way the builtin table does.")
   (doc report "the inline-cache counters, as text.")
   (defn report []
     (fmt
-      "ct-cache hits=%d misses=%d name-resolutions=%d protos=%d caches=%d"
+      "ct-cache hits=%d misses=%d name-resolutions=%d"
       *ct-cache-hits*
       *ct-cache-misses*
-      *ct-name-resolutions*
-      (Array.length &*ct-protos*)
-      (Array.length &*ct-cache-cell*)))
+      *ct-name-resolutions*))
 
-  (doc cache-value "the answer held in cache line `id`.")
-  (defn cache-value [id] @(Array.unsafe-nth &*ct-cache-cell* id))
+  (doc cache-value "returns the result `cache` holds.")
+  (defn cache-value [cache] @(CtCache.cell (Rc.value-ref cache)))
 
-  (doc cache-fill! "records `value` as the answer for `frame` at `epoch`.")
-  (defn cache-fill! [id frame epoch value]
-    (do
-      (Array.aset! &*ct-cache-frame* id frame)
-      (Array.aset! &*ct-cache-epoch* id epoch)
-      (Array.aset! &*ct-cache-cell* id value)))
-
-  (doc add-proto! "adds `proto` to the prototype table and returns its index.
-Prototypes are boxed, so adding one does not move one that is running.")
-  (defn add-proto! [proto]
-    (let-do [id (Array.length &*ct-protos*)]
-      (Array.push-back! &*ct-protos* (Box.init proto))
-      id)))
+  (doc cache-fill! "stores `value` in `cache` as the result for `frame` at
+`epoch`.")
+  (defn cache-fill! [cache frame epoch value]
+    (let-do [line (Rc.value-ref cache)]
+      (CtCache.set-frame! line frame)
+      (CtCache.set-epoch! line epoch)
+      (CtCache.set-cell! line value))))

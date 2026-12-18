@@ -1,10 +1,11 @@
-(doc FrameId "identifies a frame in a compile-time environment. `index` is
-its position in the store.")
-(deftype FrameId [index Int])
+(load "git@github.com:carpentry-org/rc@0.3.0")
 
-(doc CellId "identifies a cell in a compile-time environment. `index` is its
-position in the store.")
-(deftype CellId [index Int])
+(doc FrameId "identifies a frame of a compile-time environment. Ids are unique
+across all frames and cells of the process and carry no other information.")
+(deftype FrameId [id Int])
+
+(doc CellId "identifies a cell of a compile-time environment (see `FrameId`).")
+(deftype CellId [id Int])
 
 (doc CtEnvLookup "is the result of looking up a name. `Missing` means the name
 is not bound. `Found` holds the cell it is bound to. `Ambiguous` means two
@@ -29,23 +30,85 @@ than `index-threshold` bindings.")
    bindings (Array CtEnvBinding)
    index (Maybe (Map String CellId))])
 
+(doc CtEnvTouch "is the number of bindings and imports a frame had just before
+its first change since the last `collect!`.")
+(deftype CtEnvTouch [bindings Int
+                     imports Int])
+
+(doc CtEnvAppend "holds the `bindings` and `imports` appended since the last
+`collect!` to `frame`, a frame that already existed then.")
+(deftype CtEnvAppend
+  [frame Int
+   bindings (Array CtEnvBinding)
+   imports (Array FrameId)])
+
+(doc CtEnvEffect "records the changes made to a store between two `collect!`s,
+so that they can be replayed on another store (see `CtEnv.apply-effect!`).
+`frames` and `cells` hold the frames and cells that were created and survived
+the collection, by id. `appended` holds the bindings and imports added to frames
+that already existed, and `written` the values written to cells that already
+existed.")
+(deftype (CtEnvEffect a)
+  [frames (Array (Pair Int (Rc CtEnvFrame)))
+   cells (Array (Pair Int (Rc a)))
+   appended (Array CtEnvAppend)
+   written (Array (Pair Int (Rc a)))])
+
+(doc CtEnvReads "is the set of reads recorded between `CtEnv.begin-reads!` and
+`CtEnv.end-reads!`. `names` are the names looked up, whether or not they were
+found. `cells` are the ids of the cells whose values were read. `keys` identify
+anything else that was read, such as a macro or a module; callers choose the
+keys (see `CtEnv.read-key!`).")
+(deftype CtEnvReads [names (Set String)
+                     cells (Set Int)
+                     keys (Set String)])
+
+(doc *ct-env-recording* "is true while lookups are recorded (see
+`CtEnv.begin-reads!`).")
+(def *ct-env-recording* false)
+
+(doc *ct-env-read-names* "holds the names looked up since `CtEnv.begin-reads!`.")
+(def *ct-env-read-names* (the (Set String) (Set.create)))
+
+(doc *ct-env-read-cells* "holds the cells whose values were read since
+`CtEnv.begin-reads!`, by id.")
+(def *ct-env-read-cells* (the (Set Int) (Set.create)))
+
+(doc *ct-env-read-keys* "holds the keys read since `CtEnv.begin-reads!` (see
+`CtEnv.read-key!`).")
+(def *ct-env-read-keys* (the (Set String) (Set.create)))
+
 (doc *ct-env-epoch* "is the counter epochs are taken from. All stores share
 it, and it is never reset.")
 (def *ct-env-epoch* 0)
 
-(doc CtEnvCell "holds a compile-time value in `value`.")
-(deftype (CtEnvCell a) [value (Box a)])
+(doc *ct-env-ids* "is the counter that frame and cell ids come from. All stores
+share it and it is never reset.")
+(def *ct-env-ids* 0)
 
-(doc CtEnvStore "holds the frames and cells of a compile-time environment.
-`frames` and `cells` are indexed by `FrameId` and `CellId`. `epoch` changes
-whenever a binding or an import is added that can change what a name resolves
-to, so callers can cache lookups against it. Bindings made with
-`define-local!` and writes to cells do not change it. All stores take epochs
-from one counter, so copies of a store that diverge never share an epoch.")
+(doc CtEnvStore "holds the frames and cells of a compile-time environment. A
+store is copy-on-write: a copy shares its frames and cells with the original,
+and a change to one is not visible in the other. `frames` and `cells` map ids to
+frames and cells. `epoch` changes whenever a binding or an import is added that
+can change what a name resolves to, so callers can use it to invalidate cached
+lookups. Bindings made with `define-local!` and writes to cells do not change
+it.
+
+The other fields track changes since the last `collect!`. `fresh-frames` and
+`fresh-cells` are the frames and cells created since then. `roots` are the cells
+that older frames have bound, and the older cells that were written. `imported`
+are the fresh frames that older frames have imported. `touched` are the older
+frames that changed, and `written` the older cells that were written.")
 (deftype (CtEnvStore a)
-  [frames (Array CtEnvFrame)
-   cells (Array (CtEnvCell a))
-   epoch Int])
+  [frames (Map Int (Rc CtEnvFrame))
+   cells (Map Int (Rc a))
+   epoch Int
+   fresh-frames (Set Int)
+   fresh-cells (Set Int)
+   roots (Array CellId)
+   imported (Array FrameId)
+   touched (Map Int CtEnvTouch)
+   written (Set Int)])
 
 (defmodule CtEnv
   (private next-epoch!)
@@ -53,8 +116,22 @@ from one counter, so copies of a store that diverge never share an epoch.")
   (defn next-epoch! []
     (let-do [stamp (Int.inc *ct-env-epoch*)] (set! *ct-env-epoch* stamp) stamp))
 
+  (private next-id!)
+  (hidden next-id!)
+  (defn next-id! []
+    (let-do [id (Int.inc *ct-env-ids*)] (set! *ct-env-ids* id) id))
+
   (doc empty "creates an environment with no frames or cells.")
-  (defn empty [] (CtEnvStore.init [] [] (next-epoch!)))
+  (defn empty []
+    (CtEnvStore.init (Map.create)
+                     (Map.create)
+                     (next-epoch!)
+                     (Set.create)
+                     (Set.create)
+                     []
+                     []
+                     (Map.create)
+                     (Set.create)))
 
   (doc epoch "the environment's current binding epoch.")
   (defn epoch [store] @(CtEnvStore.epoch store))
@@ -66,88 +143,178 @@ from one counter, so copies of a store that diverge never share an epoch.")
   (private valid-frame?)
   (hidden valid-frame?)
   (defn valid-frame? [store frame]
-    (let [index @(FrameId.index frame)]
-      (and (Int.>= index 0)
-           (Int.< index (Array.length (CtEnvStore.frames store))))))
+    (Map.contains? (CtEnvStore.frames store) (FrameId.id frame)))
 
   (private valid-cell?)
   (hidden valid-cell?)
   (defn valid-cell? [store cell]
-    (let [index @(CellId.index cell)]
-      (and (Int.>= index 0)
-           (Int.< index (Array.length (CtEnvStore.cells store))))))
+    (Map.contains? (CtEnvStore.cells store) (CellId.id cell)))
 
-  (doc root! "allocates a root frame.")
-  (defn root! [store]
-    (let-do [id (FrameId.init (Array.length (CtEnvStore.frames store)))]
-      (Array.push-back! (CtEnvStore.frames store)
-                        (CtEnvFrame.init (Maybe.Nothing) [] [] (Maybe.Nothing)))
-      id))
+  (private frame-of)
+  (hidden frame-of)
+  (doc frame-of "returns the frame `frame`, shared with the store.")
+  (defn frame-of [store frame]
+    (Map.get-maybe (CtEnvStore.frames store) (FrameId.id frame)))
+
+  (private add-frame!)
+  (hidden add-frame!)
+  (defn add-frame! [store parent]
+    (let-do [id (next-id!)]
+      (Map.put! (CtEnvStore.frames store)
+                &id
+                &(Rc.new (CtEnvFrame.init parent [] [] (Maybe.Nothing))))
+      (Set.put! (CtEnvStore.fresh-frames store) &id)
+      (FrameId.init id)))
+
+  (doc root! "allocates a frame with no parent.")
+  (defn root! [store] (add-frame! store (Maybe.Nothing)))
 
   (doc child! "allocates a lexical child of `parent`.")
-  (defn child! [store parent]
-    (let-do [id (FrameId.init (Array.length (CtEnvStore.frames store)))]
-      (Array.push-back! (CtEnvStore.frames store)
-                        (CtEnvFrame.init (Maybe.Just @parent)
-                                         []
-                                         []
-                                         (Maybe.Nothing)))
-      id))
+  (defn child! [store parent] (add-frame! store (Maybe.Just @parent)))
 
   (doc index-threshold "the number of bindings past which a frame indexes its
 names instead of scanning them.")
   (defn index-threshold [] 8)
 
+  (private frame-cell)
+  (hidden frame-cell)
+  (defn frame-cell [stored name]
+    (match-ref (CtEnvFrame.index stored)
+      (Maybe.Just names) (Map.get-maybe names name)
+      _
+        (let-do [result (the (Maybe CellId) (Maybe.Nothing))
+                 bindings (CtEnvFrame.bindings stored)
+                 i (Int.dec (Array.length bindings))]
+          (while-do (and (Int.>= i 0) (Maybe.nothing? &result))
+            (let [binding (Array.unsafe-nth bindings i)]
+              (when (= (CtEnvBinding.name binding) name)
+                (set! result (Maybe.Just @(CtEnvBinding.cell binding)))))
+            (set! i (Int.dec i)))
+          result)))
+
+  (doc begin-reads! "starts recording the names looked up and the cells whose
+values are read, in any store, until `end-reads!`.")
+  (defn begin-reads! []
+    (do
+      (set! *ct-env-recording* true)
+      (set! *ct-env-read-names* (Set.create))
+      (set! *ct-env-read-cells* (Set.create))
+      (set! *ct-env-read-keys* (Set.create))))
+
+  (doc end-reads! "stops recording and returns what was read since
+`begin-reads!`.")
+  (defn end-reads! []
+    (let-do [reads (CtEnvReads.init @&*ct-env-read-names*
+                                    @&*ct-env-read-cells*
+                                    @&*ct-env-read-keys*)]
+      (set! *ct-env-recording* false)
+      (set! *ct-env-read-names* (Set.create))
+      (set! *ct-env-read-cells* (Set.create))
+      (set! *ct-env-read-keys* (Set.create))
+      reads))
+
+  (doc read-key! "records a read of `key`, if reads are being recorded. Callers
+use keys for state they keep outside the store, such as a macro or a module.")
+  (defn read-key! [key]
+    (when *ct-env-recording* (Set.put! &*ct-env-read-keys* key)))
+
+  (private read-name!)
+  (hidden read-name!)
+  (defn read-name! [name]
+    (when *ct-env-recording* (Set.put! &*ct-env-read-names* name)))
+
+  (private local-cell-unrecorded)
+  (hidden local-cell-unrecorded)
+  (defn local-cell-unrecorded [store frame name]
+    (match (frame-of store frame)
+      (Maybe.Just stored) (frame-cell (Rc.value-ref &stored) name)
+      (Maybe.Nothing) (Maybe.Nothing)))
+
   (doc local-cell "the cell bound to `name` in exactly this frame, without its
 imports or lexical parents.")
   (defn local-cell [store frame name]
-    (if (valid-frame? store frame)
-      (let [stored (Array.unsafe-nth (CtEnvStore.frames store)
-                                     @(FrameId.index frame))]
-        (match-ref (CtEnvFrame.index stored)
-          (Maybe.Just names) (Map.get-maybe names name)
-          _
-            (let-do [result (the (Maybe CellId) (Maybe.Nothing))
-                     bindings (CtEnvFrame.bindings stored)
-                     i (Int.dec (Array.length bindings))]
-              (while-do (Int.>= i 0)
-                (match-ref &result
-                  (Maybe.Nothing)
-                    (let [binding (Array.unsafe-nth bindings i)]
-                      (when (= (CtEnvBinding.name binding) name)
-                        (set! result (Maybe.Just @(CtEnvBinding.cell binding)))))
-                  (Maybe.Just _) ())
-                (set! i (Int.dec i)))
-              result)))
-      (Maybe.Nothing)))
+    (do (read-name! name) (local-cell-unrecorded store frame name)))
+
+  (private touch!)
+  (hidden touch!)
+  (doc touch! "saves the number of bindings and imports of `frame` before its
+first change since the last `collect!`. Frames created since then are not
+tracked.")
+  (defn touch! [store frame]
+    (let [id (FrameId.id frame)]
+      (unless (or
+          (Set.contains? (CtEnvStore.fresh-frames store) id)
+          (Map.contains? (CtEnvStore.touched store) id))
+        (match (frame-of store frame)
+          (Maybe.Just stored)
+            (Map.put! (CtEnvStore.touched store)
+                      id
+                      &(CtEnvTouch.init
+                        (Array.length
+                          (CtEnvFrame.bindings (Rc.value-ref &stored)))
+                        (Array.length
+                          (CtEnvFrame.imports (Rc.value-ref &stored)))))
+          (Maybe.Nothing) ()))))
+
+  (private update-frame!)
+  (hidden update-frame!)
+  (doc update-frame! "calls `change` on the frame `frame` of `store`. If the
+frame is shared with a copy of the store, it is copied first, so the copy does
+not see the change.")
+  (defn update-frame! [store frame change]
+    (let-do [id (FrameId.id frame)
+             _ignored-touch (touch! store frame)
+             shared (Map.value-ref! (CtEnvStore.frames store)
+                                    id
+                                    &(fn [stored] (not (Rc.unique? stored)))
+                                    false)]
+      (when shared
+        (match (frame-of store frame)
+          (Maybe.Just stored)
+            (Map.put! (CtEnvStore.frames store)
+                      id
+                      &(Rc.new @(Rc.value-ref &stored)))
+          (Maybe.Nothing) ()))
+      (Map.update-value! (CtEnvStore.frames store)
+                         id
+                         &(fn [stored] (~change (Rc.value-ref stored))))))
 
   (private record-binding!)
   (hidden record-binding!)
-  (doc record-binding! "appends a binding and keeps the frame's name index in
-step, building it the first time the frame outgrows a scan. A later binding
-of a name shadows an earlier one, which the index reproduces by overwriting
-the entry.")
+  (doc record-binding! "appends a binding and updates the frame's name index.
+The index is built once the frame has too many bindings for a linear scan. A
+later binding of a name shadows an earlier one, so it overwrites the index
+entry. If the frame is older than the last `collect!`, the bound cell is added
+to `roots`.")
   (defn record-binding! [store frame name cell]
-    (let-do [stored (Array.unsafe-nth (CtEnvStore.frames store)
-                                      @(FrameId.index frame))]
-      (Array.push-back! (CtEnvFrame.bindings stored)
-                        (CtEnvBinding.init @name @cell))
-      (match-ref (CtEnvFrame.index stored)
-        (Maybe.Just names) (ignore (Map.put! names name cell))
-        _
-          (when (Int.>
-              (Array.length (CtEnvFrame.bindings stored))
-              (index-threshold))
-            (let-do [names (the (Map String CellId) (Map.create))
-                     bindings (CtEnvFrame.bindings stored)
-                     n (Array.length bindings)]
-              (for [i 0 n]
-                (let [binding (Array.unsafe-nth bindings i)]
-                  (ignore
-                    (Map.put! &names
-                              (CtEnvBinding.name binding)
-                              (CtEnvBinding.cell binding)))))
-              (CtEnvFrame.set-index! stored (Maybe.Just names)))))))
+    (let-do [binding (CtEnvBinding.init @name @cell)]
+      (unless (Set.contains? (CtEnvStore.fresh-frames store) (FrameId.id frame))
+        (Array.push-back! (CtEnvStore.roots store) @cell))
+      (update-frame! store
+                     frame
+                     &(fn [stored]
+                       (do
+                         (Array.push-back! (CtEnvFrame.bindings stored)
+                                           @&binding)
+                         (match-ref (CtEnvFrame.index stored)
+                           (Maybe.Just names)
+                             (Map.put! names
+                                       (CtEnvBinding.name &binding)
+                                       (CtEnvBinding.cell &binding))
+                           _
+                             (when (Int.>
+                                 (Array.length (CtEnvFrame.bindings stored))
+                                 (index-threshold))
+                               (let-do [names (the (Map String CellId)
+                                                   (Map.create))
+                                        bindings (CtEnvFrame.bindings stored)]
+                                 (for [i 0 (Array.length bindings)]
+                                   (let [entry (Array.unsafe-nth bindings i)]
+                                     (Map.put! &names
+                                               (CtEnvBinding.name entry)
+                                               (CtEnvBinding.cell entry))))
+                                 (CtEnvFrame.set-index! stored
+                                                        (Maybe.Just names))))))))))
 
   (doc bind-cell! "binds `name` in `frame` to the existing cell `cell`.
 Returns false if the frame or the cell does not exist.")
@@ -163,23 +330,26 @@ Returns false if the frame or the cell does not exist.")
       (do (record-binding! store frame name cell) true)
       false))
 
+  (private add-cell!)
+  (hidden add-cell!)
+  (defn add-cell! [store value]
+    (let-do [id (next-id!)]
+      (Map.put! (CtEnvStore.cells store) &id &(Rc.new value))
+      (Set.put! (CtEnvStore.fresh-cells store) &id)
+      (CellId.init id)))
+
   (doc define! "allocates a cell holding `value`, binds `name` to it in
 `frame` and returns the cell. A later definition of the same name shadows this
 one.")
   (defn define! [store frame name value]
-    (let-do [cell (CellId.init (Array.length (CtEnvStore.cells store)))]
-      (Array.push-back! (CtEnvStore.cells store)
-                        (CtEnvCell.init (Box.init value)))
+    (let-do [cell (add-cell! store value)]
       (ignore (bind-cell! store frame name &cell))
       cell))
 
-  (doc define-local! "is `define!` without changing the epoch. It is for
-names that no cached lookup can refer to, such as parameters and `let`
-bindings.")
+  (doc define-local! "is `define!` without changing the epoch. It is for names
+that no cached lookup can refer to, such as parameters and `let` bindings.")
   (defn define-local! [store frame name value]
-    (let-do [cell (CellId.init (Array.length (CtEnvStore.cells store)))]
-      (Array.push-back! (CtEnvStore.cells store)
-                        (CtEnvCell.init (Box.init value)))
+    (let-do [cell (add-cell! store value)]
       (ignore (bind-cell-local! store frame name &cell))
       cell))
 
@@ -189,10 +359,15 @@ transitive. Returns false if either frame does not exist.")
   (defn add-import! [store frame imported]
     (if (and (valid-frame? store frame) (valid-frame? store imported))
       (do
-        (Array.push-back!
-          (CtEnvFrame.imports
-            (Array.unsafe-nth (CtEnvStore.frames store) @(FrameId.index frame)))
-          @imported)
+        (when (and
+            (not
+              (Set.contains? (CtEnvStore.fresh-frames store) (FrameId.id frame)))
+            (Set.contains? (CtEnvStore.fresh-frames store) (FrameId.id imported)))
+          (Array.push-back! (CtEnvStore.imported store) @imported))
+        (update-frame! store
+                       frame
+                       &(fn [stored]
+                         (Array.push-back! (CtEnvFrame.imports stored) @imported)))
         (bump! store)
         true)
       false))
@@ -200,97 +375,91 @@ transitive. Returns false if either frame does not exist.")
   (doc local-bindings "returns the bindings made directly in `frame`, oldest
 first, including shadowed ones.")
   (defn local-bindings [store frame]
-    (if (valid-frame? store frame)
-      (Array.copy
-        (CtEnvFrame.bindings
-          (Array.unsafe-nth (CtEnvStore.frames store) @(FrameId.index frame))))
-      (the (Array CtEnvBinding) [])))
+    (match (frame-of store frame)
+      (Maybe.Just stored) @(CtEnvFrame.bindings (Rc.value-ref &stored))
+      (Maybe.Nothing) (the (Array CtEnvBinding) [])))
 
   (doc parent-frame "the frame `frame` was created inside, if it has one.")
   (defn parent-frame [store frame]
-    (if (valid-frame? store frame)
-      @(CtEnvFrame.parent
-        (Array.unsafe-nth (CtEnvStore.frames store) @(FrameId.index frame)))
-      (the (Maybe FrameId) (Maybe.Nothing))))
+    (match (frame-of store frame)
+      (Maybe.Just stored) @(CtEnvFrame.parent (Rc.value-ref &stored))
+      (Maybe.Nothing) (the (Maybe FrameId) (Maybe.Nothing))))
 
   (doc imports "returns the frames imported directly into `frame`.")
   (defn imports [store frame]
-    (if (valid-frame? store frame)
-      (Array.copy
-        (CtEnvFrame.imports
-          (Array.unsafe-nth (CtEnvStore.frames store) @(FrameId.index frame))))
-      (the (Array FrameId) [])))
+    (match (frame-of store frame)
+      (Maybe.Just stored) @(CtEnvFrame.imports (Rc.value-ref &stored))
+      (Maybe.Nothing) (the (Array FrameId) [])))
 
   (private lookup-cell-depth)
   (hidden lookup-cell-depth)
   (defn lookup-cell-depth [store frame name depth]
-    (if (or (not (valid-frame? store frame))
-            (Int.> depth (Array.length (CtEnvStore.frames store))))
-      (CtEnvLookup.Missing)
-      (match (local-cell store frame name)
-        (Maybe.Just cell) (CtEnvLookup.Found cell)
-        (Maybe.Nothing)
-          (let [stored (Array.unsafe-nth (CtEnvStore.frames store)
-                                         @(FrameId.index frame))]
-            (let-do [result (the CtEnvLookup (CtEnvLookup.Missing))
-                     imports (CtEnvFrame.imports stored)
-                     n (Array.length imports)]
-              (for [i 0 n]
-                (match-ref &result
-                  (CtEnvLookup.Ambiguous) ()
-                  _
-                    (match (local-cell store (Array.unsafe-nth imports i) name)
-                      (Maybe.Just imported-cell)
-                        (match-ref &result
-                          (CtEnvLookup.Missing)
-                            (set! result (CtEnvLookup.Found imported-cell))
-                          (CtEnvLookup.Found prior-cell)
-                            (when (/= @(CellId.index prior-cell)
-                                      @(CellId.index &imported-cell))
-                              (set! result (CtEnvLookup.Ambiguous)))
-                          (CtEnvLookup.Ambiguous) ())
-                      (Maybe.Nothing) ())))
-              (match result
-                (CtEnvLookup.Found cell) (CtEnvLookup.Found cell)
-                (CtEnvLookup.Ambiguous) (CtEnvLookup.Ambiguous)
-                (CtEnvLookup.Missing)
-                  (match-ref (CtEnvFrame.parent stored)
-                    (Maybe.Just parent)
-                      (lookup-cell-depth store parent name (Int.inc depth))
-                    (Maybe.Nothing) (CtEnvLookup.Missing))))))))
+    (match (frame-of store frame)
+      (Maybe.Nothing) (CtEnvLookup.Missing)
+      (Maybe.Just shared)
+        (let [stored (Rc.value-ref &shared)]
+          (if (Int.> depth (Map.length (CtEnvStore.frames store)))
+            (CtEnvLookup.Missing)
+            (match (frame-cell stored name)
+              (Maybe.Just cell) (CtEnvLookup.Found cell)
+              (Maybe.Nothing)
+                (let-do [result (the CtEnvLookup (CtEnvLookup.Missing))
+                         imports (CtEnvFrame.imports stored)]
+                  (for [i 0 (Array.length imports)]
+                    (match-ref &result
+                      (CtEnvLookup.Ambiguous) ()
+                      _
+                        (match (local-cell-unrecorded store
+                                                      (Array.unsafe-nth imports
+                                                                        i)
+                                                      name)
+                          (Maybe.Just imported-cell)
+                            (match-ref &result
+                              (CtEnvLookup.Missing)
+                                (set! result (CtEnvLookup.Found imported-cell))
+                              (CtEnvLookup.Found prior-cell)
+                                (when (/= @(CellId.id prior-cell)
+                                          @(CellId.id &imported-cell))
+                                  (set! result (CtEnvLookup.Ambiguous)))
+                              (CtEnvLookup.Ambiguous) ())
+                          (Maybe.Nothing) ())))
+                  (match result
+                    (CtEnvLookup.Missing)
+                      (match-ref (CtEnvFrame.parent stored)
+                        (Maybe.Just parent)
+                          (lookup-cell-depth store parent name (Int.inc depth))
+                        (Maybe.Nothing) (CtEnvLookup.Missing))
+                    found found)))))))
 
   (doc lookup-status "resolves a name while preserving ambiguity.")
-  (defn lookup-status [store frame name] (lookup-cell-depth store frame name 0))
+  (defn lookup-status [store frame name]
+    (do (read-name! name) (lookup-cell-depth store frame name 0)))
 
-  (doc lookup-cell "looks up `name` from `frame`. Returns `Nothing` if the
-name is missing or ambiguous.")
+  (doc lookup-cell "looks up `name` from `frame`. Returns `Nothing` if the name
+is missing or ambiguous.")
   (defn lookup-cell [store frame name]
     (match (lookup-status store frame name)
       (CtEnvLookup.Found cell) (Maybe.Just cell)
       _ (Maybe.Nothing)))
 
-  (doc cell-index "the raw index of a cell, for callers that cache it.")
-  (defn cell-index [cell] @(CellId.index cell))
+  (doc cell-key "returns the key of a cell, for callers that cache it.")
+  (defn cell-key [cell] @(CellId.id cell))
 
-  (doc cell-at "rebuilds a cell id from a cached index.")
-  (defn cell-at [index] (CellId.init index))
+  (doc cell-at "rebuilds a cell id from a cached key.")
+  (defn cell-at [key] (CellId.init key))
 
-  (doc peek-cell "borrows the value in a cell. Unlike `read-cell`, it does
-not check that the cell exists.")
-  (defn peek-cell [store cell]
-    (Box.peek
-      (CtEnvCell.value
-        (Array.unsafe-nth (CtEnvStore.cells store) @(CellId.index cell)))))
+  (doc shared-cell "returns the value in a cell, shared with the store, if the
+cell exists.")
+  (defn shared-cell [store cell]
+    (do
+      (when *ct-env-recording* (Set.put! &*ct-env-read-cells* (CellId.id cell)))
+      (Map.get-maybe (CtEnvStore.cells store) (CellId.id cell))))
 
   (doc read-cell "copies the value in a cell.")
   (defn read-cell [store cell]
-    (if (valid-cell? store cell)
-      (Maybe.Just
-        (copy
-          (Box.peek
-            (CtEnvCell.value
-              (Array.unsafe-nth (CtEnvStore.cells store) @(CellId.index cell))))))
-      (Maybe.Nothing)))
+    (match (shared-cell store cell)
+      (Maybe.Just value) (Maybe.Just @(Rc.value-ref &value))
+      (Maybe.Nothing) (Maybe.Nothing)))
 
   (doc lookup "resolves `name` and copies its value.")
   (defn lookup [store frame name]
@@ -298,13 +467,16 @@ not check that the cell exists.")
       (Maybe.Just cell) (read-cell store &cell)
       (Maybe.Nothing) (Maybe.Nothing)))
 
-  (doc write-cell! "replaces the value in an existing cell.")
+  (doc write-cell! "replaces the value in an existing cell. A cell older than
+the last `collect!` is added to `roots` and `written`.")
   (defn write-cell! [store cell value]
     (if (valid-cell? store cell)
       (do
-        (CtEnvCell.set-value!
-          (Array.unsafe-nth (CtEnvStore.cells store) @(CellId.index cell))
-          (Box.init value))
+        (unless-do (Set.contains? (CtEnvStore.fresh-cells store)
+                                  (CellId.id cell))
+          (Array.push-back! (CtEnvStore.roots store) @cell)
+          (Set.put! (CtEnvStore.written store) (CellId.id cell)))
+        (Map.put! (CtEnvStore.cells store) (CellId.id cell) &(Rc.new value))
         true)
       false))
 
@@ -312,4 +484,176 @@ not check that the cell exists.")
   (defn set! [store frame name value]
     (match (lookup-cell store frame name)
       (Maybe.Just cell) (write-cell! store &cell value)
-      (Maybe.Nothing) false)))
+      (Maybe.Nothing) false))
+
+  (private reach-frame!)
+  (hidden reach-frame!)
+  (defn reach-frame! [store frame kept pending]
+    (when-do (and
+        (Set.contains? (CtEnvStore.fresh-frames store) (FrameId.id frame))
+        (not (Set.contains? kept (FrameId.id frame))))
+      (Set.put! kept (FrameId.id frame))
+      (Array.push-back! pending @frame)))
+
+  (private reach-value!)
+  (hidden reach-value!)
+  (defn reach-value! [store cell reach kept pending]
+    (match (shared-cell store cell)
+      (Maybe.Just value)
+        (let [frames (~reach (Rc.value-ref &value))]
+          (for [i 0 (Array.length &frames)]
+            (reach-frame! store (Array.unsafe-nth &frames i) kept pending)))
+      (Maybe.Nothing) ()))
+
+  (doc collect! "garbage-collects the frames and cells created since the last
+`collect!`. A frame or cell survives if it is reachable from `roots` (frames the
+caller holds) or from a frame or cell that existed before. `reach` returns the
+frames a value refers to. Nothing that survives refers to a dropped frame or
+cell, so later lookups cannot reach one.")
+  (defn collect! [store roots reach]
+    (let-do [kept (the (Set Int) (Set.create))
+             pending (the (Array FrameId) [])]
+      (for [i 0 (Array.length roots)]
+        (reach-frame! store (Array.unsafe-nth roots i) &kept &pending))
+      (for [i 0 (Array.length (CtEnvStore.imported store))]
+        (reach-frame! store
+                      (Array.unsafe-nth (CtEnvStore.imported store) i)
+                      &kept
+                      &pending))
+      (for [i 0 (Array.length (CtEnvStore.roots store))]
+        (reach-value! store
+                      (Array.unsafe-nth (CtEnvStore.roots store) i)
+                      reach
+                      &kept
+                      &pending))
+      (while-do (not (Array.empty? &pending))
+        (let-do [frame (Array.pop-back! &pending)]
+          (match (frame-of store &frame)
+            (Maybe.Just shared)
+              (let-do [stored (Rc.value-ref &shared)]
+                (match-ref (CtEnvFrame.parent stored)
+                  (Maybe.Just parent) (reach-frame! store parent &kept &pending)
+                  (Maybe.Nothing) ())
+                (for [i 0 (Array.length (CtEnvFrame.imports stored))]
+                  (reach-frame! store
+                                (Array.unsafe-nth (CtEnvFrame.imports stored) i)
+                                &kept
+                                &pending))
+                (for [i 0 (Array.length (CtEnvFrame.bindings stored))]
+                  (reach-value! store
+                                (CtEnvBinding.cell
+                                  (Array.unsafe-nth (CtEnvFrame.bindings stored)
+                                                    i))
+                                reach
+                                &kept
+                                &pending)))
+            (Maybe.Nothing) ())))
+      (let-do [live (the (Set Int) (Set.create))
+               fresh-frames (Set.to-array (CtEnvStore.fresh-frames store))
+               fresh-cells (Set.to-array (CtEnvStore.fresh-cells store))]
+        (for [i 0 (Array.length &fresh-frames)]
+          (let [id (Array.unsafe-nth &fresh-frames i)]
+            (if (Set.contains? &kept id)
+              (let [bindings (local-bindings store &(FrameId.init @id))]
+                (for [j 0 (Array.length &bindings)]
+                  (Set.put! &live
+                            (CellId.id
+                              (CtEnvBinding.cell (Array.unsafe-nth &bindings j))))))
+              (Map.remove! (CtEnvStore.frames store) id))))
+        (for [i 0 (Array.length (CtEnvStore.roots store))]
+          (Set.put! &live
+                    (CellId.id (Array.unsafe-nth (CtEnvStore.roots store) i))))
+        (for [i 0 (Array.length &fresh-cells)]
+          (let [id (Array.unsafe-nth &fresh-cells i)]
+            (unless (Set.contains? &live id)
+              (Map.remove! (CtEnvStore.cells store) id)))))
+      (CtEnvStore.set-fresh-frames! store (Set.create))
+      (CtEnvStore.set-fresh-cells! store (Set.create))
+      (CtEnvStore.set-roots! store [])
+      (CtEnvStore.set-imported! store [])
+      (CtEnvStore.set-touched! store (Map.create))
+      (CtEnvStore.set-written! store (Set.create))))
+
+  (doc collect-effect! "runs `collect!` and returns the changes made to `store`
+since the previous one, as a `CtEnvEffect`: the new frames and cells that
+survived, the bindings and imports added to older frames, and the values written
+to older cells. The effect shares them with the store.")
+  (defn collect-effect! [store roots reach]
+    (let-do [made-frames (Set.to-array (CtEnvStore.fresh-frames store))
+             made-cells (Set.to-array (CtEnvStore.fresh-cells store))
+             touched (Map.to-array (CtEnvStore.touched store))
+             written-cells (Set.to-array (CtEnvStore.written store))
+             frames (the (Array (Pair Int (Rc CtEnvFrame))) [])
+             cells (the (Array (Pair Int (Rc a))) [])
+             appended (the (Array CtEnvAppend) [])
+             written (the (Array (Pair Int (Rc a))) [])]
+      (collect! store roots reach)
+      (Array.sort! &made-frames)
+      (Array.sort! &made-cells)
+      (for [i 0 (Array.length &made-frames)]
+        (let [id (Array.unsafe-nth &made-frames i)]
+          (match (Map.get-maybe (CtEnvStore.frames store) id)
+            (Maybe.Just kept) (Array.push-back! &frames (Pair.init @id kept))
+            (Maybe.Nothing) ())))
+      (for [i 0 (Array.length &made-cells)]
+        (let [id (Array.unsafe-nth &made-cells i)]
+          (match (Map.get-maybe (CtEnvStore.cells store) id)
+            (Maybe.Just kept) (Array.push-back! &cells (Pair.init @id kept))
+            (Maybe.Nothing) ())))
+      (for [i 0 (Array.length &touched)]
+        (let [entry (Array.unsafe-nth &touched i)
+              id (Pair.a entry)
+              before (Pair.b entry)]
+          (match (Map.get-maybe (CtEnvStore.frames store) id)
+            (Maybe.Just now)
+              (let [stored (Rc.value-ref &now)]
+                (Array.push-back! &appended
+                                  (CtEnvAppend.init @id
+                                                    (Array.suffix (CtEnvFrame.bindings stored)
+                                                                  @(CtEnvTouch.bindings before))
+                                                    (Array.suffix (CtEnvFrame.imports stored)
+                                                                  @(CtEnvTouch.imports before)))))
+            (Maybe.Nothing) ())))
+      (for [i 0 (Array.length &written-cells)]
+        (let [id (Array.unsafe-nth &written-cells i)]
+          (match (Map.get-maybe (CtEnvStore.cells store) id)
+            (Maybe.Just value) (Array.push-back! &written (Pair.init @id value))
+            (Maybe.Nothing) ())))
+      (CtEnvEffect.init frames cells appended written)))
+
+  (doc apply-effect! "replays `effect` on `store`. `effect` is the result of
+`collect-effect!` on another store. Its frames and cells are added (shared, not
+copied), its bindings and imports are appended to the frames that already exist,
+and its writes are applied to the cells that already exist. The store treats the
+replayed changes as older than its last `collect!`.")
+  (defn apply-effect! [store effect]
+    (do
+      (for [i 0 (Array.length (CtEnvEffect.frames effect))]
+        (let [entry (Array.unsafe-nth (CtEnvEffect.frames effect) i)]
+          (Map.put! (CtEnvStore.frames store) (Pair.a entry) (Pair.b entry))))
+      (for [i 0 (Array.length (CtEnvEffect.cells effect))]
+        (let [entry (Array.unsafe-nth (CtEnvEffect.cells effect) i)]
+          (Map.put! (CtEnvStore.cells store) (Pair.a entry) (Pair.b entry))))
+      (for [i 0 (Array.length (CtEnvEffect.appended effect))]
+        (let-do [entry (Array.unsafe-nth (CtEnvEffect.appended effect) i)
+                 frame (FrameId.init @(CtEnvAppend.frame entry))]
+          (for [j 0 (Array.length (CtEnvAppend.bindings entry))]
+            (let [binding (Array.unsafe-nth (CtEnvAppend.bindings entry) j)]
+              (record-binding! store
+                               &frame
+                               (CtEnvBinding.name binding)
+                               (CtEnvBinding.cell binding))))
+          (for [j 0 (Array.length (CtEnvAppend.imports entry))]
+            (let [imported @(Array.unsafe-nth (CtEnvAppend.imports entry) j)]
+              (update-frame! store
+                             &frame
+                             &(fn [stored]
+                               (Array.push-back! (CtEnvFrame.imports stored)
+                                                 @&imported)))))))
+      (for [i 0 (Array.length (CtEnvEffect.written effect))]
+        (let [entry (Array.unsafe-nth (CtEnvEffect.written effect) i)]
+          (Map.put! (CtEnvStore.cells store) (Pair.a entry) (Pair.b entry))))
+      (CtEnvStore.set-roots! store [])
+      (CtEnvStore.set-touched! store (Map.create))
+      (CtEnvStore.set-written! store (Set.create))
+      (bump! store))))

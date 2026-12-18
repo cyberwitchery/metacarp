@@ -80,17 +80,23 @@ phase_tasks() {
   emit_task . carp-session/test/prepared.carp normal
   emit_task . carp-session/test/core.carp normal
   emit_task . carp-session/test/memory.carp memory
-  emit_task . carp-session/test/editing.carp normal
+  emit_task . carp-session/test/program.carp normal
+  emit_task . carp-session/test/oracle.carp normal
   emit_task . test/driver-load.carp normal
   emit_task . test/wasm.carp normal
 
   for directory in \
     carp-graph carp-c-abi carp-primitives carp-module carp-ct-env \
     carp-ct-eval carp-ir carp-resolve carp-types carp-infer carp-specialize \
-    carp-ownership carp-backend carp-expand carp-source carp-repl carp-views carp-frontend
+    carp-ownership carp-backend carp-expand carp-source carp-repl carp-views carp-frontend \
+    carp-program carp-lsp
   do
     for test_file in "$repo_root/$directory"/test/*.carp; do
-      emit_task "$directory" "${test_file#"$repo_root/$directory/"}" normal
+      # a module's memory.carp checks allocation balance, which needs
+      # --log-memory
+      mode=normal
+      [[ "$test_file" == */memory.carp ]] && mode=memory
+      emit_task "$directory" "${test_file#"$repo_root/$directory/"}" "$mode"
     done
   done
 }

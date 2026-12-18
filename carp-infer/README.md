@@ -2,9 +2,11 @@
 
 `carp-infer` performs hindley–milner-style inference for the resolved core
 subset. it handles calls, conditionals, lexical lets, lambdas, and explicit
-annotations. top-level definitions are predeclared, inferred as one recursive
-group, unified, then generalized. it records global call signatures together
-with the final substitution for specialization.
+annotations. top-level functions and values are inferred in dependency order:
+each group of mutually recursive definitions is predeclared, inferred together,
+unified and generalized before the definitions that refer to it. a value is
+typed by its body, so each use can instantiate it at its own type. inference
+also records the solved types of global calls, for specialization.
 
 registered builtins and interface signatures seed the inference environment as
 polymorphic schemes. declaration variables use a separate identity space, so
@@ -18,23 +20,14 @@ instantiation, unification, and the final solver snapshot.
 local let-bound and top-level value lifetimes are not generalized, so repeated
 uses retain one borrow identity. string and pattern literals carry `static`.
 
-two entries build on earlier inference. `Infer.module-against` infers a
-transient module against the schemes of a warm base, which the session uses
-for each cell. `Infer.module-resumable` and `Infer.module-from-base` instead
-continue one run: the first infers a module and keeps what the second needs,
-and the second infers a larger module that only adds definitions by inferring
-the additions alone, on the base's substitution and with fresh variables past
-the base's, so the result carries one substitution for both halves. when an
-addition takes over the id of a builtin that existing code or an overload
-refers to, it infers the whole module instead. the driver uses this for the
-module `close-generics` extends.
-
-`analysis.carp` owns normalized inference traces and their append-only session
-storage. `InferenceAnalysis.normalize` applies the producing run’s substitution
-and returns `NormalizedAnalysis`, which has no substitution. only normalized
-analyses can be appended together; `append-inferred` normalizes each input
-before returning an ordinary inference result. batch inference retains its
-solver snapshot until this explicit conversion.
+`Infer.module-recovering` is the entry point the compiler uses. it infers a
+module against given schemes for the globals that the module refers to but does
+not define, which lets a program infer only the definitions affected by an
+edit. it recovers from errors: an expression that fails to type gets the type
+its context expects, a group of definitions that fails keeps its declared
+signatures, and in both cases no further error is reported for the code that
+uses them. `Infer.module` does the same without outside schemes and fails at
+the first error.
 
 ownership constraints and full carp type syntax remain later gates.
 

@@ -1,4 +1,4 @@
-(load "carp-frontend/carp-frontend.carp")
+(load "carp-program/carp-program.carp")
 (load "carp-ownership/ref-lift.carp")
 (load "carp-backend/symbols.carp")
 
@@ -83,9 +83,8 @@ ownership needs and specializes again, until no demand is new.")
                                                seeds
                                                known)
           (Result.Success incremental)
-            (let-do [specialized (RefLift.module-with-source-map
-                       (IncrementalSpecialization.module &incremental)
-                       *want-source-map*)]
+            (let-do [specialized (RefLift.module
+                       (IncrementalSpecialization.module &incremental))]
               (IncrementalSpecialization.set-module! &incremental specialized)
               (match (Ownership.prepare
                   (IncrementalSpecialization.module &incremental)
@@ -318,56 +317,28 @@ source map. Nodes in files this compilation did not read are left out.")
   (hidden backend-line-map)
   (defn backend-line-map []
     (let-do [nodes (CoreProvenance.nodes &*source-map*)
-             count (Array.length nodes)
-             highest -1]
-      (for [i 0 count]
-        (let [id @(NodeProvenance.id (Array.unsafe-nth nodes i))]
-          (when (Int.> id highest) (set! highest id))))
-      (let-do [size (Int.inc (Int.max highest 0))
-               files (Array.replicate size &@"")
-               lines (Array.replicate size &-1)
-               columns (Array.replicate size &0)
-               ;; one index per file, built the first time a span points into it
-               indexed-names (the (Array String) [])
-               indexed-starts (the (Array (Array Int)) [])]
-        (for [i 0 count]
-          (let [node (Array.unsafe-nth nodes i)
-                span (NodeProvenance.span node)
-                id @(NodeProvenance.id node)
-                file (SourceSpan.source-id span)]
-            (when (and (Int.>= id 0) (Int.< id size))
-              (let-do [slot -1
-                       n (Array.length &indexed-names)]
-                (for [j 0 n]
-                  (when (String.= (Array.unsafe-nth &indexed-names j) file)
-                    (set! slot j)))
-                (when (Int.< slot 0)
-                  (match (text-of-file file)
-                    (Maybe.Just text)
-                      (do
-                        (Array.push-back! &indexed-names (String.copy file))
-                        (Array.push-back! &indexed-starts
-                                          (SourceLines.line-starts &text))
-                        (set! slot (Int.dec (Array.length &indexed-names))))
-                    (Maybe.Nothing) ()))
-                (when-do (Int.>= slot 0)
-                  (Array.aset! &files id (String.copy file))
-                  (let-do [starts (Array.unsafe-nth &indexed-starts slot)
-                           offset @(SourceSpan.start span)]
-                    (Array.aset! &lines id (SourceLines.line-at starts offset))
-                    (Array.aset! &columns
-                                 id
-                                 (SourceLines.column-at starts offset))))))))
-        (match (IO.getenv "CARP_DEBUG_SOURCE_MAP")
-          (Maybe.Just _)
-            (IO.errorln
-              &(fmt
-                "source map: %d nodes, ids up to %d, %d files indexed"
-                count
-                highest
-                (Array.length &indexed-names)))
-          (Maybe.Nothing) ())
-        (BackendLineMap.init files lines columns))))
+             map (BackendLineMap.empty)
+             ;; one index per file, built the first time a span points into it
+             indexed (the (Map String (Array Int)) (Map.create))]
+      (for [i 0 (Array.length nodes)]
+        (let-do [node (Array.unsafe-nth nodes i)
+                 span (NodeProvenance.span node)
+                 file (SourceSpan.source-id span)]
+          (unless (Map.contains? &indexed file)
+            (match (text-of-file file)
+              (Maybe.Just text)
+                (Map.put! &indexed file &(SourceLines.line-starts &text))
+              (Maybe.Nothing) ()))
+          (match (Map.get-maybe &indexed file)
+            (Maybe.Just starts)
+              (let [offset @(SourceSpan.start span)]
+                (BackendLineMap.put! &map
+                                     @(NodeProvenance.id node)
+                                     file
+                                     (SourceLines.line-at &starts offset)
+                                     (SourceLines.column-at &starts offset)))
+            (Maybe.Nothing) ())))
+      map))
 
   (private lower-owned)
   (hidden lower-owned)
@@ -619,12 +590,49 @@ unreachable root is an error.")
                                        (Maybe.Nothing))))
             (Result.Error error) (Result.Error error)))))
 
-  (doc lower-module-full "runs `module` through the pipeline to a
-`BackendModule`, without rendering C. The functions in `check-names` are
-specialized even if nothing calls them. If `echo` is true, top-level results are
-printed.")
-  (defn lower-module-full [module config check-names echo]
-    (match (CompilerFrontend.infer-module-with module config)
+  (doc program-error "returns the first diagnostic of `program`, in program
+order, as a compile error, if it has one.")
+  (defn program-error [program]
+    (let [found (Program.all-diagnostics program)]
+      (if (Array.empty? &found)
+        (the (Maybe CompileError) (Maybe.Nothing))
+        (let [first (Array.unsafe-nth &found 0)]
+          (Maybe.Just
+            (CompileError.init @(Diagnostic.phase first)
+                               @(Diagnostic.message first)
+                               @(Diagnostic.span first)))))))
+
+  (doc annotate-program "returns the module of `program` for lowering, with the
+derived definitions and the inference results. Fails with the first diagnostic
+of `program`, if it has any. It also sets the source map of the last compilation
+to that of `program`.")
+  (defn annotate-program [program]
+    (match (program-error program)
+      (Maybe.Just error) (Result.Error error)
+      (Maybe.Nothing)
+        (do
+          (set! *source-map* (Program.provenance program))
+          (match (Program.annotated program)
+            (Maybe.Just annotated) (Result.Success annotated)
+            (Maybe.Nothing)
+              (Result.Error
+                (CompileError.init @"validate"
+                                   @"the program's declarations cannot be prepared"
+                                   (Maybe.Nothing)))))))
+
+  (doc program-of-source "returns the program of the text `source`, without
+Core, expanded with `config`. Its spans have no file name.")
+  (defn program-of-source [source config]
+    (Program.derive
+      &[(ProgramInput.from-text @"" @source false)]
+      &(fn [requester target] (the (Maybe ProgramInput) (Maybe.Nothing)))
+      config))
+
+  (doc lower-program "runs `program` through the pipeline to a `BackendModule`,
+without rendering C. The functions in `check-names` are specialized even if
+nothing calls them. If `echo` is true, top-level results are printed.")
+  (defn lower-program [program check-names echo]
+    (match (annotate-program program)
       (Result.Success annotated)
         (lower-inferred-module-rooted (AnnotatedModule.core &annotated)
                                       (AnnotatedModule.inferred &annotated)
@@ -634,10 +642,40 @@ printed.")
                                       &backend-only)
       (Result.Error error) (Result.Error error)))
 
-  (doc compile-module-full "runs `module` through `lower-module-full` and
-renders it to C.")
-  (defn compile-module-full [module config check-names echo]
-    (match (lower-module-full module config check-names echo)
+  (doc program-of-sources "returns the program whose root is the source `root`
+in `sources`, without Core, expanded with `config`. A load form refers to a
+source by its path. The texts of the sources are kept, so that spans can be
+converted to lines and columns.")
+  (defn program-of-sources [sources root config]
+    (let-do [held @sources
+             text @""]
+      (set! *source-map-files* [])
+      (set! *source-map-texts* [])
+      (for [i 0 (Array.length sources)]
+        (let-do [source (Array.unsafe-nth sources i)]
+          (Array.push-back! &*source-map-files* @(ModuleSource.path source))
+          (Array.push-back! &*source-map-texts* @(ModuleSource.text source))
+          (when (String.= (ModuleSource.path source) root)
+            (set! text @(ModuleSource.text source)))))
+      (Program.derive
+        &[(ProgramInput.from-text @root text false)]
+        &(fn [requester target]
+          (let-do [found (the (Maybe ProgramInput) (Maybe.Nothing))]
+            (for [i 0 (Array.length &held)]
+              (let [source (Array.unsafe-nth &held i)]
+                (when (String.= (ModuleSource.path source) target)
+                  (set! found
+                        (Maybe.Just
+                          (ProgramInput.from-text @(ModuleSource.path source)
+                                                  @(ModuleSource.text source)
+                                                  false))))))
+            found))
+        config)))
+
+  (doc compile-program "runs `program` through `lower-program` and renders it to
+C.")
+  (defn compile-program [program check-names echo]
+    (match (lower-program program check-names echo)
       (Result.Success backend)
         (match (render-owned backend)
           (Result.Success c)
@@ -651,49 +689,55 @@ renders it to C.")
                                  (Maybe.Nothing))))
       (Result.Error error) (Result.Error error)))
 
-  (doc compile-module-checked "compiles `module` as `compile-module-with` does,
-and specializes the functions in `check-names` even if nothing calls them.")
-  (defn compile-module-checked [module config check-names]
-    (compile-module-full module config check-names false))
-
-  (doc compile-module-with "compiles the loaded `module` to C with `config`.")
-  (defn compile-module-with [module config]
-    (compile-module-checked module config &(the (Array String) [])))
-
-  (doc compile-module "compiles the loaded `module` to C with no prelude
-modules.")
-  (defn compile-module [module]
-    (let [config (ExpandConfig.init [])] (compile-module-with module &config)))
-
-  (doc compile-source-with "parses `source` and compiles it to C with `config`.")
-  (defn compile-source-with [source config]
-    (match (Surface.parse source)
-      (Result.Success module) (compile-module-with &module config)
-      (Result.Error error)
-        (Result.Error
-          (CompileError.init (String.copy "parse")
-                             (Parser.format-error &error)
-                             (Maybe.Nothing)))))
-
-  (doc compile-source "parses `source` and compiles it to C with no prelude
-modules.")
+  (doc compile-source "compiles the text `source` to C, without Core.")
   (defn compile-source [source]
-    (let [config (ExpandConfig.init [])] (compile-source-with source &config)))
+    (compile-program
+      &(program-of-source source &(ExpandConfig.init []))
+      &(the (Array String) [])
+      false))
 
-  (doc lower-source "parses `source` and lowers it to a `BackendModule`, without
-rendering C.")
+  (doc lower-source "lowers the text `source` to a `BackendModule`, without
+Core and without rendering C.")
   (defn lower-source [source]
-    (match (Surface.parse source)
-      (Result.Success module)
-        (lower-module-full &module
-                           &(ExpandConfig.init [])
-                           &(the (Array String) [])
-                           false)
-      (Result.Error error)
-        (Result.Error
-          (CompileError.init (String.copy "parse")
-                             (Parser.format-error &error)
-                             (Maybe.Nothing)))))
+    (lower-program
+      &(program-of-source source &(ExpandConfig.init []))
+      &(the (Array String) [])
+      false))
+
+  (doc plan-program "runs `program` through ownership planning, without
+lowering. The functions in `check-names` are planned even if nothing calls them.")
+  (defn plan-program [program check-names]
+    (match (annotate-program program)
+      (Result.Success annotated)
+        (let [core (AnnotatedModule.core &annotated)
+              inferred (AnnotatedModule.inferred &annotated)
+              context (Specialize.prepare core inferred)
+              seeds (Specialize.named-requests-with-context &context
+                                                            core
+                                                            inferred
+                                                            check-names)]
+          (match (specialize-closed-known &context
+                                          core
+                                          inferred
+                                          &seeds
+                                          &(the (Array Specialization) []))
+            (Result.Success concrete)
+              (Result.Success
+                (PlannedModule.init @core
+                                    @inferred
+                                    @(ConcretePlan.ownership &concrete)))
+            (Result.Error error) (Result.Error error)))
+      (Result.Error error) (Result.Error error)))
+
+  (doc compile-program-library "compiles `program` to C without a `main`, as
+`compile-inferred-library-roots` does.")
+  (defn compile-program-library [program roots]
+    (match (annotate-program program)
+      (Result.Success annotated)
+        (compile-inferred-library-roots (AnnotatedModule.core &annotated)
+                                        (AnnotatedModule.inferred &annotated)
+                                        roots)
+      (Result.Error error) (Result.Error error)))
 
   ; examples of the pipeline's artifacts. they live here because they need
   ; several phases at once.
@@ -716,7 +760,7 @@ rendering C.")
     ;; module it infers is a literal one, and it resolves
     (Result.from-success
       (Infer.module &(Resolve.a-resolved-module))
-      (InferredModule.init [] [] [] [] [] (TypeSubstitution.init [] [] []))))
+      (InferredModule.init [] [] [] [] [])))
 
   (doc an-inferred-scheme "is an example: the inferred type of a definition, as
 diagnostics write it.")
@@ -750,90 +794,4 @@ compile.")
     (match (CarpCompiler.compile-source "(defn main [] (undefined-name 1))")
       (Result.Error error) error
       (Result.Success _)
-        (CompileError.init @"none" @"this program compiles" (Maybe.Nothing))))
-
-  (doc compile-sources-with "loads `root` from the source registry `sources` and
-compiles it with `config`.")
-  (defn compile-sources-with [sources root config]
-    (do
-      ;; the texts outlive the loader here: a span is a byte offset, and only
-      ;; the file it points into can turn that into a line
-      (do
-        (set! *source-map-files* [])
-        (set! *source-map-texts* [])
-        (for [i 0 (Array.length sources)]
-          (let-do [source (Array.unsafe-nth sources i)]
-            (Array.push-back! &*source-map-files*
-                              (String.copy (ModuleSource.file source)))
-            (Array.push-back! &*source-map-texts*
-                              (String.copy (ModuleSource.text source))))))
-      (match (ModuleLoader.load sources root)
-        (Result.Success module) (compile-module-with &module config)
-        (Result.Error error)
-          (Result.Error
-            (CompileError.init (String.copy "load")
-                               (String.concat
-                                 &[(String.copy (ModuleError.path &error))
-                                   @": "
-                                   (String.copy (ModuleError.message &error))])
-                               (Maybe.Nothing))))))
-
-  (doc compile-sources "loads `root` from `sources` and compiles it with no
-prelude modules.")
-  (defn compile-sources [sources root]
-    (let [config (ExpandConfig.init [])]
-      (compile-sources-with sources root &config)))
-
-  (doc plan-module-checked "runs `module` through ownership planning, without
-lowering. The functions in `check-names` are planned even if nothing calls them.")
-  (defn plan-module-checked [module config check-names]
-    (match (CompilerFrontend.infer-module-with module config)
-      (Result.Success annotated)
-        (let [core (AnnotatedModule.core &annotated)
-              inferred (AnnotatedModule.inferred &annotated)
-              context (Specialize.prepare core inferred)
-              seeds (Specialize.named-requests-with-context &context
-                                                            core
-                                                            inferred
-                                                            check-names)]
-          (match (specialize-closed-known &context
-                                          core
-                                          inferred
-                                          &seeds
-                                          &(the (Array Specialization) []))
-            (Result.Success concrete)
-              (Result.Success
-                (PlannedModule.init @core
-                                    @inferred
-                                    @(ConcretePlan.ownership &concrete)))
-            (Result.Error error) (Result.Error error)))
-      (Result.Error error) (Result.Error error)))
-
-  (doc compile-module-library-full "compiles the loaded `module` to C without a
-`main`, as `compile-inferred-library-roots` does.")
-  (defn compile-module-library-full [module config roots]
-    (match (CompilerFrontend.infer-module-with module config)
-      (Result.Success annotated)
-        (compile-inferred-library-roots (AnnotatedModule.core &annotated)
-                                        (AnnotatedModule.inferred &annotated)
-                                        roots)
-      (Result.Error error) (Result.Error error)))
-  (doc infer-module-with "expands, resolves, validates, derives and infers the
-loaded `module`.")
-  (defn infer-module-with [module config]
-    (CompilerFrontend.infer-module-with module config))
-
-  (doc derive-module-for-inference "validates and derives the resolved `core`.")
-  (defn derive-module-for-inference [core]
-    (CompilerFrontend.derive-module-for-inference core))
-
-  (doc derive-module-for-inference-provenanced "derives a session module. User
-ids are kept, and generated ids come from `allocator`.")
-  (defn derive-module-for-inference-provenanced [resolved
-                                                 allocator
-                                                 fallback
-                                                 known-recursive]
-    (CompilerFrontend.derive-module-for-inference-provenanced resolved
-                                                              allocator
-                                                              fallback
-                                                              known-recursive)))
+        (CompileError.init @"none" @"this program compiles" (Maybe.Nothing)))))

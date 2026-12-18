@@ -444,6 +444,18 @@ class ReplTests(unittest.TestCase):
             terminal.send(b"\x03")
             terminal.next_prompt()
 
+    def test_documentation_describes_the_part_of_a_name_at_the_cursor(self):
+        with Terminal() as terminal:
+            terminal.send(b"(Int.inc 1)\x01")
+            terminal.send(b"\x06" * len("(In"))
+            terminal.send(b"\x1bOP")
+            terminal.until(b"Int : type")
+            terminal.send(b"\x06" * len("t.i"))
+            terminal.send(b"\x1bOP")
+            terminal.until(b"Int.inc : (Fn [Int] Int)")
+            terminal.send(b"\x03")
+            terminal.next_prompt()
+
     def test_type_annotations_do_not_query_the_value_namespace(self):
         with Terminal() as terminal:
             terminal.send(b"(let [a 42] (the a a))\x01")

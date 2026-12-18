@@ -1,0 +1,1594 @@
+; the language server, `metacarp lsp`. it speaks the language server protocol on
+; stdin and stdout. every file is checked as part of a program (see
+; `LspServer.check!`), and requests are answered from the records the compiler's
+; phases keep for that program.
+
+(load "../driver-load.carp")
+(load "../carp-repl/language-syntax.carp")
+(load "git@github.com:carpentry-org/json@0.7.2")
+
+(system-include "unistd.h")
+(system-include "errno.h")
+(system-include "fcntl.h")
+(system-include "poll.h")
+(system-include "string.h")
+(system-include "stdlib.h")
+(system-include "limits.h")
+(system-include "sys/wait.h")
+
+(defmodule LspNative
+  (doc read-byte "reads one byte from standard input, or -1 at its end.")
+  (deftemplate read-byte (Fn [] Int) "int $NAME(void)" "$DECL {
+  unsigned char c;
+  ssize_t n;
+  do { n = read(0, &c, 1); } while (n < 0 && errno == EINTR);
+  return n == 1 ? (int)c : -1;
+}")
+
+  (doc read-exact "reads `n` bytes from standard input. The result is shorter
+if the input ends first.")
+  (deftemplate read-exact (Fn [Int] String) "String $NAME(int n)" "$DECL {
+  char *buffer = CARP_MALLOC(n + 1);
+  int got = 0;
+  while (got < n) {
+    ssize_t r = read(0, buffer + got, n - got);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    got += r;
+  }
+  buffer[got] = 0;
+  return buffer;
+}")
+
+  (doc write-all "writes `text` to standard output.")
+  (deftemplate write-all
+               (Fn [(Ref String)] ())
+               "void $NAME(String *text)"
+               "$DECL {
+  size_t n = strlen(*text), done = 0;
+  while (done < n) {
+    ssize_t w = write(1, *text + done, n - done);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) return;
+    done += w;
+  }
+}")
+
+  (doc input-ready? "checks whether standard input has something to read.")
+  (deftemplate input-ready? (Fn [] Bool) "bool $NAME(void)" "$DECL {
+  struct pollfd p = { .fd = 0, .events = POLLIN };
+  return poll(&p, 1, 0) > 0;
+}")
+
+  (doc real-path "returns `path` with its symbolic links followed, or `path`
+itself if there is no such file.")
+  (deftemplate real-path
+               (Fn [(Ref String)] String)
+               "String $NAME(String *path)"
+               "$DECL {
+  char buffer[PATH_MAX];
+  String value = realpath(*path, buffer) == NULL ? *path : buffer;
+  return String_copy(&value);
+}")
+
+  (doc exists? "checks whether there is a file or directory at `path`.")
+  (deftemplate exists?
+               (Fn [(Ref String)] Bool)
+               "bool $NAME(String *path)"
+               "$DECL {
+  return access(*path, F_OK) == 0;
+}")
+
+  (doc git-origin "returns the url of the `origin` remote of the git repository
+in `directory`, or the empty string if it has none.")
+  (deftemplate git-origin
+               (Fn [(Ref String)] String)
+               "String $NAME(String *directory)"
+               "$DECL {
+  char buffer[4096];
+  size_t used = 0;
+  int fds[2];
+  buffer[0] = 0;
+  if (pipe(fds) == 0) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      int null = open(\"/dev/null\", O_WRONLY);
+      dup2(fds[1], 1);
+      if (null >= 0) dup2(null, 2);
+      close(fds[0]);
+      close(fds[1]);
+      execlp(\"git\", \"git\", \"-C\", *directory, \"config\", \"--get\",
+             \"remote.origin.url\", (char *)NULL);
+      _exit(127);
+    }
+    close(fds[1]);
+    if (pid > 0) {
+      int status;
+      while (used < sizeof(buffer) - 1) {
+        ssize_t r = read(fds[0], buffer + used, sizeof(buffer) - 1 - used);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        used += r;
+      }
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) { }
+    }
+    close(fds[0]);
+  }
+  while (used > 0 && (buffer[used - 1] == '\\n' || buffer[used - 1] == '\\r')) used--;
+  buffer[used] = 0;
+  String value = buffer;
+  return String_copy(&value);
+}"))
+
+(doc LspText "converts between the compiler's byte offsets and file paths and
+the protocol's positions and uris.")
+(defmodule LspText
+  (private hex-value)
+  (hidden hex-value)
+  (defn hex-value [c]
+    (let [n (Char.to-int c)]
+      (cond
+        (and (Int.>= n 48) (Int.<= n 57)) (Int.- n 48)
+        (and (Int.>= n 97) (Int.<= n 102)) (Int.- n 87)
+        (and (Int.>= n 65) (Int.<= n 70)) (Int.- n 55)
+        -1)))
+
+  (doc path-of-uri "returns the file path that the `file` uri `uri` names.")
+  (defn path-of-uri [uri]
+    (let-do [rest (if (String.starts-with? uri "file://")
+               (String.suffix uri 7)
+               @uri)
+             n (String.length &rest)
+             bytes (the (Array Byte) [])
+             i 0]
+      (while-do (Int.< i n)
+        (let [c (String.char-at &rest i)]
+          (if (and (Char.= c \%) (Int.< (Int.+ i 2) n))
+            (let [high (hex-value (String.char-at &rest (Int.+ i 1)))
+                  low (hex-value (String.char-at &rest (Int.+ i 2)))]
+              (if (or (Int.< high 0) (Int.< low 0))
+                (Array.push-back! &bytes (Byte.from-int (Char.to-int c)))
+                (do
+                  (Array.push-back! &bytes
+                                    (Byte.from-int (Int.+ (Int.* high 16) low)))
+                  (set! i (Int.+ i 2)))))
+            (Array.push-back! &bytes (Byte.from-int (Char.to-int c)))))
+        (set! i (Int.inc i)))
+      (String.from-bytes &bytes)))
+
+  (private plain?)
+  (hidden plain?)
+  (defn plain? [n]
+    (or (and (Int.>= n 48) (Int.<= n 57))
+        (or (and (Int.>= n 65) (Int.<= n 90))
+            (or (and (Int.>= n 97) (Int.<= n 122))
+                (or (Int.= n 45)
+                    (or (Int.= n 46)
+                        (or (Int.= n 95) (or (Int.= n 126) (Int.= n 47)))))))))
+
+  (doc uri-of-path "returns the `file` uri of the absolute path `path`.")
+  (defn uri-of-path [path]
+    (let-do [digits "0123456789ABCDEF"
+             bytes (the (Array Byte) [])
+             n (String.length path)]
+      (for [i 0 n]
+        (let [code (Char.to-int (String.char-at path i))]
+          (if (plain? code)
+            (Array.push-back! &bytes (Byte.from-int code))
+            (do
+              (Array.push-back! &bytes (Byte.from-int 37))
+              (Array.push-back! &bytes
+                                (Byte.from-int
+                                  (Char.to-int (String.char-at digits
+                                                               (Int./ code 16)))))
+              (Array.push-back! &bytes
+                                (Byte.from-int
+                                  (Char.to-int
+                                    (String.char-at digits (Int.mod code 16)))))))))
+      (String.append "file://" &(String.from-bytes &bytes))))
+
+  (doc position "returns the zero-based line and character of the byte `offset`
+in `text`. The character is counted in utf-16 code units, as the protocol
+requires.")
+  (defn position [text offset]
+    (let-do [line 0
+             character 0
+             n (Int.min offset (String.length text))]
+      (for [i 0 n]
+        (let [code (Char.to-int (String.char-at text i))]
+          (cond
+            (Int.= code 10)
+            (do (set! line (Int.inc line)) (set! character 0))
+            ; a continuation byte belongs to the character before it
+            (Int.= (Int.bit-and code 192) 128)
+            ()
+            ; four bytes of utf-8 are two code units of utf-16
+            (Int.>= code 240)
+            (set! character (Int.+ character 2))
+            (set! character (Int.inc character)))))
+      (Pair.init line character)))
+
+  (doc offset "returns the byte offset in `text` of the zero-based `line` and
+`character`, where the character is counted in utf-16 code units. A character
+past the end of the line is clamped to the end of the line.")
+  (defn offset [text line character]
+    (let-do [n (String.length text)
+             i 0
+             at-line 0
+             units 0]
+      (while-do (and (Int.< i n) (Int.< at-line line))
+        (when (Int.= (Char.to-int (String.char-at text i)) 10)
+          (set! at-line (Int.inc at-line)))
+        (set! i (Int.inc i)))
+      (while-do (and (Int.< i n)
+                     (and (Int.< units character)
+                          (not (Int.= (Char.to-int (String.char-at text i)) 10))))
+        (let [code (Char.to-int (String.char-at text i))]
+          (cond
+            (Int.= (Int.bit-and code 192) 128) ()
+            (Int.>= code 240) (set! units (Int.+ units 2))
+            (set! units (Int.inc units))))
+        (set! i (Int.inc i)))
+      ; the bytes that continue the last character belong to it
+      (while-do (and (Int.< i n)
+                     (Int.=
+                       (Int.bit-and (Char.to-int (String.char-at text i)) 192)
+                       128))
+        (set! i (Int.inc i)))
+      i))
+
+  (doc parameters "returns the byte range of each parameter type in the printed
+function type `type`, such as `(Fn [Int (Ref String)] Bool)`, in order. Returns
+an empty array if `type` is not a function type.")
+  (defn parameters [type]
+    (let-do [found (the (Array (Pair Int Int)) [])
+             depth 0
+             start -1
+             going (String.starts-with? type "(Fn [")
+             i 5]
+      (while-do (and going (Int.< i (String.length type)))
+        (let [c (String.char-at type i)]
+          (if (and (Int.= depth 0) (or (= c \space) (= c \])))
+            (do
+              (when (Int.>= start 0)
+                (Array.push-back! &found (Pair.init start i)))
+              (set! start -1)
+              (when (= c \]) (set! going false)))
+            (do
+              (when (Int.< start 0) (set! start i))
+              (when (or (= c \() (= c \[)) (set! depth (Int.inc depth)))
+              (when (or (= c \)) (= c \])) (set! depth (Int.dec depth))))))
+        (set! i (Int.inc i)))
+      found)))
+
+(doc LspProject "finds the program a source file belongs to.")
+(defmodule LspProject
+  (doc root-of "returns the nearest directory at or above the file `path` that
+contains a `.git`, or the empty string.")
+  (defn root-of [path]
+    (let-do [dir (dir-of path)
+             found @""
+             going true]
+      (while-do going
+        (cond
+          (or (String.empty? &dir) (String.= &dir ".")) (set! going false)
+          (LspNative.exists? &(String.append &dir "/.git"))
+            (do (set! found @&dir) (set! going false))
+          (let [parent (dir-of &dir)]
+            (if (String.= &parent &dir) (set! going false) (set! dir parent)))))
+      found))
+
+  (doc entry-of "returns the entry file of the repository at `root`: the file a
+git load of the repository would read (see `git-default-files`). The
+repository's name comes from its `origin` remote, or from its directory if it
+has none. A candidate counts if it is open in `files` or exists on disk. Returns
+the empty string if there is no entry file.")
+  (defn entry-of [files root]
+    (let-do [origin (LspNative.git-origin root)
+             candidates (git-default-files root
+                                           (if (String.empty? &origin)
+                                             root
+                                             &origin))
+             found @""]
+      (for [i 0 (Array.length &candidates)]
+        (let [candidate (Array.unsafe-nth &candidates i)]
+          (when (and (String.empty? &found)
+                     (or
+                       (Map.contains? (SourceFiles.texts files) candidate)
+                       (LspNative.exists? candidate)))
+            (set! found @candidate))))
+      found)))
+
+(doc LspProgram "is a program the server checks. `entry` is its entry file.
+`root` is the repository that has `entry` as its entry file, or the empty string
+if the program belongs to a single file (see `LspServer.check!`).")
+(deftype LspProgram [entry String
+                     root String
+                     program Program])
+
+(doc LspAnchor "is a name that every program can be asked about. `file` and
+`offset` are a position at which each program that has the name finds it.
+`identity` tells it apart from the other names at that position (see
+`ProgramQuery.identity`), and is empty if there is no name.")
+(deftype LspAnchor [file String
+                    offset Int
+                    identity String])
+
+(doc LspServer "is the state of the language server. `core` is the Core
+directory. `base` is the program that contains only Core; every other program is
+derived from it. `programs` holds the programs the server checks (see
+`LspServer.check!`), each in the state of its last check. `paths`, `uris` and
+`texts` describe the open files: their paths with symbolic links resolved, the
+uris the client uses for them, and their contents. `shown` holds the uris that
+the last check published diagnostics for. `pending` holds the paths of files
+that changed and have not been checked yet. `initialized` is true once the
+client has sent `initialize`, `shutdown` is true once it has sent `shutdown`,
+and `running` is false once it has sent `exit`.")
+(deftype LspServer
+  [core String
+   base Program
+   programs (Array LspProgram)
+   paths (Array String)
+   uris (Array String)
+   texts (Array String)
+   shown (Array String)
+   pending (Array String)
+   initialized Bool
+   shutdown Bool
+   running Bool])
+
+(defmodule LspServer
+  (private send!)
+  (hidden send!)
+  (defn send! [message]
+    (match (JSON.str message)
+      (Result.Error _) ()
+      (Result.Success body)
+        (LspNative.write-all
+          &(String.concat
+            &[(fmt "Content-Length: %d\r\n\r\n" (String.length &body)) body]))))
+
+  (private reply!)
+  (hidden reply!)
+  (defn reply! [id result]
+    (send!
+      &(JSON.obj
+        [(JSON.entry @"jsonrpc" (JSON.Str @"2.0"))
+         (JSON.entry @"id" id)
+         (JSON.entry @"result" result)])))
+
+  (private refuse!)
+  (hidden refuse!)
+  (defn refuse! [id code message]
+    (send!
+      &(JSON.obj
+        [(JSON.entry @"jsonrpc" (JSON.Str @"2.0"))
+         (JSON.entry @"id" id)
+         (JSON.entry @"error"
+                     (JSON.obj
+                       [(JSON.entry @"code" (JSON.Num (Double.from-int code)))
+                        (JSON.entry @"message" (JSON.Str @message))]))])))
+
+  (private open-index)
+  (hidden open-index)
+  (defn open-index [server path]
+    (let-do [found -1]
+      (for [i 0 (Array.length (LspServer.paths server))]
+        (when (String.= (Array.unsafe-nth (LspServer.paths server) i) path)
+          (set! found i)))
+      found))
+
+  (private set-text!)
+  (hidden set-text!)
+  (defn set-text! [server path uri text]
+    (let [index (open-index server path)]
+      (if (Int.< index 0)
+        (do
+          (Array.push-back! (LspServer.paths server) @path)
+          (Array.push-back! (LspServer.uris server) @uri)
+          (Array.push-back! (LspServer.texts server) @text))
+        (Array.aset! (LspServer.texts server) index @text))))
+
+  (private drop-text!)
+  (hidden drop-text!)
+  (defn drop-text! [server path]
+    (let [index (open-index server path)]
+      (unless-do (Int.< index 0)
+        (LspServer.set-paths! server
+                              (Array.remove-nth index @(LspServer.paths server)))
+        (LspServer.set-uris! server
+                             (Array.remove-nth index @(LspServer.uris server)))
+        (LspServer.set-texts! server
+                              (Array.remove-nth index @(LspServer.texts server))))))
+
+  (private uri-of)
+  (hidden uri-of)
+  (doc uri-of "returns the uri for the file `path`: the uri the client opened it
+with, or a `file` uri built from the path.")
+  (defn uri-of [server path]
+    (let [index (open-index server path)]
+      (if (Int.< index 0)
+        (LspText.uri-of-path path)
+        @(Array.unsafe-nth (LspServer.uris server) index))))
+
+  (private text-of)
+  (hidden text-of)
+  (doc text-of "returns the contents of the file `path`: the editor's text if
+the file is open, else the file on disk.")
+  (defn text-of [server path]
+    (let [index (open-index server path)]
+      (if (Int.< index 0)
+        (match (IO.read-file path)
+          (Result.Success text) text
+          (Result.Error _) @"")
+        @(Array.unsafe-nth (LspServer.texts server) index))))
+
+  (private mark-pending!)
+  (hidden mark-pending!)
+  (defn mark-pending! [server path]
+    (unless (Array.contains? (LspServer.pending server) path)
+      (Array.push-back! (LspServer.pending server) @path)))
+
+  (private position-json)
+  (hidden position-json)
+  (defn position-json [text offset]
+    (let [at (LspText.position text offset)]
+      (JSON.obj
+        [(JSON.entry @"line" (JSON.Num (Double.from-int @(Pair.a &at))))
+         (JSON.entry @"character" (JSON.Num (Double.from-int @(Pair.b &at))))])))
+
+  (private range-json)
+  (hidden range-json)
+  (defn range-json [text start end]
+    (JSON.obj
+      [(JSON.entry @"start" (position-json text start))
+       (JSON.entry @"end" (position-json text end))]))
+
+  (private diagnostic-json)
+  (hidden diagnostic-json)
+  (defn diagnostic-json [diagnostic text start end]
+    (JSON.obj
+      [(JSON.entry @"range" (range-json text start end))
+       (JSON.entry @"severity" (JSON.Num 1.0))
+       (JSON.entry @"source" (JSON.Str @"metacarp"))
+       (JSON.entry @"message"
+                   (JSON.Str
+                     (String.concat
+                       &[@(Diagnostic.phase diagnostic)
+                         @": "
+                         @(Diagnostic.message diagnostic)])))]))
+
+  (private publish!)
+  (hidden publish!)
+  (defn publish! [uri diagnostics]
+    (send!
+      &(JSON.obj
+        [(JSON.entry @"jsonrpc" (JSON.Str @"2.0"))
+         (JSON.entry @"method" (JSON.Str @"textDocument/publishDiagnostics"))
+         (JSON.entry @"params"
+                     (JSON.obj
+                       [(JSON.entry @"uri" (JSON.Str @uri))
+                        (JSON.entry @"diagnostics" (JSON.Arr diagnostics))]))])))
+
+  (private source-files)
+  (hidden source-files)
+  (doc source-files "returns the source files for a program. Open files are read
+from the editor instead of from disk, and relative paths are resolved against
+`directory`. Git dependencies that are not in the cache are not fetched, because
+the `load` that names one may be half typed.")
+  (defn source-files [server directory]
+    (let-do [texts (the (Map String String) (Map.create))]
+      (for [i 0 (Array.length (LspServer.paths server))]
+        (Map.put! &texts
+                  (Array.unsafe-nth (LspServer.paths server) i)
+                  (Array.unsafe-nth (LspServer.texts server) i)))
+      (SourceFiles.init @directory texts false)))
+
+  (private roots)
+  (hidden roots)
+  (doc roots "returns the initial inputs of the program with the entry file
+`entry`: the boot inputs, then the entry file.")
+  (defn roots [server entry]
+    (let-do [inputs (boot-inputs false)]
+      (Array.push-back! &inputs
+                        (ProgramInput.from-text @entry
+                                                (text-of server entry)
+                                                false))
+      inputs))
+
+  (private open-inputs)
+  (hidden open-inputs)
+  (doc open-inputs "returns the open files as inputs, with their texts.")
+  (defn open-inputs [server]
+    (let-do [inputs (the (Array ProgramInput) [])]
+      (for [i 0 (Array.length (LspServer.paths server))]
+        (Array.push-back! &inputs
+                          (ProgramInput.from-text
+                            @(Array.unsafe-nth (LspServer.paths server) i)
+                            @(Array.unsafe-nth (LspServer.texts server) i)
+                            false)))
+      inputs))
+
+  (private program-index)
+  (hidden program-index)
+  (defn program-index [server entry]
+    (let-do [found -1]
+      (for [i 0 (Array.length (LspServer.programs server))]
+        (when (String.=
+            (LspProgram.entry (Array.unsafe-nth (LspServer.programs server) i))
+            entry)
+          (set! found i)))
+      found))
+
+  (private directory-of)
+  (hidden directory-of)
+  (doc directory-of "returns the directory that relative paths are resolved
+against in the program with the entry file `entry`: the repository root, or the
+directory of `entry` if it is in no repository.")
+  (defn directory-of [entry]
+    (let [root (LspProject.root-of entry)]
+      (if (String.empty? &root) (dir-of entry) root)))
+
+  (private holds?)
+  (hidden holds?)
+  (defn holds? [program path] (Map.contains? (Program.inputs program) path))
+
+  (private checked)
+  (hidden checked)
+  (doc checked "returns `program` after specializing the functions defined in
+files under `directory` and running the ownership check on them, as a build
+does.")
+  (defn checked [program directory]
+    (let-do [roots (the (Array String) [])
+             inside (String.append directory "/")
+             order (Program.definition-order &program)]
+      (for [i 0 (Array.length order)]
+        (match (Program.definition &program @(Array.unsafe-nth order i))
+          (Maybe.Just record)
+            (match-ref (DefinitionRecord.core (Rc.value-ref &record))
+              (DefinitionCore.Function function)
+                (match (Program.form &program
+                                     @(DefinitionRecord.form (Rc.value-ref &record)))
+                  (Maybe.Just form)
+                    (when (String.starts-with? (FormRecord.input (Rc.value-ref &form))
+                                               &inside)
+                      (Array.push-back! &roots
+                                        @(CoreRef.name (CoreFunction.reference function))))
+                  (Maybe.Nothing) ())
+              _ ())
+          (Maybe.Nothing) ()))
+      (Program.with-instances &program &roots)))
+
+  (private derive!)
+  (hidden derive!)
+  (doc derive! "checks the program with the entry file `entry`, using the
+editor's text for open files, and stores it in `programs`. The new version is
+derived from the previous version of that program, or from the base if there is
+none, so unchanged parts are not checked again. `root` is as in `LspProgram`.")
+  (defn derive! [server entry root]
+    (let [index (program-index server entry)
+          core @(LspServer.core server)
+          directory (directory-of entry)
+          files (source-files server &directory)
+          program (checked
+            @(Pair.b
+              &(Program.with-inputs
+                (if (Int.< index 0)
+                  (LspServer.base server)
+                  (LspProgram.program
+                    (Array.unsafe-nth (LspServer.programs server) index)))
+                &(roots server entry)
+                &(open-inputs server)
+                &(fn [requester target]
+                  (load-target &files &core requester target))))
+            &directory)
+          kept (LspProgram.init @entry @root program)]
+      (if (Int.< index 0)
+        (Array.push-back! (LspServer.programs server) kept)
+        (Array.aset! (LspServer.programs server) index kept))))
+
+  (private held?)
+  (hidden held?)
+  (doc held? "checks whether any program of `server` includes the file `path`.")
+  (defn held? [server path]
+    (let-do [found false]
+      (for [i 0 (Array.length (LspServer.programs server))]
+        (when (holds?
+            (LspProgram.program (Array.unsafe-nth (LspServer.programs server) i))
+            path)
+          (set! found true)))
+      found))
+
+  (private under?)
+  (hidden under?)
+  (defn under? [path root] (String.starts-with? path &(String.append root "/")))
+
+  (private wanted?)
+  (hidden wanted?)
+  (doc wanted? "checks whether the server still needs the program at `index`. A
+repository's program is needed while a file in the repository is open. A single
+file's program is needed while the file is open and no other program includes
+it.")
+  (defn wanted? [server index]
+    (let-do [kept (Array.unsafe-nth (LspServer.programs server) index)
+             entry (LspProgram.entry kept)
+             root (LspProgram.root kept)
+             found false]
+      (if (String.empty? root)
+        (do
+          (set! found (Int.>= (open-index server entry) 0))
+          (for [i 0 (Array.length (LspServer.programs server))]
+            (when (and (not (Int.= i index))
+                       (holds?
+                         (LspProgram.program
+                           (Array.unsafe-nth (LspServer.programs server) i))
+                         entry))
+              (set! found false))))
+        (for [i 0 (Array.length (LspServer.paths server))]
+          (when (under? (Array.unsafe-nth (LspServer.paths server) i) root)
+            (set! found true))))
+      found))
+
+  (private settle!)
+  (hidden settle!)
+  (doc settle! "removes the programs the server no longer needs (see `wanted?`).
+It removes one at a time and then looks again, so that of two files that load
+each other one program remains.")
+  (defn settle! [server]
+    (let-do [going true]
+      (while-do going
+        (set! going false)
+        (for [i 0 (Array.length (LspServer.programs server))]
+          (when-do (and (not going) (not (wanted? server i)))
+            (set! going true)
+            (LspServer.set-programs! server
+                                     (Array.remove-nth i
+                                                       @(LspServer.programs server))))))))
+
+  (private repository-kept?)
+  (hidden repository-kept?)
+  (defn repository-kept? [server root]
+    (let-do [found false]
+      (for [i 0 (Array.length (LspServer.programs server))]
+        (when (String.=
+            (LspProgram.root (Array.unsafe-nth (LspServer.programs server) i))
+            root)
+          (set! found true)))
+      found))
+
+  (private publish-all!)
+  (hidden publish-all!)
+  (doc publish-all! "publishes the diagnostics of every program that includes an
+open file. Each diagnostic is published for the file it is in, and a diagnostic
+that several programs report is published once. An open file without diagnostics
+gets an empty list, and so does a file that the last check published diagnostics
+for and that has none now.")
+  (defn publish-all! [server]
+    (let-do [named (the (Array String) [])
+             found (the (Array (Array (Box JSON))) [])
+             seen (the (Set String) (Set.create))
+             uris (the (Array String) [])]
+      (for [i 0 (Array.length (LspServer.programs server))]
+        (let-do [kept (Array.unsafe-nth (LspServer.programs server) i)
+                 program (LspProgram.program kept)
+                 shows false]
+          ;; an open file of the program is published even if it has no
+          ;; diagnostics
+          (for [j 0 (Array.length (LspServer.paths server))]
+            (let [open (Array.unsafe-nth (LspServer.paths server) j)]
+              (when-do (holds? program open)
+                (set! shows true)
+                (unless-do (Array.contains? &named open)
+                  (Array.push-back! &named @open)
+                  (Array.push-back! &found [])))))
+          (when shows
+            (let [diagnostics (Program.all-diagnostics program)]
+              (for [j 0 (Array.length &diagnostics)]
+                (let-do [diagnostic (Array.unsafe-nth &diagnostics j)
+                         file (match-ref (Diagnostic.span diagnostic)
+                           (Maybe.Just span) @(SourceSpan.source-id span)
+                           (Maybe.Nothing) @(LspProgram.entry kept))
+                         start (match-ref (Diagnostic.span diagnostic)
+                           (Maybe.Just span) @(SourceSpan.start span)
+                           (Maybe.Nothing) 0)
+                         end (match-ref (Diagnostic.span diagnostic)
+                           (Maybe.Just span) @(SourceSpan.end span)
+                           (Maybe.Nothing) 0)
+                         key (fmt "%s %d %d %s %s"
+                                  &file
+                                  start
+                                  end
+                                  (Diagnostic.phase diagnostic)
+                                  (Diagnostic.message diagnostic))
+                         at (match (Array.index-of &named &file)
+                           (Maybe.Just known) known
+                           (Maybe.Nothing) -1)]
+                  (when-do (Int.< at 0)
+                    (set! at (Array.length &named))
+                    (Array.push-back! &named @&file)
+                    (Array.push-back! &found []))
+                  (unless-do (Set.contains? &seen &key)
+                    (Set.put! &seen &key)
+                    (Array.push-back! (Array.unsafe-nth &found at)
+                                      (Box.init
+                                        (diagnostic-json diagnostic
+                                                         &(text-of server &file)
+                                                         start
+                                                         end))))))))))
+      (for [i 0 (Array.length &named)]
+        (let-do [uri (uri-of server (Array.unsafe-nth &named i))]
+          (publish! &uri @(Array.unsafe-nth &found i))
+          (Array.push-back! &uris uri)))
+      (for [i 0 (Array.length (LspServer.shown server))]
+        (unless (Array.contains? &uris
+                                 (Array.unsafe-nth (LspServer.shown server) i))
+          (publish! (Array.unsafe-nth (LspServer.shown server) i) [])))
+      (LspServer.set-shown! server uris)))
+
+  (doc check! "checks the files in `pending` and publishes the result (see
+`publish-all!`). The server keeps one program per repository that has an open
+file, starting at the repository's entry file (see `LspProject.entry-of`), and
+one program per open file that no other program includes, starting at that file.
+Every program that includes a changed file is checked again. If no program
+includes a changed file, all programs are checked again, because it may be a
+file that a program failed to load before.")
+  (defn check! [server]
+    (let-do [pending @(LspServer.pending server)
+             stale (the (Array String) [])
+             everything false]
+      (LspServer.set-pending! server [])
+      (for [i 0 (Array.length &pending)]
+        (unless (held? server (Array.unsafe-nth &pending i))
+          (set! everything true)))
+      (for [i 0 (Array.length (LspServer.programs server))]
+        (let-do [kept (Array.unsafe-nth (LspServer.programs server) i)
+                 changed everything]
+          (for [j 0 (Array.length &pending)]
+            (when (holds? (LspProgram.program kept)
+                          (Array.unsafe-nth &pending j))
+              (set! changed true)))
+          (when changed (Array.push-back! &stale @(LspProgram.entry kept)))))
+      (for [i 0 (Array.length &stale)]
+        (let [entry (Array.unsafe-nth &stale i)
+              root @(LspProgram.root
+                (Array.unsafe-nth (LspServer.programs server)
+                                  (program-index server entry)))]
+          (derive! server entry &root)))
+      ;; one program per repository that has an open file
+      (for [i 0 (Array.length (LspServer.paths server))]
+        (let [root (LspProject.root-of
+                (Array.unsafe-nth (LspServer.paths server) i))]
+          (unless (or (String.empty? &root) (repository-kept? server &root))
+            (let [entry (LspProject.entry-of &(source-files server &root) &root)]
+              (unless (String.empty? &entry) (derive! server &entry &root))))))
+      (settle! server)
+      ;; one program per open file that no program includes
+      (for [i 0 (Array.length (LspServer.paths server))]
+        (let [open @(Array.unsafe-nth (LspServer.paths server) i)]
+          (unless (held? server &open) (derive! server &open ""))))
+      (settle! server)
+      (publish-all! server)))
+
+  (private check-pending!)
+  (hidden check-pending!)
+  (defn check-pending! [server]
+    (unless (Array.empty? (LspServer.pending server)) (check! server)))
+
+  (private holders)
+  (hidden holders)
+  (doc holders "runs any pending check and returns the indexes of the programs
+that include the file `path`.")
+  (defn holders [server path]
+    (let-do [found (the (Array Int) [])]
+      (check-pending! server)
+      (for [i 0 (Array.length (LspServer.programs server))]
+        (when (holds?
+            (LspProgram.program (Array.unsafe-nth (LspServer.programs server) i))
+            path)
+          (Array.push-back! &found i)))
+      found))
+
+  (private program-for)
+  (hidden program-for)
+  (doc program-for "returns the index of the first program that includes the
+file `path` (see `holders`), or -1.")
+  (defn program-for [server path]
+    (let [found (holders server path)]
+      (if (Array.empty? &found) -1 @(Array.unsafe-nth &found 0))))
+
+  (private hover)
+  (hidden hover)
+  (doc hover "returns the result of a hover request at the byte `offset` of the
+file `path`: the name at that position with its type, followed by its
+documentation if it has any. Returns null if there is no name there.")
+  (defn hover [server path offset]
+    (let [index (program-for server path)]
+      (if (Int.< index 0)
+        (JSON.Null)
+        (match (ProgramQuery.describe
+            (LspProgram.program
+              (Array.unsafe-nth (LspServer.programs server) index))
+            path
+            offset)
+          (Maybe.Nothing) (JSON.Null)
+          (Maybe.Just description)
+            (let [text (text-of server path)
+                  span (ProgramDescription.span &description)
+                  type (ProgramDescription.type &description)
+                  documentation (ProgramDescription.documentation &description)]
+              (JSON.obj
+                [(JSON.entry @"contents"
+                             (JSON.obj
+                               [(JSON.entry @"kind" (JSON.Str @"markdown"))
+                                (JSON.entry @"value"
+                                            (JSON.Str
+                                              (String.concat
+                                                &[@"```carp\n"
+                                                  @(ProgramDescription.name &description)
+                                                  (if (String.empty? type)
+                                                    @""
+                                                    (String.append " : " type))
+                                                  @"\n```"
+                                                  (if (String.empty? documentation)
+                                                    @""
+                                                    (String.append "\n\n"
+                                                                   documentation))])))]))
+                 (JSON.entry @"range"
+                             (range-json &text
+                                         @(SourceSpan.start span)
+                                         @(SourceSpan.end span)))]))))))
+
+  (private candidate-kind)
+  (hidden candidate-kind)
+  (doc candidate-kind "returns the protocol's completion item kind for the
+detail `detail`: function, keyword (for a macro), struct (for a type) or
+variable.")
+  (defn candidate-kind [detail]
+    (cond
+      (String.starts-with? detail "(Fn ") 3.0
+      (String.= detail "macro") 14.0
+      (String.= detail "type") 22.0
+      6.0))
+
+  (private completion)
+  (hidden completion)
+  (doc completion "returns the result of a completion request at the byte
+`offset` of the file `path`: the names that complete the word ending at that
+position. Each item replaces the whole word. An item that can have documentation
+carries the file and its subject as `data`, for `resolve-completion`.")
+  (defn completion [server path offset]
+    (let-do [items (the (Array (Box JSON)) [])
+             index (program-for server path)
+             text (text-of server path)
+             word (ReplLanguageSyntax.word &(Reader.read-syntax &text) offset)]
+      (when (and (Int.>= index 0) @(ReplWord.active &word))
+        (let [candidates (ProgramQuery.complete
+                (LspProgram.program
+                  (Array.unsafe-nth (LspServer.programs server) index))
+                path
+                offset
+                (ReplWord.prefix &word))]
+          (for [i 0 (Array.length &candidates)]
+            (let [candidate (Array.unsafe-nth &candidates i)]
+              (Array.push-back! &items
+                                (Box.init
+                                  (JSON.obj
+                                    [(JSON.entry @"label"
+                                                 (JSON.Str @(ProgramCandidate.name candidate)))
+                                     (JSON.entry @"data"
+                                                 (if (String.empty? (ProgramCandidate.subject candidate))
+                                                   (JSON.Null)
+                                                   (JSON.obj
+                                                     [(JSON.entry @"path"
+                                                                  (JSON.Str @path))
+                                                      (JSON.entry @"subject"
+                                                                  (JSON.Str @(ProgramCandidate.subject candidate)))])))
+                                     (JSON.entry @"kind"
+                                                 (JSON.Num
+                                                   (candidate-kind (ProgramCandidate.detail candidate))))
+                                     (JSON.entry @"detail"
+                                                 (JSON.Str @(ProgramCandidate.detail candidate)))
+                                     (JSON.entry @"textEdit"
+                                                 (JSON.obj
+                                                   [(JSON.entry @"range"
+                                                                (range-json &text
+                                                                            @(ReplWord.start &word)
+                                                                            offset))
+                                                    (JSON.entry @"newText"
+                                                                (JSON.Str @(ProgramCandidate.name candidate)))]))])))))))
+      (JSON.Arr items)))
+
+  (private resolve-completion)
+  (hidden resolve-completion)
+  (doc resolve-completion "returns the result of a completion item resolve
+request for `item`, an item that `completion` returned: the item, with the
+documentation of its subject added if there is any.")
+  (defn resolve-completion [server item]
+    (let-do [answer @item
+             path (match (JSON.get-in item &[@"data" @"path"])
+               (Maybe.Just value) (Maybe.from (JSON.as-str &value) @"")
+               (Maybe.Nothing) @"")
+             subject (match (JSON.get-in item &[@"data" @"subject"])
+               (Maybe.Just value) (Maybe.from (JSON.as-str &value) @"")
+               (Maybe.Nothing) @"")
+             index (if (String.empty? &subject) -1 (program-for server &path))]
+      (when (Int.>= index 0)
+        (match (ProgramQuery.subject-documentation
+            (LspProgram.program
+              (Array.unsafe-nth (LspServer.programs server) index))
+            &subject)
+          (Maybe.Just text)
+            (set! answer
+                  (JSON.set-key answer
+                                "documentation"
+                                (JSON.obj
+                                  [(JSON.entry @"kind" (JSON.Str @"markdown"))
+                                   (JSON.entry @"value" (JSON.Str text))])))
+          (Maybe.Nothing) ()))
+      answer))
+
+  (private file?)
+  (hidden file?)
+  (doc file? "checks whether `span` is in a real file. Inputs that the compiler
+generates, such as its prelude, are not files.")
+  (defn file? [span] (String.starts-with? (SourceSpan.source-id span) "/"))
+
+  (private location-json)
+  (hidden location-json)
+  (doc location-json "returns `span` as a protocol `Location`: the uri of its
+file and its range in that file.")
+  (defn location-json [server span]
+    (let [path (SourceSpan.source-id span)
+          text (text-of server path)]
+      (JSON.obj
+        [(JSON.entry @"uri" (JSON.Str (uri-of server path)))
+         (JSON.entry @"range"
+                     (range-json &text
+                                 @(SourceSpan.start span)
+                                 @(SourceSpan.end span)))])))
+
+  (private definition)
+  (hidden definition)
+  (doc definition "returns the result of a definition request at the byte
+`offset` of the file `path`: the location where the name at that position is
+defined, or null.")
+  (defn definition [server path offset]
+    (let [index (program-for server path)]
+      (if (Int.< index 0)
+        (JSON.Null)
+        (let [program (LspProgram.program
+                (Array.unsafe-nth (LspServer.programs server) index))]
+          (match (ProgramQuery.name-at program path offset)
+            (Maybe.Nothing) (JSON.Null)
+            (Maybe.Just name)
+              (match (ProgramQuery.definition-site program &name)
+                (Maybe.Just span)
+                  (if (file? &span) (location-json server &span) (JSON.Null))
+                (Maybe.Nothing) (JSON.Null)))))))
+
+  (private same-place?)
+  (hidden same-place?)
+  (defn same-place? [left right]
+    (and
+      (String.= (SourceSpan.source-id left) (SourceSpan.source-id right))
+      (Int.= @(SourceSpan.start left) @(SourceSpan.start right))))
+
+  (private anchor)
+  (hidden anchor)
+  (doc anchor "returns where and as what to ask every program about the name at
+the byte `offset` of the file `path`: a position and the identity of the name
+(see `ProgramQuery.identity`), which is empty if there is no name there. If the
+name stands for anything but a local and that is defined in a real file, the
+position is that of the definition, because more programs may include the
+defining file than include `path`. Otherwise it is the position itself.")
+  (defn anchor [server path offset]
+    (let-do [place (LspAnchor.init @path offset @"")
+             index (program-for server path)]
+      (when (Int.>= index 0)
+        (let [program (LspProgram.program
+                (Array.unsafe-nth (LspServer.programs server) index))]
+          (match (ProgramQuery.name-at program path offset)
+            (Maybe.Nothing) ()
+            (Maybe.Just name)
+              (do
+                (LspAnchor.set-identity! &place
+                                         (ProgramQuery.identity program &name))
+                (when (ProgramQuery.global? &name)
+                  (match (ProgramQuery.definition-site program &name)
+                    (Maybe.Just span)
+                      (when-do (file? &span)
+                        (LspAnchor.set-file! &place
+                                             @(SourceSpan.source-id &span))
+                        (LspAnchor.set-offset! &place @(SourceSpan.start &span)))
+                    (Maybe.Nothing) ()))))))
+      place))
+
+  (private sites-of)
+  (hidden sites-of)
+  (doc sites-of "returns every occurrence of the name at the byte `offset` of
+the file `path` that is in a real file, collected from all programs that include
+its `anchor`, without duplicates. The definition is included if `declared` is
+true. If `renaming` is true, the result is the spans to replace in order to
+rename it instead (see `ProgramQuery.rename-sites`). Returns an empty array if
+there is no name at that position.")
+  (defn sites-of [server path offset declared renaming]
+    (let-do [found (the (Array SourceSpan) [])
+             from (anchor server path offset)
+             file (LspAnchor.file &from)
+             held (holders server file)]
+      (for [h 0 (Array.length &held)]
+        (let [program (LspProgram.program
+                (Array.unsafe-nth (LspServer.programs server)
+                                  @(Array.unsafe-nth &held h)))]
+          (match (ProgramQuery.name-as program
+                                       file
+                                       @(LspAnchor.offset &from)
+                                       (LspAnchor.identity &from))
+            (Maybe.Nothing) ()
+            (Maybe.Just name)
+              (let-do [all (if renaming
+                         (ProgramQuery.rename-sites program &name)
+                         (ProgramQuery.sites program &name))
+                       defined (ProgramQuery.definition-site program &name)]
+                (for [i 0 (Array.length &all)]
+                  (let-do [span (Array.unsafe-nth &all i)
+                           wanted (and (file? span)
+                                       (or declared
+                                           (match-ref &defined
+                                             (Maybe.Just site)
+                                               (not (same-place? site span))
+                                             (Maybe.Nothing) true)))]
+                    (for [j 0 (Array.length &found)]
+                      (when (same-place? (Array.unsafe-nth &found j) span)
+                        (set! wanted false)))
+                    (when wanted (Array.push-back! &found @span))))))))
+      found))
+
+  (private references)
+  (hidden references)
+  (doc references "returns the result of a references request at the byte
+`offset` of the file `path`: the locations of every occurrence of the name at
+that position, including its definition if `declared` is true.")
+  (defn references [server path offset declared]
+    (let-do [items (the (Array (Box JSON)) [])
+             found (sites-of server path offset declared false)]
+      (for [i 0 (Array.length &found)]
+        (Array.push-back! &items
+                          (Box.init
+                            (location-json server (Array.unsafe-nth &found i)))))
+      (JSON.Arr items)))
+
+  (private highlights)
+  (hidden highlights)
+  (doc highlights "returns the result of a document highlight request at the
+byte `offset` of the file `path`: the occurrences of the name at that position
+in the same file.")
+  (defn highlights [server path offset]
+    (let-do [items (the (Array (Box JSON)) [])
+             text (text-of server path)
+             found (sites-of server path offset true false)]
+      (for [i 0 (Array.length &found)]
+        (let [span (Array.unsafe-nth &found i)]
+          (when (String.= (SourceSpan.source-id span) path)
+            (Array.push-back! &items
+                              (Box.init
+                                (JSON.obj
+                                  [(JSON.entry @"range"
+                                               (range-json &text
+                                                           @(SourceSpan.start span)
+                                                           @(SourceSpan.end span)))]))))))
+      (JSON.Arr items)))
+
+  (private renamed-here)
+  (hidden renamed-here)
+  (doc renamed-here "returns the span that a rename started at the byte
+`offset` of the file `path` replaces at that position, if the name there can be
+renamed: it is defined in a file of the project, and one of the spans to replace
+(see `ProgramQuery.rename-sites`) is in the name at that position. For a
+function derived from a field of a type that span is the field's part of the
+name.")
+  (defn renamed-here [server path offset]
+    (let-do [found (the (Maybe SourceSpan) (Maybe.Nothing))
+             index (program-for server path)]
+      (when (Int.>= index 0)
+        (let [program (LspProgram.program
+                (Array.unsafe-nth (LspServer.programs server) index))
+              inside (String.append &(LspProject.root-of path) "/")]
+          (match (ProgramQuery.name-at program path offset)
+            (Maybe.Nothing) ()
+            (Maybe.Just name)
+              (match (ProgramQuery.definition-site program &name)
+                (Maybe.Nothing) ()
+                (Maybe.Just defined)
+                  (when (String.starts-with? (SourceSpan.source-id &defined)
+                                             &inside)
+                    (let [here (ProgramName.span &name)
+                          sites (ProgramQuery.rename-sites program &name)]
+                      (for [i 0 (Array.length &sites)]
+                        (let [site (Array.unsafe-nth &sites i)]
+                          (when (and
+                              (String.= (SourceSpan.source-id site)
+                                        (SourceSpan.source-id here))
+                              (and
+                                (Int.<= @(SourceSpan.start here)
+                                        @(SourceSpan.start site))
+                                (Int.<= @(SourceSpan.end site)
+                                        @(SourceSpan.end here))))
+                            (set! found (Maybe.Just @site)))))))))))
+      found))
+
+  (private prepare-rename)
+  (hidden prepare-rename)
+  (doc prepare-rename
+    "returns the result of a prepare rename request at the byte `offset` of the
+file `path`: the range that the rename replaces at that position (see
+`renamed-here`), or null if the name there cannot be renamed.")
+  (defn prepare-rename [server path offset]
+    (match (renamed-here server path offset)
+      (Maybe.Just span)
+        (range-json &(text-of server path)
+                    @(SourceSpan.start &span)
+                    @(SourceSpan.end &span))
+      (Maybe.Nothing) (JSON.Null)))
+
+  (private rename)
+  (hidden rename)
+  (doc rename "returns the result of a rename request at the byte `offset` of
+the file `path`: edits, grouped by file, that replace the name at that position
+with `new-name` everywhere it is written (see `sites-of`). Returns null if the
+name cannot be renamed (see `renamed-here`).")
+  (defn rename [server path offset new-name]
+    (match (renamed-here server path offset)
+      (Maybe.Nothing) (JSON.Null)
+      (Maybe.Just _)
+        (let-do [files (the (Array String) [])
+                 edits (the (Array (Array (Box JSON))) [])
+                 changes (the (Array (Pair String (Box JSON))) [])
+                 found (sites-of server path offset true true)]
+          (for [i 0 (Array.length &found)]
+            (let-do [span (Array.unsafe-nth &found i)
+                     file (SourceSpan.source-id span)
+                     at (match (Array.index-of &files file)
+                       (Maybe.Just held) held
+                       (Maybe.Nothing)
+                         (do
+                           (Array.push-back! &files @file)
+                           (Array.push-back! &edits [])
+                           (Int.dec (Array.length &files))))]
+              (Array.push-back! (Array.unsafe-nth &edits at)
+                                (Box.init
+                                  (JSON.obj
+                                    [(JSON.entry @"range"
+                                                 (range-json &(text-of server
+                                                                       file)
+                                                             @(SourceSpan.start span)
+                                                             @(SourceSpan.end span)))
+                                     (JSON.entry @"newText" (JSON.Str @new-name))])))))
+          (for [i 0 (Array.length &files)]
+            (Array.push-back! &changes
+                              (JSON.entry
+                                (uri-of server (Array.unsafe-nth &files i))
+                                (JSON.Arr @(Array.unsafe-nth &edits i)))))
+          (JSON.obj [(JSON.entry @"changes" (JSON.obj changes))]))))
+
+  (private symbol-kind)
+  (hidden symbol-kind)
+  (doc symbol-kind "returns the protocol's symbol kind for a definition whose
+form starts with `kind`: module, struct, interface, variable or function.")
+  (defn symbol-kind [kind]
+    (cond
+      (String.= kind "defmodule") 2.0
+      (or (String.= kind "deftype") (String.= kind "register-type")) 23.0
+      (String.= kind "definterface") 11.0
+      (or (String.= kind "def") (String.= kind "defdynamic")) 13.0
+      12.0))
+
+  (private document-symbols)
+  (hidden document-symbols)
+  (doc document-symbols "returns the result of a document symbol request for the
+file `path`: the definitions in the file, in order.")
+  (defn document-symbols [server path]
+    (let-do [items (the (Array (Box JSON)) [])
+             index (program-for server path)
+             text (text-of server path)]
+      (when (Int.>= index 0)
+        (let [found (ProgramQuery.symbols
+                (LspProgram.program
+                  (Array.unsafe-nth (LspServer.programs server) index))
+                path)]
+          (for [i 0 (Array.length &found)]
+            (let [symbol (Array.unsafe-nth &found i)
+                  span (ProgramSymbol.span symbol)
+                  range (range-json &text
+                                    @(SourceSpan.start span)
+                                    @(SourceSpan.end span))]
+              (Array.push-back! &items
+                                (Box.init
+                                  (JSON.obj
+                                    [(JSON.entry @"name"
+                                                 (JSON.Str @(ProgramSymbol.name symbol)))
+                                     (JSON.entry @"detail"
+                                                 (JSON.Str @(ProgramSymbol.kind symbol)))
+                                     (JSON.entry @"kind"
+                                                 (JSON.Num
+                                                   (symbol-kind (ProgramSymbol.kind symbol))))
+                                     (JSON.entry @"range" @&range)
+                                     (JSON.entry @"selectionRange" range)])))))))
+      (JSON.Arr items)))
+
+  (private signature-help)
+  (hidden signature-help)
+  (doc signature-help "returns the result of a signature help request at the
+byte `offset` of the file `path`: the type of the function called in the call
+around that position, and the index of the argument the position is in. Returns
+null if the position is not in a call.")
+  (defn signature-help [server path offset]
+    (let [index (program-for server path)]
+      (if (Int.< index 0)
+        (JSON.Null)
+        (match (ProgramQuery.signature-at
+            (LspProgram.program
+              (Array.unsafe-nth (LspServer.programs server) index))
+            path
+            offset)
+          (Maybe.Nothing) (JSON.Null)
+          (Maybe.Just found)
+            (let-do [label (fmt "%s : %s"
+                                (ProgramSignature.name &found)
+                                (ProgramSignature.type &found))
+                     parameters (the (Array (Box JSON)) [])
+                     written (LspText.parameters (ProgramSignature.type &found))
+                     shift (Int.+
+                       (String.length (ProgramSignature.name &found))
+                       3)]
+              (for [i 0 (Array.length &written)]
+                (let [bounds (Array.unsafe-nth &written i)]
+                  (Array.push-back! &parameters
+                                    (Box.init
+                                      (JSON.obj
+                                        [(JSON.entry @"label"
+                                                     (JSON.Arr
+                                                       [(Box.init
+                                                          (JSON.Num
+                                                            (Double.from-int (Int.+ shift
+                                                                                    @(Pair.a bounds)))))
+                                                        (Box.init
+                                                          (JSON.Num
+                                                            (Double.from-int (Int.+ shift
+                                                                                    @(Pair.b bounds)))))]))])))))
+              (JSON.obj
+                [(JSON.entry @"signatures"
+                             (JSON.Arr
+                               [(Box.init
+                                  (JSON.obj
+                                    [(JSON.entry @"label" (JSON.Str label))
+                                     (JSON.entry @"parameters"
+                                                 (JSON.Arr parameters))]))]))
+                 (JSON.entry @"activeSignature" (JSON.Num 0.0))
+                 (JSON.entry @"activeParameter"
+                             (JSON.Num
+                               (Double.from-int @(ProgramSignature.argument &found))))]))))))
+
+  (private string-at)
+  (hidden string-at)
+  (defn string-at [message keys]
+    (match (JSON.get-in message keys)
+      (Maybe.Just value)
+        (match (JSON.as-str &value) (Maybe.Just text) text (Maybe.Nothing) @"")
+      (Maybe.Nothing) @""))
+
+  (private int-at)
+  (hidden int-at)
+  (defn int-at [message keys]
+    (match (JSON.get-in message keys)
+      (Maybe.Just value)
+        (match (JSON.as-num &value)
+          (Maybe.Just number) (Double.to-int number)
+          (Maybe.Nothing) 0)
+      (Maybe.Nothing) 0))
+
+  (private last-change)
+  (hidden last-change)
+  (doc last-change "returns the text of the last content change in `message`.
+The server asks for full document sync, so this is the complete new text of the
+file.")
+  (defn last-change [message]
+    (match (JSON.get-in message &[@"params" @"contentChanges"])
+      (Maybe.Just changes)
+        (match (JSON.as-arr &changes)
+          (Maybe.Just items)
+            (if (Array.empty? &items)
+              (the (Maybe String) (Maybe.Nothing))
+              (match (JSON.get
+                  (Box.peek
+                    (Array.unsafe-nth &items (Int.dec (Array.length &items))))
+                  "text")
+                (Maybe.Just text) (JSON.as-str &text)
+                (Maybe.Nothing) (Maybe.Nothing)))
+          (Maybe.Nothing) (Maybe.Nothing))
+      (Maybe.Nothing) (Maybe.Nothing)))
+
+  (private capabilities)
+  (hidden capabilities)
+  (defn capabilities []
+    (JSON.obj
+      [(JSON.entry @"capabilities"
+                   (JSON.obj
+                     [(JSON.entry @"positionEncoding" (JSON.Str @"utf-16"))
+                      (JSON.entry @"textDocumentSync"
+                                  (JSON.obj
+                                    [(JSON.entry @"openClose" (JSON.Bool true))
+                                     (JSON.entry @"change" (JSON.Num 1.0))
+                                     (JSON.entry @"save" (JSON.Bool true))]))
+                      (JSON.entry @"hoverProvider" (JSON.Bool true))
+                      (JSON.entry @"definitionProvider" (JSON.Bool true))
+                      (JSON.entry @"referencesProvider" (JSON.Bool true))
+                      (JSON.entry @"documentHighlightProvider" (JSON.Bool true))
+                      (JSON.entry @"documentSymbolProvider" (JSON.Bool true))
+                      (JSON.entry @"renameProvider"
+                                  (JSON.obj
+                                    [(JSON.entry @"prepareProvider"
+                                                 (JSON.Bool true))]))
+                      (JSON.entry @"signatureHelpProvider"
+                                  (JSON.obj
+                                    [(JSON.entry @"triggerCharacters"
+                                                 (JSON.Arr [(Box.init (JSON.Str @" "))]))]))
+                      (JSON.entry @"completionProvider"
+                                  (JSON.obj
+                                    [(JSON.entry @"triggerCharacters"
+                                                 (JSON.Arr [(Box.init (JSON.Str @"."))]))
+                                     (JSON.entry @"resolveProvider"
+                                                 (JSON.Bool true))]))]))
+       (JSON.entry @"serverInfo"
+                   (JSON.obj
+                     [(JSON.entry @"name" (JSON.Str @"metacarp"))
+                      (JSON.entry @"version" (JSON.Str @version))]))]))
+
+  (private positional-requests)
+  (hidden positional-requests)
+  (doc positional-requests "lists the request methods that take a position in a
+file.")
+  (def positional-requests
+    [@"textDocument/hover"
+     @"textDocument/completion"
+     @"textDocument/definition"
+     @"textDocument/references"
+     @"textDocument/documentHighlight"
+     @"textDocument/prepareRename"
+     @"textDocument/rename"
+     @"textDocument/signatureHelp"])
+
+  (private act!)
+  (hidden act!)
+  (doc act! "handles `message` once `handle!` has accepted it.")
+  (defn act! [server message]
+    (let [method (string-at message &[@"method"])
+          id (JSON.get message "id")
+          uri (string-at message &[@"params" @"textDocument" @"uri"])
+          path (LspNative.real-path &(LspText.path-of-uri &uri))]
+      (cond
+        (String.= &method "initialize")
+        (do
+          (LspServer.set-initialized! server true)
+          (match id
+            (Maybe.Just request) (reply! request (capabilities))
+            (Maybe.Nothing) ()))
+        (String.= &method "shutdown")
+        (do
+          (LspServer.set-shutdown! server true)
+          (match id
+            (Maybe.Just request) (reply! request (JSON.Null))
+            (Maybe.Nothing) ()))
+        (String.= &method "textDocument/didOpen")
+        (do
+          (set-text! server
+                     &path
+                     &uri
+                     &(string-at message &[@"params" @"textDocument" @"text"]))
+          (mark-pending! server &path))
+        (String.= &method "textDocument/didChange")
+        (match (last-change message)
+          (Maybe.Just text)
+            (do (set-text! server &path &uri &text) (mark-pending! server &path))
+          (Maybe.Nothing) ())
+        (String.= &method "textDocument/didSave")
+        (mark-pending! server &path)
+        (String.= &method "textDocument/didClose")
+        (do (drop-text! server &path) (mark-pending! server &path))
+        (String.= &method "textDocument/documentSymbol")
+        (match id
+          (Maybe.Just request) (reply! request (document-symbols server &path))
+          (Maybe.Nothing) ())
+        (String.= &method "completionItem/resolve")
+        (match id
+          (Maybe.Just request)
+            (reply! request
+                    (match (JSON.get message "params")
+                      (Maybe.Just item) (resolve-completion server &item)
+                      (Maybe.Nothing) (JSON.Null)))
+          (Maybe.Nothing) ())
+        (Array.contains? &positional-requests &method)
+        (match id
+          (Maybe.Nothing) ()
+          (Maybe.Just request)
+            (let [offset (LspText.offset &(text-of server &path)
+                                         (int-at message
+                                                 &[@"params" @"position" @"line"])
+                                         (int-at message
+                                                 &[@"params"
+                                                   @"position"
+                                                   @"character"]))]
+              (reply! request
+                      (cond
+                        (String.= &method "textDocument/hover")
+                          (hover server &path offset)
+                        (String.= &method "textDocument/completion")
+                          (completion server &path offset)
+                        (String.= &method "textDocument/definition")
+                          (definition server &path offset)
+                        (String.= &method "textDocument/references")
+                          (references server
+                                      &path
+                                      offset
+                                      (match (JSON.get-in message
+                                                          &[@"params"
+                                                            @"context"
+                                                            @"includeDeclaration"])
+                                        (Maybe.Just (JSON.Bool wanted)) wanted
+                                        _ true))
+                        (String.= &method "textDocument/documentHighlight")
+                          (highlights server &path offset)
+                        (String.= &method "textDocument/prepareRename")
+                          (prepare-rename server &path offset)
+                        (String.= &method "textDocument/rename")
+                          (rename server
+                                  &path
+                                  offset
+                                  &(string-at message &[@"params" @"newName"]))
+                        (signature-help server &path offset)))))
+        ; an unknown request gets a `method not found` error; an unknown
+        ; notification is ignored
+        (match id
+          (Maybe.Just request)
+            (unless (String.empty? &method)
+              (refuse! request -32601 "method not found"))
+          (Maybe.Nothing) ()))))
+
+  (doc handle! "handles one message from the client. Before `initialize` and
+after `shutdown`, a request gets an error response and a notification is
+ignored, as the protocol requires. `exit` is handled in every state.")
+  (defn handle! [server message]
+    (let [method (string-at message &[@"method"])
+          refusal (cond
+            @(LspServer.shutdown server)
+              (Maybe.Just (Pair.init -32600 @"the server is shutting down"))
+            (or @(LspServer.initialized server) (String.= &method "initialize"))
+              (Maybe.Nothing)
+            (Maybe.Just (Pair.init -32002 @"the server is not initialized")))]
+      (if (String.= &method "exit")
+        (LspServer.set-running! server false)
+        (match refusal
+          (Maybe.Nothing) (act! server message)
+          (Maybe.Just why)
+            (match (JSON.get message "id")
+              (Maybe.Just request)
+                (unless (String.empty? &method)
+                  (refuse! request @(Pair.a &why) (Pair.b &why)))
+              (Maybe.Nothing) ())))))
+
+  (private read-message)
+  (hidden read-message)
+  (doc read-message "reads one message from standard input: the header lines,
+then `Content-Length` bytes of body. Returns `Nothing` at the end of the input,
+or if the header has no `Content-Length`.")
+  (defn read-message []
+    (let-do [header (the (Array Byte) [])
+             going true
+             ended false]
+      (while-do going
+        (let [byte (LspNative.read-byte)]
+          (if (Int.< byte 0)
+            (do (set! going false) (set! ended true))
+            (do
+              (Array.push-back! &header (Byte.from-int byte))
+              (let [n (Array.length &header)]
+                (when (and (Int.>= n 4)
+                           (and
+                             (Byte.= @(Array.unsafe-nth &header (Int.- n 4)) 13b)
+                             (and
+                               (Byte.= @(Array.unsafe-nth &header (Int.- n 3))
+                                       10b)
+                               (and
+                                 (Byte.= @(Array.unsafe-nth &header (Int.- n 2))
+                                         13b)
+                                 (Byte.= @(Array.unsafe-nth &header (Int.- n 1))
+                                         10b)))))
+                  (set! going false)))))))
+      (if ended
+        (the (Maybe String) (Maybe.Nothing))
+        (let-do [lines (String.lines &(String.from-bytes &header))
+                 length -1]
+          (for [i 0 (Array.length &lines)]
+            (let [line (String.trim (Array.unsafe-nth &lines i))]
+              (when (String.starts-with? &(String.ascii-to-lower &line)
+                                         "content-length:")
+                (match (Int.from-string &(String.trim &(String.suffix &line 15)))
+                  (Maybe.Just n) (set! length n)
+                  (Maybe.Nothing) ()))))
+          (if (Int.< length 0)
+            (Maybe.Nothing)
+            (let [body (LspNative.read-exact length)]
+              (if (Int.= (String.length &body) length)
+                (Maybe.Just body)
+                (Maybe.Nothing))))))))
+
+  (doc serve "runs the server with the Core in `core` until the client sends
+`exit` or closes the input. Changed files are checked when no more messages are
+waiting, so a burst of edits is checked once. The files Core loads are read from
+`core`, so the base program does not depend on the server's working directory.
+Returns the exit code: 0 if `exit` came after `shutdown`, 1 if it did not, and 2
+if Core cannot be loaded.")
+  (defn serve [core]
+    (let [files (SourceFiles.init @core (Map.create) false)
+          dir @core
+          base (Program.derive &(boot-inputs false)
+                               &(fn [requester target]
+                                 (load-target &files &dir requester target))
+                               &(ExpandConfig.init [@"Dynamic"]))
+          found (Program.all-diagnostics &base)]
+      (if (not (Array.empty? &found))
+        (do
+          (IO.errorln
+            &(fmt "metacarp lsp: %s"
+                  (Diagnostic.message (Array.unsafe-nth &found 0))))
+          2)
+        (let-do [server (LspServer.init @core
+                                        base
+                                        []
+                                        []
+                                        []
+                                        []
+                                        []
+                                        []
+                                        false
+                                        false
+                                        true)]
+          (while-do @(LspServer.running &server)
+            (match (read-message)
+              (Maybe.Nothing) (LspServer.set-running! &server false)
+              (Maybe.Just body)
+                (match (JSON.parse &body)
+                  (Result.Error _) ()
+                  (Result.Success message) (handle! &server &message)))
+            (when (and @(LspServer.running &server)
+                       (not (LspNative.input-ready?)))
+              (check-pending! &server)))
+          (if @(LspServer.shutdown &server) 0 1))))))
+
+(doc lsp-main "runs the language server with the command-line arguments from
+index `first` on: `--core <dir>` names the Core directory, which is
+`$CARP_DIR/core` otherwise. It returns the exit code.")
+(defn lsp-main [first]
+  (let-do [core (match (IO.getenv "CARP_DIR")
+             (Maybe.Just root) (String.append &root "/core")
+             (Maybe.Nothing) @"")
+           valid true
+           i first
+           count (StaticArray.length &System.args)]
+    (while-do (Int.< i count)
+      (let [argument (StaticArray.unsafe-nth &System.args i)]
+        (if (and
+            (or (String.= argument "--core") (String.= argument "-c"))
+            (Int.< (Int.inc i) count))
+          (do
+            (set! i (Int.inc i))
+            (set! core (String.copy (StaticArray.unsafe-nth &System.args i))))
+          (do
+            (IO.errorln &(fmt "metacarp lsp: unknown argument '%s'" argument))
+            (set! valid false))))
+      (set! i (Int.inc i)))
+    (cond
+      (not valid) 2
+      (String.empty? &core)
+        (do (IO.errorln "metacarp lsp: set CARP_DIR or pass --core <dir>") 2)
+      (LspServer.serve &core))))

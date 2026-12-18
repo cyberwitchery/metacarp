@@ -1,0 +1,540 @@
+; the state of a session depends only on its committed inputs, not on the
+; sequence of edits that produced them. each scenario edits one session, then
+; commits the resulting inputs, in order, to a fresh session, and compares the
+; results of every query on the two.
+(load "../carp-session.carp")
+(Project.no-echo)
+(load "Test.carp")
+
+(use-all Test)
+
+(defn core-dir []
+  (match (IO.getenv "CARP_DIR")
+    (Maybe.Just root)
+      (if (or (String.ends-with? &root "/core")
+              (String.ends-with? &root "/core/"))
+        root
+        (String.append &root (if (String.ends-with? &root "/") "core" "/core")))
+    (Maybe.Nothing) (String.copy "../../../carp/Carp/core")))
+
+(doc Edit "is one step of a scenario. `Put` commits an input under an id,
+replacing the input with that id if there is one. `Drop` removes an input.")
+(deftype Edit
+  (Put [String String])
+  (Drop [String]))
+
+(doc Scenario "is a sequence of edits. `outcomes` has one letter per edit: `y`
+if the session accepts it and `n` if it rejects it. `probes` are cells that are
+checked against the session afterwards.")
+(deftype Scenario
+  [name String
+   edits (Array Edit)
+   outcomes String
+   probes (Array String)])
+
+(defn put [id text] (Edit.Put (String.copy id) (String.copy text)))
+
+(defn drop [id] (Edit.Drop (String.copy id)))
+
+(defn scenario [name edits outcomes probes]
+  (Scenario.init (String.copy name) edits (String.copy outcomes) probes))
+
+(doc slot-of "returns the index of the input `id` in `inputs`, or -1.")
+(defn slot-of [inputs id]
+  (let-do [found -1]
+    (for [i 0 (Array.length inputs)]
+      (when (String.= (SourceInput.id (Array.unsafe-nth inputs i)) id)
+        (set! found i)))
+    found))
+
+(doc apply-edit "applies `edit` to `session`, whose committed inputs are
+`inputs`. Returns the inputs after the edit, if the session accepts it.")
+(defn apply-edit [session inputs edit]
+  (match-ref edit
+    (Edit.Put id text)
+      (let [input (SourceInput.init @id @text)]
+        (match (Session.upsert-input session &input)
+          (Result.Error _) (Maybe.Nothing)
+          (Result.Success _)
+            (let-do [next @inputs
+                     slot (slot-of inputs id)]
+              (if (Int.>= slot 0)
+                (Array.aset! &next slot input)
+                (Array.push-back! &next input))
+              (Maybe.Just next))))
+    (Edit.Drop id)
+      (match (Session.remove-input session id)
+        (Result.Error _) (Maybe.Nothing)
+        (Result.Success _)
+          (let-do [kept (the (Array SourceInput) [])]
+            (for [i 0 (Array.length inputs)]
+              (unless (String.= (SourceInput.id (Array.unsafe-nth inputs i)) id)
+                (Array.push-back! &kept @(Array.unsafe-nth inputs i))))
+            (Maybe.Just kept)))))
+
+(defn kind-name [kind]
+  (match-ref kind
+    (SessionDefKind.Function) @"function"
+    (SessionDefKind.Value) @"value"
+    (SessionDefKind.External) @"external"
+    (SessionDefKind.Interface) @"interface"
+    (SessionDefKind.Other name) @name))
+
+(defn diagnostic-line [diagnostic]
+  (fmt "<%s: %s>\n"
+       (Diagnostic.phase diagnostic)
+       (Diagnostic.message diagnostic)))
+
+(doc definitions "renders the definitions of `session`, one per line, each with
+the input it comes from.")
+(defn definitions [session]
+  (let-do [lines (the (Array String) [])
+           held (Session.definitions session)]
+    (for [i 0 (Array.length &held)]
+      (let [info (Array.unsafe-nth &held i)]
+        (Array.push-back! &lines
+                          (fmt "%s %s : %s [%s]\n"
+                               &(kind-name (SessionDefInfo.kind info))
+                               (SessionDefInfo.name info)
+                               (SessionDefInfo.scheme info)
+                               (SourceInput.id (SessionDefInfo.source info))))))
+    (String.concat &lines)))
+
+(doc visible "renders every completion candidate of `session`, one per line,
+with its kind, type and documentation.")
+(defn visible [session]
+  (let-do [lines (the (Array String) [])
+           candidates (Session.complete session "")]
+    (for [i 0 (Array.length &candidates)]
+      (let [candidate (Array.unsafe-nth &candidates i)]
+        (Array.push-back! &lines
+                          (fmt "%s %s : %s (%s)\n"
+                               &(kind-name (Candidate.kind candidate))
+                               (Candidate.name candidate)
+                               (Candidate.scheme candidate)
+                               &(match-ref (Candidate.documentation candidate)
+                                 (Maybe.Just text) @text
+                                 (Maybe.Nothing) @"")))))
+    (String.concat &lines)))
+
+(defn entity-lines [lines entities]
+  (for [i 0 (Array.length entities)]
+    (let [entity (Array.unsafe-nth entities i)]
+      (Array.push-back! lines
+                        (fmt "%s %s : %s\n"
+                             (SessionTypedEntity.kind entity)
+                             &(match-ref (SessionTypedEntity.name entity)
+                               (Maybe.Just name) @name
+                               (Maybe.Nothing) @"-")
+                             (SessionTypedEntity.type entity))))))
+
+(doc probe-types "renders the types inferred for the cell `text`.")
+(defn probe-types [session text]
+  (match (Session.infer-cell session &(SourceInput.init @"probe" @text))
+    (Result.Error diagnostic) (diagnostic-line &diagnostic)
+    (Result.Success report)
+      (let-do [lines (the (Array String) [])
+               found (CellReport.definitions &report)]
+        (entity-lines &lines (CellReport.forms &report))
+        (for [i 0 (Array.length found)]
+          (let [info (Array.unsafe-nth found i)]
+            (Array.push-back! &lines
+                              (fmt "definition %s : %s\n"
+                                   (SessionDefInfo.name info)
+                                   (SessionDefInfo.scheme info)))))
+        (entity-lines &lines (CellReport.locals &report))
+        (entity-lines &lines (CellReport.expressions &report))
+        (String.concat &lines))))
+
+(doc probe-expansion "renders the expansion of the cell `text`.")
+(defn probe-expansion [session text]
+  (match (Session.expand session &(SourceInput.init @"probe" @text))
+    (Result.Error diagnostic) (diagnostic-line &diagnostic)
+    (Result.Success expanded)
+      (match expanded
+        (Maybe.Just rendered) rendered
+        (Maybe.Nothing) @"<nothing>")))
+
+(doc probe-code "renders the C the cell `text` compiles to.")
+(defn probe-code [session text]
+  (match (Session.emit-cell session &(SourceInput.init @"probe" @text))
+    (Result.Error diagnostic) (diagnostic-line &diagnostic)
+    (Result.Success code) code))
+
+(doc first-difference "returns the first line in which `left` and `right`
+differ, as it is on both sides, or `Nothing` if they are equal.")
+(defn first-difference [left right]
+  (if (String.= left right)
+    (Maybe.Nothing)
+    (let-do [a (String.lines left)
+             b (String.lines right)
+             found (the (Maybe String) (Maybe.Nothing))
+             n (Int.max (Array.length &a) (Array.length &b))]
+      (for [i 0 n]
+        (when (Maybe.nothing? &found)
+          (let [l (if (Int.< i (Array.length &a))
+                  @(Array.unsafe-nth &a i)
+                  @"<end>")
+                r (if (Int.< i (Array.length &b))
+                  @(Array.unsafe-nth &b i)
+                  @"<end>")]
+            (unless (String.= &l &r)
+              (set! found
+                    (Maybe.Just
+                      (fmt
+                        "line %d\n    edited: %s\n    fresh:  %s"
+                        (Int.inc i)
+                        &l
+                        &r)))))))
+      found)))
+
+(doc renumbered "returns `text` with the number in each generated name (the
+digits after `generated`) replaced by the name's rank in order of first
+appearance. The numbers come from a counter shared by the whole process, so they
+differ between two sessions that are otherwise equal.")
+(defn renumbered [text]
+  (let-do [result (StringBuf.create)
+           seen (the (Map String Int) (Map.create))
+           marker "generated"
+           n (String.length text)
+           i 0]
+    (while-do (Int.< i n)
+      (if (and
+          (Int.<= (Int.+ i (String.length marker)) n)
+          (String.=
+            &(String.byte-slice text i (Int.+ i (String.length marker)))
+            marker))
+        (let-do [start (Int.+ i (String.length marker))
+                 end start]
+          (while (and (Int.< end n) (Char.num? (String.char-at text end)))
+            (set! end (Int.inc end)))
+          (StringBuf.append-str &result marker)
+          (when (Int.> end start)
+            (let-do [digits (String.byte-slice text start end)]
+              (unless (Map.contains? &seen &digits)
+                (Map.put! &seen &digits &(Map.length &seen)))
+              (StringBuf.append-str &result
+                                    &(fmt "<%d>"
+                                          (Map.get-with-default &seen &digits &0)))))
+          (set! i end))
+        (do
+          (StringBuf.append-char &result (String.char-at text i))
+          (set! i (Int.inc i)))))
+    (StringBuf.into-string result)))
+
+(defn compare! [failures what left right]
+  (match (first-difference &(renumbered left) &(renumbered right))
+    (Maybe.Nothing) ()
+    (Maybe.Just difference)
+      (Array.push-back! failures (fmt "%s differs at %s" what &difference))))
+
+(doc differences "runs `scenario` on a copy of `base`, commits the resulting
+inputs to a second copy, and returns every difference between the two.")
+(defn differences [base scenario]
+  (let-do [failures (the (Array String) [])
+           edited (CompilerSession.copy base)
+           fresh (CompilerSession.copy base)
+           inputs (the (Array SourceInput) [])
+           edits (Scenario.edits scenario)
+           outcomes (the (Array Char) [])]
+    (for [i 0 (Array.length edits)]
+      (match (apply-edit &edited &inputs (Array.unsafe-nth edits i))
+        (Maybe.Just next)
+          (do (set! inputs next) (Array.push-back! &outcomes \y))
+        (Maybe.Nothing) (Array.push-back! &outcomes \n)))
+    (let [observed (String.from-chars &outcomes)]
+      (unless (String.= &observed (Scenario.outcomes scenario))
+        (Array.push-back! &failures
+                          (fmt "outcomes are %s, expected %s"
+                               &observed
+                               (Scenario.outcomes scenario)))))
+    (for [i 0 (Array.length &inputs)]
+      (match (Session.upsert-input &fresh (Array.unsafe-nth &inputs i))
+        (Result.Success _) ()
+        (Result.Error diagnostic)
+          (Array.push-back! &failures
+                            (fmt "the fresh session refused %s: %s"
+                                 (SourceInput.id (Array.unsafe-nth &inputs i))
+                                 (Diagnostic.message &diagnostic)))))
+    (compare! &failures
+              "definitions"
+              &(definitions &edited)
+              &(definitions &fresh))
+    (compare! &failures "visible names" &(visible &edited) &(visible &fresh))
+    (let [probes (Scenario.probes scenario)]
+      (for [i 0 (Array.length probes)]
+        (let-do [probe (Array.unsafe-nth probes i)]
+          (compare! &failures
+                    &(fmt "types of %s" probe)
+                    &(probe-types &edited probe)
+                    &(probe-types &fresh probe))
+          (compare! &failures
+                    &(fmt "expansion of %s" probe)
+                    &(probe-expansion &edited probe)
+                    &(probe-expansion &fresh probe))
+          (compare! &failures
+                    &(fmt "code of %s" probe)
+                    &(probe-code &edited probe)
+                    &(probe-code &fresh probe)))))
+    failures))
+
+(defn holds? [base scenario]
+  (let-do [failures (differences base &scenario)]
+    (for [i 0 (Array.length &failures)]
+      (IO.println
+        &(fmt "  %s: %s"
+              (Scenario.name &scenario)
+              (Array.unsafe-nth &failures i))))
+    (Array.empty? &failures)))
+
+(defn replaced-body []
+  (scenario "replaced body"
+            [(put "a" "(defn o-one [] 1)")
+             (put "b" "(defn o-two [] (Int.+ (o-one) 1))")
+             (put "a" "(defn o-one [] 41)")]
+            "yyy"
+            [@"(o-two)"]))
+
+(defn replaced-type []
+  (scenario "replaced type"
+            [(put "a" "(defn o-id [x] x)")
+             (put "b" "(defn o-use [] (o-id 1))")
+             (put "a" "(defn o-id [x] (Int.str x))")]
+            "yyy"
+            [@"(o-use)"]))
+
+(defn refused-replacement []
+  (scenario "refused replacement"
+            [(put "a" "(defn o-n [] 1)")
+             (put "b" "(defn o-inc [] (Int.inc (o-n)))")
+             (put "a" "(defn o-n [] true)")
+             (put "c" "(defn o-after [] (o-inc))")]
+            "yyny"
+            [@"(o-after)"]))
+
+(defn removals []
+  (scenario "removals"
+            [(put "a" "(defn o-n [] 1)")
+             (put "b" "(defn o-inc [] (Int.inc (o-n)))")
+             (drop "a")
+             (drop "b")
+             (drop "a")]
+            "yynyy"
+            [@"(Int.+ 1 1)" @"(o-n)"]))
+
+(defn replaced-macro []
+  (scenario "replaced macro"
+            [(put "m" "(defmacro o-lit [] 1)")
+             (put "u" "(defn o-m [] (o-lit))")
+             (put "m" "(defmacro o-lit [] true)")]
+            "yyy"
+            [@"(o-m)" @"(o-lit)"]))
+
+(defn compile-time-counter []
+  (scenario "compile-time counter" [(put "c" "(defdynamic o-count 0)
+(defmacro o-next [] (do (set! o-count (+ o-count 1)) o-count))") (put "a"
+                                                                      "(defn o-a [] (o-next))") (put "b"
+                                                                                                     "(defn o-b [] (o-next))") (put "a"
+                                                                                                                                    "(defn o-a [] (Int.+ (o-next) (o-next)))")] "yyyy" [@"(o-b)"
+                                                                                                                                                                                        @"(o-next)"]))
+
+(defn generated-names []
+  (scenario "generated names"
+            [(put "a" "(defn o-case-a [x] (case x 1 10 20))")
+             (put "b" "(defn o-case-b [x] (case x 2 30 40))")
+             (put "a"
+                  "(defn o-case-a [x] (Int.+ (case x 1 10 20) (case x 3 5 6)))")]
+            "yyy"
+            [@"(o-case-b 2)" @"(case 1 1 2 3)"]))
+
+(defn replaced-struct []
+  (scenario "replaced struct"
+            [(put "t" "(deftype OPoint [x Int])")
+             (put "u" "(defn o-px [p] @(OPoint.x p))")
+             (put "s" "(defn o-show [] (OPoint.str &(OPoint.init 1)))")
+             (put "t" "(deftype OPoint [x Int y Int])")
+             (drop "s")
+             (put "t" "(deftype OPoint [x Int y Int])")]
+            "yyynyy"
+            [@"(OPoint.init 1 2)" @"(o-px &(OPoint.init 1 2))"]))
+
+(defn interface-implementations []
+  (scenario "interface implementations"
+            [(put "i" "(definterface o-size (Fn [(Ref a)] Int))")
+             (put "x" "(deftype OBox [n Int])
+(defmodule OBox (defn o-size [b] @(OBox.n b)))
+(implements o-size OBox.o-size)")
+             (put "u" "(defn o-total [b] (Int.+ (o-size b) 1))")
+             (put "r" "(defn o-run [] (o-total &(OBox.init 3)))")
+             (put "y" "(deftype OBag [k Int])
+(defmodule OBag (defn o-size [b] 7))
+(implements o-size OBag.o-size)")
+             (put "x" "(deftype OBox [n Int])
+(defmodule OBox (defn o-size [b] (Int.* 2 @(OBox.n b))))
+(implements o-size OBox.o-size)")]
+            "yyyyyy"
+            [@"(o-run)" @"(o-size &(OBag.init 1))"]))
+
+(defn reopened-module []
+  (scenario "reopened module"
+            [(put "a" "(defmodule OMod (defn first [] 1))")
+             (put "b" "(defmodule OMod (defn second [] (Int.+ (first) 1)))")
+             (put "a" "(defmodule OMod (defn first [] 5))")]
+            "yyy"
+            [@"(OMod.second)"]))
+
+(defn replaced-use []
+  (scenario "replaced use" [(put "a" "(defmodule OLeft (defn pick [] 1))
+(defmodule ORight (defn pick [] true))") (put "b" "(use OLeft)") (put "c"
+                                                                      "(defn o-outer [] (pick))") (put "b"
+                                                                                                       "(use ORight)")] "yyyy" [@"(o-outer)"
+                                                                                                                                @"(pick)"]))
+
+(defn shrunk-input []
+  (scenario "shrunk input"
+            [(put "a" "(defn o-p [] 1) (defn o-q [] 2)")
+             (put "b" "(defn o-r [] (o-p))")
+             (put "a" "(defn o-p [] 3)")
+             (put "a" "(defn o-q [] 2)")]
+            "yyyn"
+            [@"(o-r)" @"(o-q)"]))
+
+(defn same-name-twice []
+  (scenario "same name twice"
+            [(put "a" "(defn o-same [] 1)")
+             (put "b" "(defn o-same [] true)")
+             (put "c" "(defn o-see [] (o-same))")
+             (drop "b")]
+            "yyyy"
+            [@"(o-see)" @"(o-same)"]))
+
+(defn refused-commits []
+  (scenario "refused commits"
+            [(put "a" "(defn o-ok [] 1)")
+             (put "x" "(defn o-bad [] (Int.+ 1 true))")
+             (put "y" "(defn o-open [] (")
+             (put "w" "(defn o-uses-bad [] (o-bad))")
+             (put "b" "(defn o-ok2 [] (o-ok))")]
+            "ynnny"
+            [@"(o-ok2)" @"(o-bad)"]))
+
+(defn value-and-function []
+  (scenario "value and function"
+            [(put "f" "(defn o-seed [] 20)")
+             (put "v" "(def o-value (Int.+ (o-seed) 1))")
+             (put "g" "(defn o-read [] o-value)")
+             (put "f" "(defn o-seed [] 30)")]
+            "yyyy"
+            [@"o-value" @"(o-read)"]))
+
+(defn annotations []
+  (scenario "annotations"
+            [(put "f" "(defn o-doc [] 1)")
+             (put "d" "(doc o-doc \"first\")")
+             (put "s" "(sig o-sig (Fn [Int] Int))")
+             (put "g" "(defn o-sig [x] x)")
+             (put "d" "(doc o-doc \"second\")")]
+            "yyyyy"
+            [@"(o-doc)" @"(o-sig 1)"]))
+
+(defn replaced-core-function []
+  (scenario "replaced Core function"
+            [(put "u" "(defn o-rep [] (String.repeat 3 \"ab\"))")
+             (put "s" "(defmodule String (defn repeat [n s] @s))")
+             (put "v" "(defn o-rep2 [] (String.repeat 2 \"cd\"))")
+             (drop "s")]
+            "yyyy"
+            [@"(o-rep)" @"(o-rep2)" @"(String.repeat 2 \"x\")"]))
+
+(defn dynamic-function []
+  (scenario "dynamic function"
+            [(put "d" "(defndynamic o-double [x] (* x 2))")
+             (put "m" "(defmacro o-twice-lit [x] (o-double x))")
+             (put "u" "(defn o-d [] (o-twice-lit 4))")
+             (put "d" "(defndynamic o-double [x] (* x 3))")]
+            "yyyy"
+            [@"(o-d)" @"(o-twice-lit 5)"]))
+
+(defn registered-function []
+  (scenario "registered function"
+            [(put "e" "(register o-abs (Fn [Int] Int) \"abs\")")
+             (put "u" "(defn o-absu [] (o-abs -3))")
+             (put "e" "(register o-abs (Fn [Int] Int) \"labs\")")]
+            "yyy"
+            [@"(o-absu)"]))
+
+(defn shadowed-local-names []
+  (scenario "shadowed local names"
+            [(put "a"
+                  "(defn o-l [n] (let [n (Int.inc n)] (let [n (Int.inc n)] n)))")
+             (put "b" "(defn o-k [] (o-l 1))")
+             (put "a"
+                  "(defn o-l [n] (let [m (Int.inc n)] (let [n (Int.* m 2)] n)))")]
+            "yyy"
+            [@"(o-k)" @"(let [x 1] (let [x (Int.inc x)] x))"]))
+
+(defn main []
+  (match (Session.create &(core-dir))
+    (Result.Error diagnostic) (do (IO.println &(diagnostic-line &diagnostic)) 1)
+    (Result.Success base)
+      (with-test t
+        (assert-true t
+          (holds? &base (replaced-body))
+          "a replaced body gives what its inputs give")
+        (assert-true t
+          (holds? &base (replaced-type))
+          "a replaced type reaches its users")
+        (assert-true t
+          (holds? &base (refused-replacement))
+          "a refused replacement leaves nothing")
+        (assert-true t
+          (holds? &base (removals))
+          "removals give what the remaining inputs give")
+        (assert-true t
+          (holds? &base (replaced-macro))
+          "a replaced macro gives what its inputs give")
+        (assert-true t
+          (holds? &base (compile-time-counter))
+          "a compile-time counter follows the inputs in order")
+        (assert-true t
+          (holds? &base (generated-names))
+          "generated names differ only in their numbers")
+        (assert-true t
+          (holds? &base (replaced-struct))
+          "a replaced struct reaches its users")
+        (assert-true t
+          (holds? &base (interface-implementations))
+          "interfaces and implementations follow their inputs")
+        (assert-true t
+          (holds? &base (reopened-module))
+          "a module reopened in a later input sees the replaced one")
+        (assert-true t
+          (holds? &base (replaced-use))
+          "a replaced use gives what its inputs give")
+        (assert-true t
+          (holds? &base (shrunk-input))
+          "an input replaced by fewer definitions drops the rest")
+        (assert-true t
+          (holds? &base (same-name-twice))
+          "a name defined by two inputs follows the inputs")
+        (assert-true t
+          (holds? &base (refused-commits))
+          "refused commits leave nothing")
+        (assert-true t
+          (holds? &base (value-and-function))
+          "a value follows the function it calls")
+        (assert-true t
+          (holds? &base (annotations))
+          "annotations in their own inputs are replaced")
+        (assert-true t
+          (holds? &base (replaced-core-function))
+          "a Core function replaced and restored gives what its inputs give")
+        (assert-true t
+          (holds? &base (dynamic-function))
+          "a replaced dynamic function reaches later macros")
+        (assert-true t
+          (holds? &base (registered-function))
+          "a replaced registration reaches its users")
+        (assert-true t
+          (holds? &base (shadowed-local-names))
+          "the code of a cell does not depend on what was edited before"))))

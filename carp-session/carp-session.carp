@@ -1,9 +1,4 @@
-(load "../metacarp.carp")
-(load "../carp-ir/module-transactions.carp")
-(load "../carp-infer/analysis.carp")
-(load "carp-core-loader.carp")
-(load "input-syntax.carp")
-(load "git@github.com:carpentry-org/rc@0.3.0")
+(load "../driver-load.carp")
 
 (doc SessionDefKind "is the kind of a session definition. `Function`, `Value`,
 `External` and `Interface` are those kinds. `Other` holds the name of another
@@ -45,18 +40,12 @@ types of the top-level expressions.")
    expressions (Array SessionTypedEntity)
    root-types (Array (Box MonoType))])
 
-(doc UpsertReport "is the result of an upsert. `definition` is the definition
-committed. `invalidated` holds the names of the definitions it invalidated.")
+(doc UpsertReport "is the result of an upsert. `definition` is the committed
+definition. `invalidated` holds the names of the other definitions that were
+resolved or typed again because of it.")
 (deftype UpsertReport [definition SessionDefInfo
                        invalidated (Array String)])
 
-(doc SessionInputReplay "collects what replaying the input `target` produced.
-`runtime` holds its runtime forms. `declarations` is whether it declared
-anything.")
-(deftype SessionInputReplay
-  [target String
-   runtime (Array SurfaceModule)
-   declarations Bool])
 (doc PreparedSessionInput "is an input whose declarations are committed.
 `runtime` is its runtime syntax. `definitions` holds the definitions it
 committed. `declarations` is whether it declared anything.")
@@ -65,8 +54,9 @@ committed. `declarations` is whether it declared anything.")
    definitions (Array SessionDefInfo)
    declarations Bool])
 
-(doc RemoveReport "is the result of a removal. `name` is the definition removed.
-`invalidated` holds the names of the other definitions removed with it.")
+(doc RemoveReport "is the result of a removal. `name` is the removed definition.
+`invalidated` holds the names of the other definitions that were resolved or
+typed again because of it.")
 (deftype RemoveReport [name String
                        invalidated (Array String)])
 
@@ -96,1936 +86,1003 @@ deletes, with their spans.")
    scheme String
    actions (Array SpannedOwnershipAction)])
 
-(doc SessionDocument "is a `doc` form of the base. `name` is the qualified name,
-`documentation` the text and `span` where it is written.")
-(deftype SessionDocument [name String
-                          documentation String
-                          span SourceSpan])
-
-(doc SessionOverlay "is what a session committed on top of its base.
-`expansion`, `resolution`, `inferred`, `core` and `provenance` are the state
-after the committed inputs. `node-allocator` gives out node ids. `interfaces`
-and `implementations` hold the committed ones. `inputs` holds the committed
-inputs, in commit order, which replay rebuilds everything else from.
-`references` runs parallel to `inputs`: the global reference to keep when an
-input with one definition is replaced. `definitions` and `dependencies` hold
-each definition and the names it depends on.")
-(deftype SessionOverlay
-  [expansion (Rc ExpandSnapshot)
-   resolution ResolveSnapshot
-   inferred InferredModule
-   core CoreModule
-   provenance CoreProvenance
-   node-allocator IdAllocator
-   interfaces (Rc (Array CoreInterface))
-   implementations (Rc (Array CoreImplementation))
-   references (Array (Maybe CoreRef))
-   inputs (Array SourceInput)
-   definitions (Array SessionDefInfo)
-   dependencies (Array (Array String))])
-
-(doc CompilerSession "is a warm compiler: Core, expanded, resolved and inferred
-once, with the user's commits on top. `base-expansion`, `base-resolution`,
-`base-core`, `base-provenance`, `base-inferred`, `base-interfaces` and
-`base-implementations` are the state after Core. `base-documents` holds Core's
-docs. `overlay` holds the committed overlay. `analysis` caches the base's
-normalized inference traces. `lowering-core`, `lowering-inferred` and
-`lowering-context` cache the module, inference and specialization context that
-cells are lowered against. They are cleared when the overlay changes.
-`source-watermark` is the size of the source table after the base was parsed.
-`projected-inputs` holds the inputs committed by `prepare-input`, which replay
-as declarations only. Cells change the caches and the node allocator, but not
-the committed state.")
+(doc CompilerSession "is the state of a session. It holds one program, whose
+inputs are the base (Core's files, in the order they are loaded) followed by the
+inputs committed to the session, in commit order. `program` is that program and
+`base-program` the program of the base alone. `inputs` holds the committed
+inputs. `files` is the source of the files that the programs load. `core-dir` is
+the directory in which a load looks for a file that `files` does not have.")
 (deftype CompilerSession
-  [base-expansion (Rc ExpandSnapshot)
-   base-resolution ResolveSnapshot
-   base-core CoreModule
-   base-provenance CoreProvenance
-   base-documents (Array SessionDocument)
-   base-inferred InferredModule
-   base-interfaces (Rc (Array CoreInterface))
-   base-implementations (Rc (Array CoreImplementation))
-   overlay (Array SessionOverlay)
-   analysis (Array NormalizedAnalysis)
-   lowering-core (Array CoreModule)
-   lowering-inferred (Array InferredModule)
-   lowering-context (Array SpecializeContext)
-   source-watermark Int
-   projected-inputs (Array String)])
+  [program Program
+   base-program Program
+   base (Array ProgramInput)
+   inputs (Array ProgramInput)
+   files SourceFiles
+   core-dir String])
 
-(doc Session "is a warm compiler for tools: it commits definitions one at a time
-and checks, expands, compiles and lowers cells against them.")
+(doc Session "is a compiler that stays loaded, for tools such as a REPL. Inputs
+are committed to it, and cells are checked, expanded, compiled and lowered
+against the committed inputs. The results are those the batch compiler gives for
+the base followed by the committed inputs, in order.")
 (defmodule Session
   (doc api-version "returns the version of the carp-session API.")
-  (defn api-version [] 1)
-
-  (private session-surface-items)
-  (hidden session-surface-items)
-  (defn session-surface-items [items]
-    (let-do [result (the (Array (Box SurfaceNode)) [])]
-      (for [i 0 (Array.length items)]
-        (let [item (Array.unsafe-nth items i)]
-          (match-ref (SurfaceNode.form (Box.peek item))
-            (SurfaceForm.Comment _) ()
-            _ (Array.push-back! &result (Box.copy item)))))
-      result))
-
-  (private session-symbol-name)
-  (hidden session-symbol-name)
-  (defn session-symbol-name [node]
-    (match-ref (SurfaceNode.form node)
-      (SurfaceForm.Symbol segments) (Maybe.Just (String.join "." segments))
-      _ (Maybe.Nothing)))
-
-  (private qualified-document-name)
-  (hidden qualified-document-name)
-  (defn qualified-document-name [scope name]
-    (if (or (String.= scope "") (String.contains? name \.))
-      (String.copy name)
-      (String.concat &[(String.copy scope) @"." (String.copy name)])))
-
-  (private collect-documents-node!)
-  (hidden collect-documents-node!)
-  (defn collect-documents-node! [node source-id scope result]
-    (match-ref (SurfaceNode.form node)
-      (SurfaceForm.List raw-items)
-        (let [items (session-surface-items raw-items)]
-          (when (Int.> (Array.length &items) 0)
-            (match (session-symbol-name (Box.peek (Array.unsafe-nth &items 0)))
-              (Maybe.Just head)
-                (cond
-                  (and (String.= &head "doc") (Int.= (Array.length &items) 3))
-                    (match (session-symbol-name (Box.peek (Array.unsafe-nth &items
-                                                                            1)))
-                      (Maybe.Just name)
-                        (match-ref (SurfaceNode.form (Box.peek (Array.unsafe-nth &items
-                                                                                 2)))
-                          (SurfaceForm.StringLit documentation)
-                            (Array.push-back! result
-                                              (SessionDocument.init (qualified-document-name scope
-                                                                                             &name)
-                                                                    (String.copy documentation)
-                                                                    (SurfaceSpan.in-source (SurfaceNode.span node)
-                                                                                           source-id)))
-                          _ ())
-                      (Maybe.Nothing) ())
-                  (and (String.= &head "defmodule")
-                       (Int.> (Array.length &items) 1))
-                    (match (session-symbol-name (Box.peek (Array.unsafe-nth &items
-                                                                            1)))
-                      (Maybe.Just module-name)
-                        (let [next-scope (qualified-document-name scope
-                                                                  &module-name)]
-                          (for [i 2 (Array.length &items)]
-                            (collect-documents-node! (Box.peek (Array.unsafe-nth &items
-                                                                                 i))
-                                                     source-id
-                                                     &next-scope
-                                                     result)))
-                      (Maybe.Nothing) ())
-                  (String.= &head "do")
-                    (for [i 1 (Array.length &items)]
-                      (collect-documents-node! (Box.peek (Array.unsafe-nth &items
-                                                                           i))
-                                               source-id
-                                               scope
-                                               result))
-                  ())
-              (Maybe.Nothing) ())))
-      _ ()))
-
-  (private documents-from-module)
-  (hidden documents-from-module)
-  (defn documents-from-module [input module]
-    (let-do [result (the (Array SessionDocument) [])]
-      (for [i 0 (Array.length (SurfaceModule.forms module))]
-        (collect-documents-node!
-          (Box.peek (Array.unsafe-nth (SurfaceModule.forms module) i))
-          (SourceInput.id input)
-          ""
-          &result))
-      result))
-
-  (private documents-from-input)
-  (hidden documents-from-input)
-  (defn documents-from-input [input]
-    (match (Surface.parse-input input)
-      (Result.Success sourced)
-        (documents-from-module (SourcedSurfaceModule.input &sourced)
-                               (SourcedSurfaceModule.module &sourced))
-      (Result.Error _) (the (Array SessionDocument) [])))
-
-  (private expand-diagnostic)
-  (hidden expand-diagnostic)
-  (sig expand-diagnostic (Fn [(Ref CtError) (Ref String)] Diagnostic))
-  (defn expand-diagnostic [error source-id]
-    (Diagnostic.init (String.copy "expand")
-                     (String.copy (CtError.message error))
-                     (Maybe.Just
-                       (SurfaceSpan.in-source (CtError.span error) source-id))))
-
-  (private definition-kind)
-  (hidden definition-kind)
-  (defn definition-kind [core reference]
-    (let-do [result (the SessionDefKind (SessionDefKind.Other @"definition"))]
-      (for [i 0 (Array.length (CoreModule.functions core))]
-        (when (CoreIR.same-ref?
-            (CoreFunction.reference
-              (Array.unsafe-nth (CoreModule.functions core) i))
-            reference)
-          (set! result (SessionDefKind.Function))))
-      (for [i 0 (Array.length (CoreModule.values core))]
-        (when (CoreIR.same-ref?
-            (CoreValue.reference (Array.unsafe-nth (CoreModule.values core) i))
-            reference)
-          (set! result (SessionDefKind.Value))))
-      (for [i 0 (Array.length (CoreModule.builtins core))]
-        (when (CoreIR.same-ref?
-            (CoreBuiltin.reference
-              (Array.unsafe-nth (CoreModule.builtins core) i))
-            reference)
-          (set! result (SessionDefKind.External))))
-      (for [i 0 (Array.length (CoreModule.builtin-sources core))]
-        (let [source (Array.unsafe-nth (CoreModule.builtin-sources core) i)]
-          (when (CoreIR.same-ref? (CoreBuiltinSource.reference source) reference)
-            (match-ref (CoreBuiltinSource.payload source)
-              (CoreBuiltinPayload.Template _ _)
-                (set! result (SessionDefKind.Other (String.copy "template")))
-              (CoreBuiltinPayload.External _)
-                (set! result (SessionDefKind.External))))))
-      (for [i 0 (Array.length (CoreModule.constructors core))]
-        (when (CoreIR.same-ref?
-            (CoreConstructorDeclaration.reference
-              (Array.unsafe-nth (CoreModule.constructors core) i))
-            reference)
-          (set! result (SessionDefKind.Other (String.copy "constructor")))))
-      (for [i 0 (Array.length (CoreModule.interfaces core))]
-        (when (CoreIR.same-ref?
-            (CoreInterface.reference
-              (Array.unsafe-nth (CoreModule.interfaces core) i))
-            reference)
-          (set! result (SessionDefKind.Interface))))
-      result))
-
-  (private definitions-report)
-  (hidden definitions-report)
-  (sig definitions-report
-       (Fn
-         [(Ref SourceInput)
-          (Ref CoreModule)
-          (Ref InferredModule)
-          (Ref CoreProvenance)]
-         (Array SessionDefInfo)))
-  (private rendered-type)
-  (hidden rendered-type)
-  (doc rendered-type "returns the type to show for `reference`: its signature as
-written, if `core` has one, and `scheme` otherwise.")
-  (defn rendered-type [core reference scheme]
-    (let-do [result (Type.render-scheme scheme)
-             signatures (CoreModule.signatures core)]
-      (for [i 0 (Array.length signatures)]
-        (let [candidate (Array.unsafe-nth signatures i)]
-          (when (CoreIR.same-ref? (CoreSignature.reference candidate) reference)
-            (set! result
-                  (Type.render-scheme
-                    &(Infer.declaration-scheme
-                      (Box.peek (CoreSignature.signature candidate))))))))
-      result))
-
-  (defn definitions-report [input core inferred provenance]
-    (let-do [result (the (Array SessionDefInfo) [])
-             definitions (Infer.spanned-definition-schemes inferred provenance)]
-      (for [i 0 (Array.length &definitions)]
-        (let [definition (Array.unsafe-nth &definitions i)
-              reference (SpannedSchemeBinding.reference definition)]
-          (Array.push-back! &result
-                            (SessionDefInfo.init (String.copy (CoreRef.name reference))
-                                                 (definition-kind core reference)
-                                                 (rendered-type core
-                                                                reference
-                                                                (SpannedSchemeBinding.scheme definition))
-                                                 (SourceInput.copy input)
-                                                 (SourceSpan.copy (SpannedSchemeBinding.span definition))))))
-      result))
-
-  (private expressions-report)
-  (hidden expressions-report)
-  (defn expressions-report [inferred provenance]
-    (let-do [result (the (Array SessionTypedEntity) [])
-             nodes (Infer.spanned-node-types inferred provenance)]
-      (for [i 0 (Array.length &nodes)]
-        (let [node (Array.unsafe-nth &nodes i)]
-          (Array.push-back! &result
-                            (SessionTypedEntity.init (String.copy "expression")
-                                                     (Maybe.Nothing)
-                                                     (Type.render (Box.peek (SpannedNodeType.type node)))
-                                                     (SourceSpan.copy (SpannedNodeType.span node))))))
-      result))
-
-  (private forms-report)
-  (hidden forms-report)
-  (defn forms-report [core inferred provenance]
-    (let-do [result (the (Array SessionTypedEntity) [])
-             nodes (Infer.spanned-node-types inferred provenance)
-             roots (CoreModule.expressions core)]
-      (for [i 0 (Array.length roots)]
-        (let [id (CoreIR.expression-id (Box.peek (Array.unsafe-nth roots i)))]
-          (for [j 0 (Array.length &nodes)]
-            (let [node (Array.unsafe-nth &nodes j)]
-              (when (Int.= id @(SpannedNodeType.id node))
-                (Array.push-back! &result
-                                  (SessionTypedEntity.init (String.copy "form")
-                                                           (Maybe.Nothing)
-                                                           (Type.render (Box.peek (SpannedNodeType.type node)))
-                                                           (SourceSpan.copy (SpannedNodeType.span node)))))))))
-      result))
-
-  (private locals-report)
-  (hidden locals-report)
-  (defn locals-report [inferred provenance]
-    (let-do [result (the (Array SessionTypedEntity) [])
-             bindings (Infer.spanned-binding-types inferred provenance)]
-      (for [i 0 (Array.length &bindings)]
-        (let [binding (Array.unsafe-nth &bindings i)]
-          (Array.push-back! &result
-                            (SessionTypedEntity.init (String.copy "local")
-                                                     (Maybe.Just
-                                                       (String.copy
-                                                         (CoreRef.name (SpannedBindingType.reference binding))))
-                                                     (Type.render
-                                                       (Box.peek (SpannedBindingType.type binding)))
-                                                     (SourceSpan.copy (SpannedBindingType.span binding))))))
-      result))
-
-  (private report)
-  (hidden report)
-  (defn report [input core inferred provenance]
-    (let-do [definitions (definitions-report input core inferred provenance)
-             forms (forms-report core inferred provenance)
-             root-types (the (Array (Box MonoType)) [])
-             solver (Type.solver-from-substitution (InferredModule.substitution inferred))]
-      (for [i 0 (Array.length &definitions)]
-        (let [definition (Array.unsafe-nth &definitions i)]
-          (Array.push-back! &forms
-                            (SessionTypedEntity.init (String.copy "definition")
-                                                     (Maybe.Just
-                                                       (String.copy (SessionDefInfo.name definition)))
-                                                     (String.copy (SessionDefInfo.scheme definition))
-                                                     (SourceSpan.copy (SessionDefInfo.span definition))))))
-      (for [i 0 (Array.length (InferredModule.expression-types inferred))]
-        (Array.push-back! &root-types
-                          (Box.init
-                            (Type.solver-apply &solver
-                                               (Box.peek
-                                                 (Array.unsafe-nth
-                                                   (InferredModule.expression-types inferred)
-                                                   i))))))
-      (CellReport.init forms
-                       definitions
-                       (locals-report inferred provenance)
-                       (expressions-report inferred provenance)
-                       root-types)))
+  (defn api-version [] 2)
 
   (private session-diagnostic)
   (hidden session-diagnostic)
-  (sig session-diagnostic (Fn [String (Maybe SourceSpan)] Diagnostic))
   (defn session-diagnostic [message span]
     (Diagnostic.init (String.copy "session") message span))
 
-  (private macro-definition-info)
-  (hidden macro-definition-info)
-  (sig macro-definition-info
-       (Fn
-         [(Ref SessionOverlay) (Ref SourceInput) (Ref PreparedExpansion)]
-         (Array SessionDefInfo)))
-  (defn macro-definition-info [overlay input prepared]
-    (let-do [before (ExpandSnapshot.macros
-               (Rc.value-ref (SessionOverlay.expansion overlay)))
-             after (ExpandSnapshot.macros (PreparedExpansion.snapshot prepared))
-             result (the (Array SessionDefInfo) [])]
-      (for [i (Array.length before) (Array.length after)]
-        (let [macro (Array.unsafe-nth after i)]
-          (Array.push-back! &result
-                            (SessionDefInfo.init (String.copy (ExpandMacro.name macro))
-                                                 (SessionDefKind.Other (String.copy "macro"))
-                                                 (String.copy "macro")
-                                                 (SourceInput.copy input)
-                                                 (SourceSpan.init (String.copy (SourceInput.id input))
-                                                                  0
-                                                                  (String.length (SourceInput.source input)))))))
+  (private roots)
+  (hidden roots)
+  (defn roots [base inputs]
+    (let-do [result (Array.copy base)]
+      (for [i 0 (Array.length inputs)]
+        (Array.push-back! &result @(Array.unsafe-nth inputs i)))
       result))
 
-  (private has-interface?)
-  (hidden has-interface?)
-  (defn has-interface? [interfaces candidate]
-    (let-do [found false]
-      (for [i 0 (Array.length interfaces)]
-        (when (CoreIR.same-ref?
-            (CoreInterface.reference (Array.unsafe-nth interfaces i))
-            (CoreInterface.reference candidate))
-          (set! found true)))
+  (private derived)
+  (hidden derived)
+  (doc derived "returns the next version of `program`, whose inputs are those of
+`base` followed by `inputs`, and the changes between the two versions. Loaded
+files are read from `files`, and Core's files from `core-dir`.")
+  (defn derived [program base inputs files core-dir]
+    (let [dir @core-dir
+          held @files]
+      (Program.with-inputs program
+                           &(roots base inputs)
+                           &(the (Array ProgramInput) [])
+                           &(fn [requester target]
+                             (load-target &held &dir requester target)))))
+
+  (private diagnostic-key)
+  (hidden diagnostic-key)
+  (defn diagnostic-key [diagnostic]
+    (fmt "%s|%s|%s"
+         (Diagnostic.phase diagnostic)
+         (Diagnostic.message diagnostic)
+         &(match-ref (Diagnostic.span diagnostic)
+           (Maybe.Just span)
+             (fmt "%s:%d-%d"
+                  (SourceSpan.source-id span)
+                  @(SourceSpan.start span)
+                  @(SourceSpan.end span))
+           (Maybe.Nothing) @"")))
+
+  (private added-diagnostic)
+  (hidden added-diagnostic)
+  (doc added-diagnostic "returns the first diagnostic that occurs more often in
+`after` than in `before`, if there is one.")
+  (defn added-diagnostic [before after]
+    (let-do [counts (the (Map String Int) (Map.create))
+             old (Program.all-diagnostics before)
+             new (Program.all-diagnostics after)
+             found (the (Maybe Diagnostic) (Maybe.Nothing))]
+      (for [i 0 (Array.length &old)]
+        (let [key (diagnostic-key (Array.unsafe-nth &old i))]
+          (Map.put! &counts
+                    &key
+                    &(Int.inc (Map.get-with-default &counts &key &0)))))
+      (for [i 0 (Array.length &new)]
+        (let [diagnostic (Array.unsafe-nth &new i)
+              key (diagnostic-key diagnostic)
+              left (Map.get-with-default &counts &key &0)]
+          (if (Int.> left 0)
+            (Map.put! &counts &key &(Int.dec left))
+            (when (Maybe.nothing? &found) (set! found (Maybe.Just @diagnostic))))))
       found))
 
-  (private has-implementation?)
-  (hidden has-implementation?)
-  (defn has-implementation? [implementations candidate]
-    (let-do [found false]
-      (for [i 0 (Array.length implementations)]
-        (let [existing (Array.unsafe-nth implementations i)]
-          (when (and
-              (CoreIR.same-ref? (CoreImplementation.interface existing)
-                                (CoreImplementation.interface candidate))
-              (CoreIR.same-ref?
-                (CoreImplementation.implementation existing)
-                (CoreImplementation.implementation candidate)))
-            (set! found true))))
-      found))
+  (private candidate)
+  (hidden candidate)
+  (doc candidate "returns the program that `session` would have with `inputs` as
+its committed inputs, and the changes from its current program. If that program
+has a diagnostic the current one lacks, the first such diagnostic is returned as
+the error. The session is not modified.")
+  (defn candidate [session inputs]
+    (let [result (derived (CompilerSession.program session)
+                          (CompilerSession.base session)
+                          inputs
+                          (CompilerSession.files session)
+                          (CompilerSession.core-dir session))]
+      (match (added-diagnostic (CompilerSession.program session)
+                               (Pair.b &result))
+        (Maybe.Just diagnostic) (Result.Error diagnostic)
+        (Maybe.Nothing) (Result.Success result))))
 
-  (private merged-interfaces)
-  (hidden merged-interfaces)
-  (defn merged-interfaces [overlay core]
-    (let-do [current (Rc.value-ref (SessionOverlay.interfaces overlay))
-             additions (the (Array CoreInterface) [])]
-      (for [i 0 (Array.length (CoreModule.interfaces core))]
-        (let [candidate (Array.unsafe-nth (CoreModule.interfaces core) i)]
-          (unless (or (has-interface? current candidate)
-                      (has-interface? &additions candidate))
-            (Array.push-back! &additions (CoreInterface.copy candidate)))))
-      (if (Int.= 0 (Array.length &additions))
-        (Rc.copy (SessionOverlay.interfaces overlay))
-        (let-do [result (Array.copy current)]
-          (for [i 0 (Array.length &additions)]
-            (Array.push-back! &result
-                              (CoreInterface.copy (Array.unsafe-nth &additions i))))
-          (Rc.new result)))))
+  (private adopt!)
+  (hidden adopt!)
+  (doc adopt! "sets the committed inputs of `session` to `inputs` and its
+program to `program`. `program` must be the program of those inputs.")
+  (defn adopt! [session inputs program]
+    (do
+      (CompilerSession.set-program! session program)
+      (CompilerSession.set-inputs! session inputs)))
 
-  (private merged-implementations)
-  (hidden merged-implementations)
-  (defn merged-implementations [overlay core]
-    (let-do [current (Rc.value-ref (SessionOverlay.implementations overlay))
-             additions (the (Array CoreImplementation) [])]
-      (for [i 0 (Array.length (CoreModule.implementations core))]
-        (let [candidate (Array.unsafe-nth (CoreModule.implementations core) i)]
-          (unless (or (has-implementation? current candidate)
-                      (has-implementation? &additions candidate))
-            (Array.push-back! &additions (CoreImplementation.copy candidate)))))
-      (if (Int.= 0 (Array.length &additions))
-        (Rc.copy (SessionOverlay.implementations overlay))
-        (let-do [result (Array.copy current)]
-          (for [i 0 (Array.length &additions)]
-            (Array.push-back! &result
-                              (CoreImplementation.copy (Array.unsafe-nth &additions
-                                                                         i))))
-          (Rc.new result)))))
+  (private commit!)
+  (hidden commit!)
+  (doc commit! "sets the committed inputs of `session` to `inputs` and returns
+the changes to its program. If the new program has a diagnostic the current one
+lacks, the session is left unchanged and the first such diagnostic is returned
+as the error.")
+  (defn commit! [session inputs]
+    (match (candidate session inputs)
+      (Result.Error diagnostic) (Result.Error diagnostic)
+      (Result.Success result)
+        (do
+          (adopt! session @inputs @(Pair.b &result))
+          (Result.Success @(Pair.a &result)))))
 
-  (private new-implementations)
-  (hidden new-implementations)
-  (defn new-implementations [overlay core]
-    (let-do [result (the (Array CoreImplementation) [])]
-      (for [i 0 (Array.length (CoreModule.implementations core))]
-        (let [candidate (Array.unsafe-nth (CoreModule.implementations core) i)]
-          (unless (has-implementation?
-              (Rc.value-ref (SessionOverlay.implementations overlay))
-              candidate)
-            (Array.push-back! &result (CoreImplementation.copy candidate)))))
-      result))
-
-  (private finish-overlay)
-  (hidden finish-overlay)
-  (sig finish-overlay
-       (Fn
-         [(Ref SessionOverlay)
-          (Ref SourceInput)
-          (Ref PreparedExpansion)
-          (Ref CoreProvenance)
-          (Ref ProvenancedCoreModule)
-          (Ref CoreModule)
-          (Ref InferredModule)
-          (Ref CoreModule)]
-         (Result SessionOverlay Diagnostic)))
-  (defn- committed-schemes [core inferred provenance]
-    (let-do [all (Infer.spanned-definition-schemes inferred provenance)
-             result (the (Array SpannedSchemeBinding) [])]
-      (for [i 0 (Array.length &all)]
-        (let-do [scheme (Array.unsafe-nth &all i)
-                 reference (SpannedSchemeBinding.reference scheme)
-                 keep (match (definition-kind core reference)
-                   (SessionDefKind.Function) true
-                   (SessionDefKind.Value) true
-                   (SessionDefKind.Interface) true
-                   _ false)
-                 sources (CoreModule.builtin-sources core)]
-          (for [j 0 (Array.length sources)]
-            (when (CoreIR.same-ref? reference
-                                    (CoreBuiltinSource.reference (Array.unsafe-nth sources
-                                                                                   j)))
-              (set! keep true)))
-          (when keep (Array.push-back! &result @scheme))))
-      result))
-
-  (defn- extra-definition-info [overlay input prepared core]
-    (let-do [result (the (Array (Pair SessionDefInfo (Array String))) [])
-             types (CoreModule.type-declarations core)
-             names (the (Array String) [])
-             constructors (CoreModule.constructors core)
-             macros (macro-definition-info overlay input prepared)
-             implementations (new-implementations overlay core)
-             builtins (CoreModule.builtins core)
-             sources (CoreModule.builtin-sources core)
-             span (SourceSpan.init @(SourceInput.id input)
-                                   0
-                                   (String.length (SourceInput.source input)))]
-      (for [i 0 (Array.length types)]
-        (Array.push-back! &names
-                          @(CoreTypeDeclaration.name (Array.unsafe-nth types i))))
-      (for [i 0 (Array.length constructors)]
-        (match-ref (Box.peek
-            (CoreConstructorDeclaration.result (Array.unsafe-nth constructors i)))
-          (CoreType.Named name _)
-            (unless (Array.contains? &names name)
-              (Array.push-back! &names @name))
-          _ ()))
-      (for [i 0 (Array.length &names)]
-        (Array.push-back! &result
-                          (Pair.init
-                            (SessionDefInfo.init @(Array.unsafe-nth &names i)
-                                                 (SessionDefKind.Other @"type")
-                                                 @"type"
-                                                 @input
-                                                 @&span)
-                            [])))
-      (for [i 0 (Array.length &macros)]
-        (Array.push-back! &result (Pair.init @(Array.unsafe-nth &macros i) [])))
-      (for [i 0 (Array.length &implementations)]
-        (let-do [entry (Array.unsafe-nth &implementations i)
-                 generated false
-                 interface @(CoreRef.name (CoreImplementation.interface entry))
-                 implementation @(CoreRef.name
-                   (CoreImplementation.implementation entry))]
-          (for [j 0 (Array.length builtins)]
-            (when (CoreIR.same-ref?
-                (CoreImplementation.implementation entry)
-                (CoreBuiltin.reference (Array.unsafe-nth builtins j)))
-              (set! generated true)))
-          (for [j 0 (Array.length sources)]
-            (when (CoreIR.same-ref?
-                (CoreImplementation.implementation entry)
-                (CoreBuiltinSource.reference (Array.unsafe-nth sources j)))
-              (set! generated false)))
-          (unless generated
-            (Array.push-back! &result
-                              (Pair.init
-                                (SessionDefInfo.init
-                                  (fmt "%s -> %s" &interface &implementation)
-                                  (SessionDefKind.Other @"implementation")
-                                  (fmt "%s -> %s" &interface &implementation)
-                                  @input
-                                  @&span)
-                                [interface implementation])))))
-      result))
-
-  (defn- context-delta [overlay provenance core]
-    (let-do [delta @core
-             definitions (definition-references provenance)
-             globals (ResolveSnapshot.globals (SessionOverlay.resolution overlay))
-             builtins (the (Array CoreBuiltin) [])
-             sources (the (Array CoreBuiltinSource) [])
-             interfaces (the (Array CoreInterface) [])
-             implementations (new-implementations overlay core)]
-      ; The resolver carries inherited declarations for inference. They already
-      ; belong to the warm base or prior overlay and are not this input's delta.
-      (let [entries (CoreModule.builtins core)]
-        (for [i 0 (Array.length entries)]
-          (let-do [entry (Array.unsafe-nth entries i)
-                   reference (CoreBuiltin.reference entry)]
-            (when (or (reference-in? &definitions reference)
-                      (not (reference-in? globals reference)))
-              (Array.push-back! &builtins @entry)))))
-      (let [entries (CoreModule.builtin-sources core)]
-        (for [i 0 (Array.length entries)]
-          (let-do [entry (Array.unsafe-nth entries i)
-                   reference (CoreBuiltinSource.reference entry)]
-            (when (or (reference-in? &definitions reference)
-                      (not (reference-in? globals reference)))
-              (Array.push-back! &sources @entry)))))
-      (let [entries (CoreModule.interfaces core)]
-        (for [i 0 (Array.length entries)]
-          (let [entry (Array.unsafe-nth entries i)]
-            (when (or
-                (reference-in? &definitions (CoreInterface.reference entry))
-                (not
-                  (has-interface?
-                    (Rc.value-ref (SessionOverlay.interfaces overlay))
-                    entry)))
-              (Array.push-back! &interfaces @entry)))))
-      (CoreModule.set-builtins! &delta builtins)
-      (CoreModule.set-builtin-sources! &delta sources)
-      (CoreModule.set-interfaces! &delta interfaces)
-      (CoreModule.set-implementations! &delta implementations)
-      delta))
-
-  (defn finish-overlay [overlay
-                        input
-                        prepared
-                        source-provenance
-                        resolved
-                        core
-                        inferred
-                        source-core]
-    (let-do [found (the (Array SessionDefInfo) [])
-             extra (extra-definition-info overlay input prepared source-core)
-             schemes (committed-schemes core inferred source-provenance)]
-      (for [i 0 (Array.length &schemes)]
-        (let [scheme (Array.unsafe-nth &schemes i)
-              reference (SpannedSchemeBinding.reference (Array.unsafe-nth &schemes
-                                                                          i))]
-          (Array.push-back! &found
-                            (SessionDefInfo.init @(CoreRef.name reference)
-                                                 (definition-kind core reference)
-                                                 (rendered-type core
-                                                                reference
-                                                                (SpannedSchemeBinding.scheme scheme))
-                                                 @input
-                                                 @(SpannedSchemeBinding.span scheme)))))
-      (if (or (not (Array.empty? &found))
-              (or (not (Array.empty? &extra))
-                  (Array.empty? (CoreModule.expressions core))))
-        (let-do [inputs @(SessionOverlay.inputs overlay)
-                 definitions @(SessionOverlay.definitions overlay)
-                 dependencies @(SessionOverlay.dependencies overlay)
-                 stored-references @(SessionOverlay.references overlay)
-                 count (Array.length &found)]
-          (Array.push-back! &inputs @input)
-          (Array.push-back! &stored-references
-                            (if (and (Int.= count 1) (Array.empty? &extra))
-                              (Maybe.Just
-                                @(SpannedSchemeBinding.reference (Array.unsafe-nth &schemes
-                                                                                   0)))
-                              (Maybe.Nothing)))
-          (for [d 0 count]
-            (let-do [reference (SpannedSchemeBinding.reference (Array.unsafe-nth &schemes
-                                                                                 d))
-                     references (CoreIR.global-dependencies core reference)
-                     names (the (Array String) [])]
-              (for [i 0 (Array.length &references)]
-                (Array.push-back! &names
-                                  @(CoreRef.name (Array.unsafe-nth &references i))))
-              (Array.push-back! &definitions @(Array.unsafe-nth &found d))
-              (Array.push-back! &dependencies names)))
-          (for [i 0 (Array.length &extra)]
-            (let-do [entry (Array.unsafe-nth &extra i)]
-              (Array.push-back! &definitions @(Pair.a entry))
-              (Array.push-back! &dependencies @(Pair.b entry))))
-          (Result.Success
-            (SessionOverlay.init
-              (Rc.new @(PreparedExpansion.snapshot prepared))
-              (Resolve.snapshot-with-module (SessionOverlay.resolution overlay)
-                                            core)
-              (InferenceAnalysis.append-inferred (SessionOverlay.inferred overlay)
-                                                 inferred)
-              (CoreIR.append-modules (SessionOverlay.core overlay)
-                                     &(context-delta overlay
-                                                     (ProvenancedCoreModule.provenance resolved)
-                                                     core))
-              (CoreProvenance.append (SessionOverlay.provenance overlay)
-                                     (ProvenancedCoreModule.provenance resolved))
-              @(SessionOverlay.node-allocator overlay)
-              (merged-interfaces overlay core)
-              (merged-implementations overlay core)
-              stored-references
-              inputs
-              definitions
-              dependencies)))
-        (Result.Error
-          (session-diagnostic @"upsert expects exactly one definition"
-                              (Maybe.Nothing))))))
-
-  (private infer-overlay)
-  (hidden infer-overlay)
-  (sig infer-overlay
-       (Fn
-         [(Ref SessionOverlay)
-          (Ref SourceInput)
-          (Ref PreparedExpansion)
-          (Ref ProvenancedCoreModule)]
-         (Result SessionOverlay Diagnostic)))
-  (defn infer-overlay [overlay input prepared resolved]
-    (let [origin (the (Maybe SourceSpan)
-                      (Maybe.Just
-                        (SourceSpan.init (String.copy (SourceInput.id input))
-                                         0
-                                         (String.length (SourceInput.source input)))))]
-      (match (CarpCompiler.derive-module-for-inference-provenanced resolved
-                                                                   (SessionOverlay.node-allocator overlay)
-                                                                   &origin
-                                                                   (ResolveSnapshot.recursive-types (SessionOverlay.resolution overlay)))
-        (Result.Success derived)
-          (match (Infer.module-against-diagnosed (ProvenancedCoreModule.core &derived)
-                                                 (ProvenancedCoreModule.provenance &derived)
-                                                 (SessionOverlay.inferred overlay))
-            (Result.Success inferred)
-              (finish-overlay overlay
-                              input
-                              prepared
-                              (ProvenancedCoreModule.provenance resolved)
-                              &derived
-                              (ProvenancedCoreModule.core &derived)
-                              &inferred
-                              (ProvenancedCoreModule.core resolved))
-            (Result.Error diagnostic) (Result.Error diagnostic))
-        (Result.Error error)
-          (Result.Error
-            (Diagnostic.init
-              (String.copy (CompileError.phase &error))
-              (String.copy (CompileError.message &error))
-              (match-ref &origin
-                (Maybe.Just span) (Maybe.Just (SourceSpan.copy span))
-                (Maybe.Nothing) (Maybe.Nothing)))))))
-
-  (private resolve-overlay)
-  (hidden resolve-overlay)
-  (sig resolve-overlay
-       (Fn
-         [(Ref SessionOverlay)
-          (Ref SourceInput)
-          (Ref PreparedExpansion)
-          (Maybe CoreRef)]
-         (Result SessionOverlay Diagnostic)))
-  (defn resolve-overlay [overlay input prepared reuse]
-    (let [sourced (SourcedSurfaceModule.init (SourceInput.copy input)
-                                             (SurfaceModule.copy (PreparedExpansion.module prepared)))]
-      (match (match-ref &reuse
-          (Maybe.Just reference)
-            (let [references [(CoreRef.copy reference)]]
-              (Resolve.module-with-provenance-against-reusing &sourced
-                                                              (SessionOverlay.node-allocator overlay)
-                                                              (SessionOverlay.resolution overlay)
-                                                              &references))
-          (Maybe.Nothing)
-            (Resolve.module-with-provenance-against &sourced
-                                                    (SessionOverlay.node-allocator overlay)
-                                                    (SessionOverlay.resolution overlay)))
-        (Result.Success resolved)
-          (infer-overlay overlay input prepared &resolved)
-        (Result.Error error)
-          (Result.Error (Resolve.diagnostic &error (SourceInput.id input))))))
-
-  (private expand-overlay)
-  (hidden expand-overlay)
-  (sig expand-overlay
-       (Fn
-         [(Ref SessionOverlay)
-          (Ref SourceInput)
-          (Ref SourcedSurfaceModule)
-          (Maybe CoreRef)
-          Bool
-          (Ref SessionInputReplay)]
-         (Result SessionOverlay Diagnostic)))
-  (defn expand-overlay [overlay input parsed reuse projected replay]
-    (match (if projected
-        (MacroExpand.prepare-submission-against (SourcedSurfaceModule.module parsed)
-                                                (Rc.value-ref (SessionOverlay.expansion overlay)))
-        (MacroExpand.prepare-module-against (SourcedSurfaceModule.module parsed)
-                                            (Rc.value-ref (SessionOverlay.expansion overlay))))
-      (Result.Success prepared)
-        (let-do [parts (SessionSyntax.separate (PreparedExpansion.module &prepared))
-                 macro-infos (macro-definition-info overlay input &prepared)
-                 declarations (or
-                   (not (Array.empty? (SurfaceModule.forms (Pair.a &parts))))
-                   (or (not (Array.empty? &macro-infos))
-                       (Array.empty? (SurfaceModule.forms (Pair.b &parts)))))]
-          (when-do projected
-            (when-do (String.= (SourceInput.id input)
-                               (SessionInputReplay.target replay))
-              (SessionInputReplay.set-runtime! replay [@(Pair.b &parts)])
-              (SessionInputReplay.set-declarations! replay declarations))
-            (PreparedExpansion.set-module! &prepared @(Pair.a &parts)))
-          (if (and projected (not declarations))
-            (Result.Success @overlay)
-            (resolve-overlay overlay input &prepared reuse)))
-      (Result.Error error)
-        (Result.Error (expand-diagnostic &error (SourceInput.id input)))))
-
-  (private extend-overlay)
-  (hidden extend-overlay)
-  (sig extend-overlay
-       (Fn
-         [(Ref SessionOverlay)
-          (Ref SourceInput)
-          (Maybe CoreRef)
-          Bool
-          (Ref SessionInputReplay)]
-         (Result SessionOverlay Diagnostic)))
-  (defn extend-overlay [overlay input reuse projected replay]
-    (match (Surface.parse-input-diagnosed input)
-      (Result.Success parsed)
-        (expand-overlay overlay input &parsed reuse projected replay)
-      (Result.Error diagnostic) (Result.Error diagnostic)))
-
-  (private rebuild-overlay-at)
-  (hidden rebuild-overlay-at)
-  (sig rebuild-overlay-at
-       (Fn
-         [(Ref CompilerSession)
-          (Ref (Array SourceInput))
-          (Ref (Array (Maybe CoreRef)))
-          Int
-          (Ref SessionOverlay)
-          (Ref SessionInputReplay)]
-         (Result SessionOverlay Diagnostic)))
-  (defn rebuild-overlay-at [session inputs reuse index overlay replay]
-    (if (Int.= index (Array.length inputs))
-      (Result.Success (SessionOverlay.copy overlay))
-      (match (extend-overlay overlay
-                             (Array.unsafe-nth inputs index)
-                             @(Array.unsafe-nth reuse index)
-                             (Array.contains?
-                               (CompilerSession.projected-inputs session)
-                               (SourceInput.id (Array.unsafe-nth inputs index)))
-                             replay)
-        (Result.Success next)
-          (rebuild-overlay-at session inputs reuse (Int.inc index) &next replay)
+  (private with-input)
+  (hidden with-input)
+  (doc with-input "returns the program of `session` with `input` added after its
+committed inputs, without committing it. If the input adds a diagnostic, the
+first one is returned as the error.")
+  (defn with-input [session input]
+    (let-do [inputs (Array.copy (CompilerSession.inputs session))]
+      (Array.push-back! &inputs input)
+      (match (candidate session &inputs)
+        (Result.Success result) (Result.Success @(Pair.b &result))
         (Result.Error diagnostic) (Result.Error diagnostic))))
 
-  (private rebuild-overlay)
-  (hidden rebuild-overlay)
-  (sig rebuild-overlay
-       (Fn
-         [(Ref CompilerSession)
-          (Ref (Array SourceInput))
-          (Ref (Array (Maybe CoreRef)))
-          Int]
-         (Result SessionOverlay Diagnostic)))
-  (defn- rebuild-overlay-preparing [session inputs reuse next-id replay]
-    (let [initial (SessionOverlay.init
-            (Rc.copy (CompilerSession.base-expansion session))
-            (ResolveSnapshot.copy (CompilerSession.base-resolution session))
-            (Infer.compact-environment (CompilerSession.base-inferred session))
-            (CoreIR.empty-module)
-            (CoreProvenance.init [] [] [])
-            (IdAllocator.init [next-id])
-            (Rc.copy (CompilerSession.base-interfaces session))
-            (Rc.copy (CompilerSession.base-implementations session))
-            []
-            []
-            []
-            [])]
-      (rebuild-overlay-at session inputs reuse 0 &initial replay)))
+  (private with-cell)
+  (hidden with-cell)
+  (doc with-cell
+    "returns the program of `session` with `input` added after its committed
+inputs, as a cell if `cell` is true, without committing it (see `with-input`).")
+  (defn with-cell [session input cell]
+    (with-input session
+                (ProgramInput.from-text @(SourceInput.id input)
+                                        @(SourceInput.source input)
+                                        cell)))
 
-  (defn rebuild-overlay [session inputs reuse next-id]
-    (rebuild-overlay-preparing session
-                               inputs
-                               reuse
-                               next-id
-                               &(SessionInputReplay.init @"" [] false)))
+  (private expanded-name)
+  (hidden expanded-name)
+  (doc expanded-name "returns the input name used for the expanded cell of the
+input `id`. It differs from `id` so that the cell does not replace a committed
+input with that id, which holds the declarations of a prepared input.")
+  (defn expanded-name [id] (fmt "%s:expanded" id))
 
-  (private definition-index)
-  (hidden definition-index)
-  (defn definition-index [definitions name]
-    (let-do [result -1]
-      (for [i 0 (Array.length definitions)]
-        (when (String.=
-            (SessionDefInfo.name (Array.unsafe-nth definitions i))
-            name)
-          (set! result i)))
-      result))
+  (private expanded-input)
+  (hidden expanded-input)
+  (doc expanded-input "returns a cell input for `sourced`, syntax that has
+already been expanded. Its spans still refer to the input it was read from.")
+  (defn expanded-input [sourced]
+    (ProgramInput.init
+      (expanded-name (SourceInput.id (SourcedSurfaceModule.input sourced)))
+      @""
+      (InputUse.Cell)
+      (Maybe.Just @(SourcedSurfaceModule.module sourced))))
 
-  (private string-in?)
-  (hidden string-in?)
-  (sig string-in? (Fn [(Ref (Array String)) (Ref String)] Bool))
-  (defn string-in? [items value]
-    (let-do [found false]
-      (for [i 0 (Array.length items)]
-        (when (String.= (Array.unsafe-nth items i) value) (set! found true)))
-      found))
-
-  (private depends-on-any?)
-  (hidden depends-on-any?)
-  (sig depends-on-any? (Fn [(Ref (Array String)) (Ref (Array String))] Bool))
-  (defn depends-on-any? [dependencies affected]
-    (let-do [found false]
-      (for [i 0 (Array.length dependencies)]
-        (when (string-in? affected (Array.unsafe-nth dependencies i))
-          (set! found true)))
-      found))
-
-  (private invalidated-by)
-  (hidden invalidated-by)
-  (sig invalidated-by (Fn [(Ref SessionOverlay) Int] (Array String)))
-  (defn invalidated-by [overlay index]
-    (let-do [definitions (SessionOverlay.definitions overlay)
-             dependencies (SessionOverlay.dependencies overlay)
-             target (SessionDefInfo.name (Array.unsafe-nth definitions index))
-             affected [(String.copy target)]
-             result (the (Array String) [])
-             semantic-boundary? (match-ref (SessionDefInfo.kind (Array.unsafe-nth definitions
-                                                                                  index))
-               (SessionDefKind.Interface) true
-               (SessionDefKind.Other label)
-                 (or (String.= label "macro")
-                     (or (String.= label "type")
-                         (String.= label "implementation")))
-               _ false)
-             changed true]
-      (if semantic-boundary?
-        (for [i (Int.inc index) (Array.length definitions)]
-          (Array.push-back! &result
-                            (String.copy
-                              (SessionDefInfo.name (Array.unsafe-nth definitions
-                                                                     i)))))
-        (while-do changed
-          (set! changed false)
-          (for [i 0 (Array.length definitions)]
-            (let [name (SessionDefInfo.name (Array.unsafe-nth definitions i))]
-              (when-do (and (Int./= i index)
-                            (and (not (string-in? &affected name))
-                                 (depends-on-any? (Array.unsafe-nth dependencies
-                                                                    i)
-                                                  &affected)))
-                (Array.push-back! &affected (String.copy name))
-                (Array.push-back! &result (String.copy name))
-                (set! changed true))))))
-      result))
-
-  (private input-index-of)
-  (hidden input-index-of)
-  (sig input-index-of (Fn [(Ref SessionOverlay) (Ref String)] Int))
-  (defn input-index-of [overlay id]
-    (let-do [result -1
-             inputs (SessionOverlay.inputs overlay)]
-      (for [i 0 (Array.length inputs)]
-        (when (String.= (SourceInput.id (Array.unsafe-nth inputs i)) id)
-          (set! result i)))
-      result))
-
-  (private input-definition-count)
-  (hidden input-definition-count)
-  (sig input-definition-count (Fn [(Ref SessionOverlay) (Ref String)] Int))
-  (defn input-definition-count [overlay id]
-    (let-do [result 0
-             definitions (SessionOverlay.definitions overlay)]
-      (for [i 0 (Array.length definitions)]
-        (when (String.=
-            (SourceInput.id
-              (SessionDefInfo.source (Array.unsafe-nth definitions i)))
-            id)
-          (set! result (Int.inc result))))
-      result))
-
-  (private base-defines?)
-  (hidden base-defines?)
-  (sig base-defines? (Fn [(Ref CompilerSession) (Ref String)] Bool))
-  (defn base-defines? [session name]
-    (let-do [result false
-             globals (ResolveSnapshot.globals
-               (CompilerSession.base-resolution session))]
-      (for [i 0 (Array.length globals)]
-        (when (String.= (CoreRef.name (Array.unsafe-nth globals i)) name)
-          (set! result true)))
-      result))
-
-  (private dependents-of-name)
-  (hidden dependents-of-name)
-  (doc dependents-of-name "returns the committed definitions that depend on
-`name`, directly or not. `name` need not be committed: a base binding about to
-be shadowed has dependents too.")
-  (sig dependents-of-name
-       (Fn [(Ref SessionOverlay) (Ref String)] (Array String)))
-  (defn dependents-of-name [overlay name]
-    (let-do [definitions (SessionOverlay.definitions overlay)
-             dependencies (SessionOverlay.dependencies overlay)
-             affected [(String.copy name)]
-             result (the (Array String) [])
-             changed true]
-      (while-do changed
-        (set! changed false)
-        (for [i 0 (Array.length definitions)]
-          (let [candidate (SessionDefInfo.name (Array.unsafe-nth definitions i))]
-            (when-do (and (not (string-in? &affected candidate))
-                          (depends-on-any? (Array.unsafe-nth dependencies i)
-                                           &affected))
-              (Array.push-back! &affected (String.copy candidate))
-              (Array.push-back! &result (String.copy candidate))
-              (set! changed true)))))
-      result))
-
-  (private owns-dependent?)
-  (hidden owns-dependent?)
-  (sig owns-dependent?
-       (Fn [(Ref SessionOverlay) (Ref String) (Ref (Array String))] Bool))
-  (defn owns-dependent? [overlay input-id dependents]
-    (let-do [result false
-             definitions (SessionOverlay.definitions overlay)]
-      (for [i 0 (Array.length definitions)]
-        (let [definition (Array.unsafe-nth definitions i)]
-          (when (and
-              (String.=
-                (SourceInput.id (SessionDefInfo.source definition))
-                input-id)
-              (string-in? dependents (SessionDefInfo.name definition)))
-            (set! result true))))
-      result))
-
-  (private reordered-for-shadow)
-  (hidden reordered-for-shadow)
-  (doc reordered-for-shadow "returns `inputs` and `references` with each input
-that owns one of `dependents` moved to right after the input `anchor-id`,
-keeping their order.")
-  (sig reordered-for-shadow
-       (Fn
-         [(Ref (Array SourceInput))
-          (Ref (Array (Maybe CoreRef)))
-          (Ref String)
-          (Ref (Array String))
-          (Ref SessionOverlay)]
-         (Pair (Array SourceInput) (Array (Maybe CoreRef)))))
-  (defn reordered-for-shadow [inputs references anchor-id dependents overlay]
-    (let-do [out-inputs (the (Array SourceInput) [])
-             out-references (the (Array (Maybe CoreRef)) [])
-             held-inputs (the (Array SourceInput) [])
-             held-references (the (Array (Maybe CoreRef)) [])
-             seen-anchor false]
-      (for [i 0 (Array.length inputs)]
-        (let [entry (Array.unsafe-nth inputs i)
-              reference (Array.unsafe-nth references i)]
-          (cond
-            (String.= (SourceInput.id entry) anchor-id)
-              (do
-                (Array.push-back! &out-inputs (SourceInput.copy entry))
-                (Array.push-back! &out-references @reference)
-                (for [h 0 (Array.length &held-inputs)]
-                  (do
-                    (Array.push-back! &out-inputs
-                                      (SourceInput.copy (Array.unsafe-nth &held-inputs
-                                                                          h)))
-                    (Array.push-back! &out-references
-                                      @(Array.unsafe-nth &held-references h))))
-                (set! seen-anchor true))
-            (and (not seen-anchor)
-                 (owns-dependent? overlay (SourceInput.id entry) dependents))
-              (do
-                (Array.push-back! &held-inputs (SourceInput.copy entry))
-                ;; a moved dependent is being re-bound to the shadowing
-                ;; definition; retaining its old global identity while its
-                ;; meaning changes misresolves its body during the reused
-                ;; replay, and everything depending on it is in the moved set
-                ;; and re-resolves by name anyway
-                (Array.push-back! &held-references
-                                  (the (Maybe CoreRef) (Maybe.Nothing))))
-            (do
-              (Array.push-back! &out-inputs (SourceInput.copy entry))
-              (Array.push-back! &out-references @reference)))))
-      (Pair.init out-inputs out-references)))
+  (doc create-from-base "creates a session whose base is the inputs `base`,
+expanded with `config`. Loaded files are read from `files`, and Core's files
+from `core-dir`.")
+  (defn create-from-base [base config files core-dir]
+    (let-do [dir @core-dir
+             held @files
+             program (Program.derive base
+                                     &(fn [requester target]
+                                       (load-target &held &dir requester target))
+                                     config)
+             found (Program.all-diagnostics &program)]
+      (if (Array.empty? &found)
+        (Result.Success
+          (CompilerSession.init @&program program @base [] @files @core-dir))
+        (Result.Error @(Array.unsafe-nth &found 0)))))
 
   (doc create-from-module "creates a session from the loaded base module `base`,
-expanded with `config`. It expands, resolves, derives and infers the base once.")
+expanded with `config`.")
   (defn create-from-module [base config]
-    (match (MacroExpand.prepare-module-with (SourcedSurfaceModule.module base)
-                                            config)
-      (Result.Success prepared)
-        (let-do [allocator (IdAllocator.init [0])
-                 expanded-base (SourcedSurfaceModule.init
-                   (SourceInput.copy (SourcedSurfaceModule.input base))
-                   @(PreparedExpansion.module &prepared))]
-          (match (Resolve.module-with-provenance &expanded-base &allocator)
-            (Result.Success resolved)
-              (let [origin (the (Maybe SourceSpan) (Maybe.Nothing))]
-                (match (CarpCompiler.derive-module-for-inference-provenanced &resolved
-                                                                             &allocator
-                                                                             &origin
-                                                                             &(the (Array String)
-                                                                                   []))
-                  (Result.Success derived)
-                    (let-do [base-resolution (Resolve.last-snapshot)
-                             resolution (Resolve.snapshot-with-module &base-resolution
-                                                                      (ProvenancedCoreModule.core &derived))]
-                      (match (Infer.module-diagnosed (ProvenancedCoreModule.core &derived)
-                                                     (ProvenancedCoreModule.provenance &derived))
-                        (Result.Success inferred)
-                          (let-do [base-documents (documents-from-module (SourcedSurfaceModule.input base)
-                                                                         (SourcedSurfaceModule.module base))
-                                   base-expansion (Rc.new @(PreparedExpansion.snapshot &prepared))
-                                   base-resolution resolution
-                                   base-interfaces (Rc.new
-                                     (Array.copy
-                                       (CoreModule.interfaces (ProvenancedCoreModule.core &derived))))
-                                   base-implementations (Rc.new
-                                     (Array.copy
-                                       (CoreModule.implementations (ProvenancedCoreModule.core &derived))))
-                                   current (SessionOverlay.init (Rc.copy &base-expansion)
-                                                                (ResolveSnapshot.copy &base-resolution)
-                                                                (Infer.compact-environment &inferred)
-                                                                (CoreIR.empty-module)
-                                                                (CoreProvenance.init []
-                                                                                     []
-                                                                                     [])
-                                                                (IdAllocator.copy &allocator)
-                                                                (Rc.copy &base-interfaces)
-                                                                (Rc.copy &base-implementations)
-                                                                []
-                                                                []
-                                                                []
-                                                                [])]
-                            (Result.Success
-                              (CompilerSession.init base-expansion
-                                                    base-resolution
-                                                    @(ProvenancedCoreModule.core &derived)
-                                                    (CoreProvenance.copy
-                                                      (ProvenancedCoreModule.provenance &derived))
-                                                    base-documents
-                                                    inferred
-                                                    base-interfaces
-                                                    base-implementations
-                                                    [current]
-                                                    []
-                                                    []
-                                                    []
-                                                    []
-                                                    (Surface.source-watermark)
-                                                    [])))
-                        (Result.Error diagnostic) (Result.Error diagnostic)))
-                  (Result.Error error)
-                    (Result.Error
-                      (Diagnostic.init
-                        (String.copy (CompileError.phase &error))
-                        (String.copy (CompileError.message &error))
-                        (Maybe.Nothing)))))
-            (Result.Error error)
-              (Result.Error
-                (Resolve.diagnostic &error
-                                    (SourceInput.id (SourcedSurfaceModule.input base))))))
-      (Result.Error error)
-        (Result.Error
-          (expand-diagnostic &error
-                             (SourceInput.id (SourcedSurfaceModule.input base))))))
+    (let [input (SourcedSurfaceModule.input base)]
+      (create-from-base
+        &[(ProgramInput.from-syntax @(SourceInput.id input)
+                                    @(SourceInput.source input)
+                                    @(SourcedSurfaceModule.module base))]
+        config
+        &(SourceFiles.on-disk)
+        "")))
 
-  (doc create "loads Core from `core-dir` and creates a session on it.")
+  (doc create "creates a session whose base is Core, read from `core-dir`. This
+is the base the batch compiler starts a program with.")
   (defn create [core-dir]
-    (match (SessionCoreLoader.load-core core-dir)
-      (Result.Success module)
-        (let [input (SourceInput.init (String.copy "session:core")
-                                      (String.copy ""))
-              sourced (SourcedSurfaceModule.init input module)
-              config (ExpandConfig.init [@"Dynamic"])]
-          (create-from-module &sourced &config))
-      (Result.Error diagnostic) (Result.Error diagnostic)))
+    (create-from-base &(boot-inputs false)
+                      &(ExpandConfig.init [@"Dynamic"])
+                      &(SourceFiles.on-disk)
+                      core-dir))
 
-  (doc set-overlay! "makes `next` the session's overlay. It drops projected
-inputs that `next` no longer holds and clears the lowering caches.")
-  (private set-overlay!)
-  (hidden set-overlay!)
-  (defn set-overlay! [session next]
-    (do
-      (let-do [keep (the (Array String) [])
-               inputs (SessionOverlay.inputs &next)
-               projected (CompilerSession.projected-inputs session)]
-        (for [i 0 (Array.length inputs)]
-          (let [id (SourceInput.id (Array.unsafe-nth inputs i))]
-            (when (Array.contains? projected id) (Array.push-back! &keep @id))))
-        (CompilerSession.set-projected-inputs! session keep))
-      (Array.aset! (CompilerSession.overlay session) 0 next)
-      (while-do (Int.> (Array.length (CompilerSession.lowering-core session)) 0)
-        (ignore (Array.pop-back! (CompilerSession.lowering-core session))))
-      (while-do (Int.>
-          (Array.length (CompilerSession.lowering-inferred session))
-          0)
-        (ignore (Array.pop-back! (CompilerSession.lowering-inferred session))))
-      (while-do (Int.>
-          (Array.length (CompilerSession.lowering-context session))
-          0)
-        (ignore (Array.pop-back! (CompilerSession.lowering-context session))))))
-
-  (doc session-analysis "returns the normalized inference traces of the base and
-`overlay` together. The base's half is computed once and cached.")
-  (private session-analysis)
-  (hidden session-analysis)
-  (defn session-analysis [session overlay]
-    (do
-      (when (Int.= (Array.length (CompilerSession.analysis session)) 0)
-        (Array.push-back! (CompilerSession.analysis session)
-                          (InferenceAnalysis.normalize (CompilerSession.base-inferred session))))
-      (InferenceAnalysis.append
-        (Array.unsafe-nth (CompilerSession.analysis session) 0)
-        &(InferenceAnalysis.normalize (SessionOverlay.inferred overlay)))))
-
-  (private prepare-lowering-context!)
-  (hidden prepare-lowering-context!)
-  (defn prepare-lowering-context! [session overlay]
-    (do
-      (when (Int.= 0 (Array.length (CompilerSession.lowering-core session)))
-        (Array.push-back! (CompilerSession.lowering-core session)
-                          (CoreIR.append-modules (CompilerSession.base-core session)
-                                                 (SessionOverlay.core overlay))))
-      (when (Int.= 0 (Array.length (CompilerSession.lowering-inferred session)))
-        (let [analysis (session-analysis session overlay)]
-          (Array.push-back!
-            (CompilerSession.lowering-inferred session)
-            (InferenceAnalysis.with-environment (SessionOverlay.inferred overlay)
-                                                &analysis))))))
-
-  (doc reset "drops every committed definition and keeps Core.")
+  (doc reset "drops every committed input and keeps the base.")
   (defn reset [session]
-    (let-do [old (Array.unsafe-nth (CompilerSession.overlay session) 0)
-             next-id @(Array.unsafe-nth
-               (IdAllocator.cell (SessionOverlay.node-allocator old))
-               0)
-             fresh (SessionOverlay.init
-               (Rc.copy (CompilerSession.base-expansion session))
-               (ResolveSnapshot.copy (CompilerSession.base-resolution session))
-               (Infer.compact-environment (CompilerSession.base-inferred session))
-               (CoreIR.empty-module)
-               (CoreProvenance.init [] [] [])
-               (IdAllocator.init [next-id])
-               (Rc.copy (CompilerSession.base-interfaces session))
-               (Rc.copy (CompilerSession.base-implementations session))
-               []
-               []
-               []
-               [])]
-      (Surface.release-sources! @(CompilerSession.source-watermark session))
-      (set-overlay! session fresh)))
+    (do
+      (CompilerSession.set-program! session
+                                    @(CompilerSession.base-program session))
+      (CompilerSession.set-inputs! session [])))
 
-  (doc definitions "returns the committed definitions in replay order. Types,
-macros and implementations follow the functions of the same input.")
-  (defn definitions [session]
-    (Array.copy
-      (SessionOverlay.definitions
-        (Array.unsafe-nth (CompilerSession.overlay session) 0))))
+  (private input-name)
+  (hidden input-name)
+  (defn input-name [program record]
+    (match (Program.form program @(DefinitionRecord.form record))
+      (Maybe.Just form) @(FormRecord.input (Rc.value-ref &form))
+      (Maybe.Nothing) @""))
 
-  (private completion-documents)
-  (hidden completion-documents)
-  (defn completion-documents [session overlay]
-    (let-do [result (Array.copy (CompilerSession.base-documents session))]
-      (for [i 0 (Array.length (SessionOverlay.inputs overlay))]
-        (let [documents (documents-from-input
-                (Array.unsafe-nth (SessionOverlay.inputs overlay) i))]
-          (for [j 0 (Array.length &documents)]
-            (Array.push-back! &result
-                              (SessionDocument.copy (Array.unsafe-nth &documents
-                                                                      j))))))
-      result))
+  (private input-of)
+  (hidden input-of)
+  (defn input-of [program name]
+    (match (Map.get-maybe (Program.inputs program) name)
+      (Maybe.Just record)
+        (let [input (InputRecord.input (Rc.value-ref &record))]
+          (SourceInput.init @(ProgramInput.name input)
+                            @(ProgramInput.text input)))
+      (Maybe.Nothing) (SourceInput.init @name @"")))
 
-  (private documentation-for)
-  (hidden documentation-for)
-  (defn documentation-for [documents name]
-    (let-do [result (the (Maybe String) (Maybe.Nothing))]
-      (for [i 0 (Array.length documents)]
-        (let [document (Array.unsafe-nth documents i)]
-          (when (String.= (SessionDocument.name document) name)
-            (set! result
-                  (Maybe.Just
-                    (String.copy (SessionDocument.documentation document)))))))
-      result))
+  (private record-name)
+  (hidden record-name)
+  (doc record-name "returns the name the session uses for the definition
+`record`, if it is a global or an implementation: the global's name, or
+`interface -> implementation`.")
+  (defn record-name [record]
+    (match-ref (DefinitionRecord.core record)
+      (DefinitionCore.Implementation core)
+        (Maybe.Just
+          (fmt "%s -> %s"
+               (CoreRef.name (CoreImplementation.interface core))
+               (CoreRef.name (CoreImplementation.implementation core))))
+      _
+        (match (DefinitionRecord.global record)
+          (Maybe.Just reference) (Maybe.Just @(CoreRef.name &reference))
+          (Maybe.Nothing) (Maybe.Nothing))))
 
-  (private candidate-index)
-  (hidden candidate-index)
-  (defn candidate-index [candidates name]
-    (let-do [result -1]
-      (for [i 0 (Array.length candidates)]
-        (let [candidate (Array.unsafe-nth candidates i)]
-          (when (String.= (Candidate.name candidate) name) (set! result i))))
-      result))
+  (private record-kind)
+  (hidden record-kind)
+  (defn record-kind [record]
+    (match-ref (DefinitionRecord.core record)
+      (DefinitionCore.Function _) (SessionDefKind.Function)
+      (DefinitionCore.Value _) (SessionDefKind.Value)
+      (DefinitionCore.Builtin _ source)
+        (match-ref source
+          (Maybe.Just declared)
+            (match-ref (CoreBuiltinSource.payload declared)
+              (CoreBuiltinPayload.Template _ _)
+                (SessionDefKind.Other @"template")
+              _ (SessionDefKind.External))
+          (Maybe.Nothing) (SessionDefKind.External))
+      (DefinitionCore.Interface _) (SessionDefKind.Interface)
+      (DefinitionCore.Implementation _) (SessionDefKind.Other @"implementation")
+      _ (SessionDefKind.Other @"definition")))
 
-  (private add-candidate!)
-  (hidden add-candidate!)
-  (defn add-candidate! [candidates prefix candidate]
-    (when (String.starts-with? (Candidate.name candidate) prefix)
-      (let [index (candidate-index candidates (Candidate.name candidate))]
-        (if (Int.>= index 0)
-          (Array.aset! candidates index (Candidate.copy candidate))
-          (Array.push-back! candidates (Candidate.copy candidate))))))
-
-  (private scheme-for-reference)
-  (hidden scheme-for-reference)
-  (defn scheme-for-reference [inferred reference]
-    (let-do [result (String.copy "")
-             environment (InferredModule.environment inferred)]
-      (for [i 0 (Array.length environment)]
-        (let [binding (Array.unsafe-nth environment i)]
-          (when (CoreIR.same-ref? (SchemeBinding.reference binding) reference)
-            (set! result (Type.render-scheme (SchemeBinding.scheme binding))))))
-      result))
-
-  (doc complete "returns the visible names starting with `prefix`: runtime
-bindings, types, interfaces, implementations, templates and macros, in a fixed
-order.")
-  (defn complete [session prefix]
-    (let-do [overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)
-             core (CoreIR.append-modules (CompilerSession.base-core session)
-                                         (SessionOverlay.core overlay))
-             documents (completion-documents session overlay)
-             candidates (the (Array Candidate) [])
-             globals (ResolveSnapshot.globals (SessionOverlay.resolution overlay))]
-      (for [i 0 (Array.length globals)]
-        (let [reference (Array.unsafe-nth globals i)
-              name (CoreRef.name reference)
-              kind (definition-kind &core reference)]
-          (add-candidate! &candidates
-                          prefix
-                          &(Candidate.init (String.copy name)
-                                           kind
-                                           (scheme-for-reference (SessionOverlay.inferred overlay)
-                                                                 reference)
-                                           (documentation-for &documents name)))))
-      (for [i 0 (Array.length (SessionOverlay.definitions overlay))]
-        (let [definition (Array.unsafe-nth (SessionOverlay.definitions overlay)
-                                           i)
-              name (SessionDefInfo.name definition)]
-          (add-candidate! &candidates
-                          prefix
-                          &(Candidate.init (String.copy name)
-                                           @(SessionDefInfo.kind definition)
-                                           (String.copy (SessionDefInfo.scheme definition))
-                                           (documentation-for &documents name)))))
-      (for [i 0 (Array.length (CoreModule.type-declarations &core))]
-        (let [name (CoreTypeDeclaration.name
-                (Array.unsafe-nth (CoreModule.type-declarations &core) i))]
-          (add-candidate! &candidates
-                          prefix
-                          &(Candidate.init (String.copy name)
-                                           (SessionDefKind.Other (String.copy "type"))
-                                           (String.copy "type")
-                                           (documentation-for &documents name)))))
-      (let [implementations (Rc.value-ref (SessionOverlay.implementations overlay))]
-        (for [i 0 (Array.length implementations)]
-          (let [implementation (Array.unsafe-nth implementations i)
-                interface-name (CoreRef.name
-                  (CoreImplementation.interface implementation))
-                implementation-name (CoreRef.name
-                  (CoreImplementation.implementation implementation))
-                name (String.concat
-                  &[(String.copy interface-name)
-                    (String.copy " -> ")
-                    (String.copy implementation-name)])]
-            (add-candidate! &candidates
-                            prefix
-                            &(Candidate.init name
-                                             (SessionDefKind.Other (String.copy "implementation"))
-                                             (scheme-for-reference (SessionOverlay.inferred overlay)
-                                                                   (CoreImplementation.implementation implementation))
-                                             (documentation-for &documents
-                                                                interface-name))))))
-      (let [macros (ExpandSnapshot.macros
-              (Rc.value-ref (SessionOverlay.expansion overlay)))]
-        (for [i 0 (Array.length macros)]
-          (let [name (ExpandMacro.name (Array.unsafe-nth macros i))]
-            (add-candidate! &candidates
-                            prefix
-                            &(Candidate.init (String.copy name)
-                                             (SessionDefKind.Other (String.copy "macro"))
-                                             (String.copy "macro")
-                                             (documentation-for &documents name))))))
-      candidates))
-
-  (doc doc "returns the documentation of the visible name `name`, if it exists.")
-  (defn doc [session name]
-    (let-do [overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)
-             documents (completion-documents session overlay)
-             candidates (complete session name)
-             result (the (Maybe DocInfo) (Maybe.Nothing))]
-      (for [i 0 (Array.length &candidates)]
-        (let [candidate (Array.unsafe-nth &candidates i)]
-          (when (String.= (Candidate.name candidate) name)
-            (for [j 0 (Array.length &documents)]
-              (let [document (Array.unsafe-nth &documents j)]
-                (when (String.= (SessionDocument.name document) name)
-                  (set! result
-                        (Maybe.Just
-                          (DocInfo.init (String.copy name)
-                                        @(Candidate.kind candidate)
-                                        (String.copy (Candidate.scheme candidate))
-                                        (String.copy (SessionDocument.documentation document))
-                                        (SourceSpan.copy (SessionDocument.span document)))))))))))
-      result))
-
-  (private visible-reference)
-  (hidden visible-reference)
-  (defn visible-reference [overlay name]
-    (let-do [result (the (Maybe CoreRef) (Maybe.Nothing))
-             globals (ResolveSnapshot.globals (SessionOverlay.resolution overlay))]
-      (for [i 0 (Array.length globals)]
-        (let [reference (Array.unsafe-nth globals i)]
-          (when (String.= (CoreRef.name reference) name)
-            (set! result (Maybe.Just (CoreRef.copy reference))))))
-      result))
-
-  (private ownership-requests)
-  (hidden ownership-requests)
-  (defn ownership-requests [inferred reference]
-    (let-do [requests (the (Array SpecializationRequest) [])]
-      (for [i 0 (Array.length (InferredModule.calls inferred))]
-        (let [call (Array.unsafe-nth (InferredModule.calls inferred) i)]
-          (when (CoreIR.same-ref? (CallSite.reference call) reference)
-            (Array.push-back! &requests
-                              (SpecializationRequest.init (CallSite.copy call)
-                                                          (String.copy "session ownership query"))))))
-      (when (Int.= 0 (Array.length &requests))
-        (let [environment (InferredModule.environment inferred)]
-          (for [i 0 (Array.length environment)]
-            (let [binding (Array.unsafe-nth environment i)]
-              (when (CoreIR.same-ref? (SchemeBinding.reference binding)
-                                      reference)
-                (Array.push-back! &requests
-                                  (SpecializationRequest.init
-                                    (CallSite.init -1
-                                                   (CoreRef.copy reference)
-                                                   (Box.init
-                                                     (MonoType.copy
-                                                       (Box.peek
-                                                         (TypeScheme.body (SchemeBinding.scheme binding)))))
-                                                   (Maybe.Nothing))
-                                    (String.copy "session ownership query"))))))))
-      requests))
-
-  (private ownership-action-context)
-  (hidden ownership-action-context)
-  (defn ownership-action-context [action]
-    (match-ref action
-      (OwnershipAction.Move site _ _ _) @(OwnershipSite.context site)
-      (OwnershipAction.Borrow site _ _) @(OwnershipSite.context site)
-      (OwnershipAction.Delete site _ _) @(OwnershipSite.context site)))
-
-  (private int-member?)
-  (hidden int-member?)
-  (defn int-member? [values value]
-    (let-do [found false]
-      (for [i 0 (Array.length values)]
-        (when (Int.= @(Array.unsafe-nth values i) value) (set! found true)))
+  (private signatures)
+  (hidden signatures)
+  (doc signatures "returns the signatures that `program` declares, printed as
+Carp source, by the id of the global each one belongs to.")
+  (defn signatures [program]
+    (let-do [found (the (Map Int String) (Map.create))
+             order (Program.definition-order program)]
+      (for [i 0 (Array.length order)]
+        (match (Program.definition program @(Array.unsafe-nth order i))
+          (Maybe.Just record)
+            (match-ref (DefinitionRecord.core (Rc.value-ref &record))
+              (DefinitionCore.Signature signature)
+                (Map.put! &found
+                          (CoreRef.id (CoreSignature.reference signature))
+                          &(Type.render-scheme
+                            &(Infer.declaration-scheme
+                              (Box.peek (CoreSignature.signature signature)))))
+              _ ())
+          (Maybe.Nothing) ()))
       found))
 
-  (private target-ownership-actions)
-  (hidden target-ownership-actions)
-  (defn target-ownership-actions [plan provenance reference]
-    (let-do [contexts (the (Array Int) [])
-             plan-contexts (OwnershipPlan.contexts plan)]
-      (for [i 0 (Array.length plan-contexts)]
-        (match-ref (Array.unsafe-nth plan-contexts i)
-          (OwnershipContext.Definition candidate _ _ _)
-            (when (CoreIR.same-ref? candidate reference)
-              (Array.push-back! &contexts i))
-          (OwnershipContext.Roots _) ()))
-      (let-do [spanned (Ownership.spanned-actions plan provenance)
-               result (the (Array SpannedOwnershipAction) [])]
-        (for [i 0 (Array.length &spanned)]
-          (let [action (Array.unsafe-nth &spanned i)]
-            (when (int-member? &contexts
-                               (ownership-action-context (SpannedOwnershipAction.action action)))
-              (Array.push-back! &result (SpannedOwnershipAction.copy action)))))
-        result)))
+  (private form-span)
+  (hidden form-span)
+  (defn form-span [program form]
+    (Program.placed program
+                    @(FormRecord.id form)
+                    &(SurfaceSpan.in-source
+                      (SurfaceNode.span (Rc.value-ref (FormRecord.syntax form)))
+                      (FormRecord.input form))))
 
-  (private diagnostic-at-reference)
-  (hidden diagnostic-at-reference)
-  (defn diagnostic-at-reference [phase message provenance reference]
-    (Diagnostic.init (String.copy phase)
-                     message
-                     (CoreProvenance.binding-span provenance reference)))
-
-  (doc diagnostic-at-node "returns a diagnostic for phase `phase` at `node`, if
-the source map has it, and else at the declaration of `reference`.")
-  (private diagnostic-at-node)
-  (hidden diagnostic-at-node)
-  (defn diagnostic-at-node [phase message provenance node reference]
-    (match (match-ref node
-        (Maybe.Just id) (CoreProvenance.node-span provenance @id)
-        (Maybe.Nothing) (Maybe.Nothing))
-      (Maybe.Just span)
-        (Diagnostic.init (String.copy phase) message (Maybe.Just span))
-      (Maybe.Nothing)
-        (diagnostic-at-reference phase message provenance reference)))
-
-  (doc ownership "specializes and plans the ownership of the visible definition
-`name`, and returns its moves, borrows and deletes with their spans.")
-  (defn ownership [session name]
-    (let [overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)]
-      (match (visible-reference overlay name)
+  (private place-of)
+  (hidden place-of)
+  (doc place-of "returns the span of the definition `record` in `program`: the
+span of its global's definition if it has a global, and the span of the form
+that declares it otherwise.")
+  (defn place-of [program record]
+    (let [places (match-ref (Program.resolution program)
+            (Maybe.Just resolution) @(ProgramResolution.places resolution)
+            (Maybe.Nothing) [])
+          global (match (DefinitionRecord.global record)
+            (Maybe.Just reference)
+              (CoreProvenance.definition-span &(CoreProvenance.init [] [] places)
+                                              &reference)
+            (Maybe.Nothing) (Maybe.Nothing))]
+      (match global
+        (Maybe.Just span)
+          (Program.placed program @(DefinitionRecord.form record) &span)
         (Maybe.Nothing)
-          (Result.Error
-            (session-diagnostic
-              (String.concat
-                &[@"unknown session definition `" (String.copy name) @"`"])
-              (Maybe.Nothing)))
-        (Maybe.Just reference)
-          (let-do [core (CoreIR.append-modules (CompilerSession.base-core session)
-                                               (SessionOverlay.core overlay))
-                   provenance (CoreProvenance.append
-                     (CompilerSession.base-provenance session)
-                     (SessionOverlay.provenance overlay))
-                   requests (ownership-requests (SessionOverlay.inferred overlay)
-                                                &reference)]
-            (if (Int.= 0 (Array.length &requests))
-              (Result.Error
-                (diagnostic-at-reference "specialize"
-                                         (String.concat
-                                           &[@"no inferred specialization for `"
-                                             (String.copy name)
-                                             @"`"])
-                                         &provenance
-                                         &reference))
-              (match (Specialize.module-with &core
-                                             &(InferenceAnalysis.with-environment (SessionOverlay.inferred overlay)
-                                                                                  &(session-analysis session
-                                                                                                     overlay))
-                                             &requests)
-                (Result.Error error)
-                  (Result.Error
-                    (diagnostic-at-node "specialize"
-                                        (String.copy (SpecializeError.message &error))
-                                        &provenance
-                                        (SpecializeError.node &error)
-                                        &reference))
-                (Result.Success specialized)
-                  (match (Ownership.prepare &specialized
-                                            &(OwnershipClassify.facts-from-module &core))
-                    (Result.Error error)
-                      (Result.Error
-                        (diagnostic-at-node "ownership"
-                                            (String.copy (OwnershipError.message &error))
-                                            &provenance
-                                            (OwnershipError.node &error)
-                                            &reference))
-                    (Result.Success plan)
-                      (Result.Success
-                        (OwnershipReport.init (String.copy name)
-                                              (scheme-for-reference (SessionOverlay.inferred overlay)
-                                                                    &reference)
-                                              (target-ownership-actions &plan
-                                                                        &provenance
-                                                                        &reference))))))))))
+          (match (Program.form program @(DefinitionRecord.form record))
+            (Maybe.Just form) (form-span program (Rc.value-ref &form))
+            (Maybe.Nothing) (SourceSpan.init @"" 0 0)))))
 
-  (private compatible-definition-kind?)
-  (hidden compatible-definition-kind?)
-  (defn compatible-definition-kind? [left right]
-    (match-ref left
-      (SessionDefKind.Function)
-        (match-ref right (SessionDefKind.Function) true _ false)
-      (SessionDefKind.Value)
-        (match-ref right (SessionDefKind.Value) true _ false)
-      (SessionDefKind.External)
-        (match-ref right (SessionDefKind.External) true _ false)
-      (SessionDefKind.Interface)
-        (match-ref right (SessionDefKind.Interface) true _ false)
-      _ false))
+  (private definition-info)
+  (hidden definition-info)
+  (doc definition-info "describes the definition `record` of `program`, if it
+is a global or an implementation. `signatures` holds the program's signatures,
+as `signatures` returns them.")
+  (defn definition-info [program signatures record]
+    (match (record-name record)
+      (Maybe.Just name)
+        (let [input (input-name program record)
+              scheme (match-ref (DefinitionRecord.core record)
+                (DefinitionCore.Implementation core)
+                  (Program.global-type program
+                                       (CoreImplementation.implementation core))
+                _
+                  (match (Map.get-maybe signatures (DefinitionRecord.id record))
+                    (Maybe.Just written) written
+                    (Maybe.Nothing)
+                      (match-ref (DefinitionTypes.scheme (DefinitionRecord.types record))
+                        (Maybe.Just scheme) (Type.render-scheme scheme)
+                        (Maybe.Nothing) @"")))]
+          (Maybe.Just
+            (SessionDefInfo.init name
+                                 (record-kind record)
+                                 scheme
+                                 (input-of program &input)
+                                 (place-of program record))))
+      (Maybe.Nothing) (Maybe.Nothing)))
+
+  (private definitions-of)
+  (hidden definitions-of)
+  (doc definitions-of "returns the definitions in the inputs `names` of
+`program`, in source order: macros, types, globals and implementations.")
+  (defn definitions-of [program names]
+    (let-do [result (the (Array SessionDefInfo) [])
+             written (signatures program)
+             by-form (the (Map Int (Array Int)) (Map.create))
+             order (Program.definition-order program)]
+      (for [i 0 (Array.length order)]
+        (let [id @(Array.unsafe-nth order i)]
+          (match (Program.definition program id)
+            (Maybe.Just record)
+              (let [form @(DefinitionRecord.form (Rc.value-ref &record))]
+                (Map.put! &by-form
+                          &form
+                          &(Array.push-back
+                            (Map.get-with-default &by-form &form &[])
+                            id)))
+            (Maybe.Nothing) ())))
+      (for [i 0 (Array.length (Program.order program))]
+        (let [id @(Array.unsafe-nth (Program.order program) i)]
+          (match (Program.form program id)
+            (Maybe.Just held)
+              (let [form (Rc.value-ref &held)]
+                (when (Array.contains? names (FormRecord.input form))
+                  (let-do [input (input-of program (FormRecord.input form))
+                           macros (ExpandedForm.macros (FormRecord.expansion form))
+                           types (ResolveDeclarations.events (FormRecord.declarations form))]
+                    (for [j 0 (Array.length macros)]
+                      (Array.push-back! &result
+                                        (SessionDefInfo.init @(Array.unsafe-nth macros
+                                                                                j)
+                                                             (SessionDefKind.Other @"macro")
+                                                             @"macro"
+                                                             @&input
+                                                             (form-span program
+                                                                        form))))
+                    (for [j 0 (Array.length types)]
+                      (let [event (Array.unsafe-nth types j)]
+                        (Array.push-back! &result
+                                          (SessionDefInfo.init @(TypeDeclEvent.name event)
+                                                               (SessionDefKind.Other @"type")
+                                                               @"type"
+                                                               @&input
+                                                               (Program.placed program
+                                                                               id
+                                                                               &(SurfaceSpan.in-source
+                                                                                 (SurfaceNode.span
+                                                                                   (Rc.value-ref (TypeDeclEvent.form event)))
+                                                                                 (FormRecord.input form)))))))
+                    (match (Map.get-maybe &by-form &id)
+                      (Maybe.Just ids)
+                        (for [j 0 (Array.length &ids)]
+                          (match (Program.definition program
+                                                     @(Array.unsafe-nth &ids j))
+                            (Maybe.Just record)
+                              (match (definition-info program
+                                                      &written
+                                                      (Rc.value-ref &record))
+                                (Maybe.Just info)
+                                  (Array.push-back! &result info)
+                                (Maybe.Nothing) ())
+                            (Maybe.Nothing) ()))
+                      (Maybe.Nothing) ()))))
+            (Maybe.Nothing) ())))
+      result))
+
+  (private input-names)
+  (hidden input-names)
+  (defn input-names [inputs]
+    (let-do [names (the (Array String) [])]
+      (for [i 0 (Array.length inputs)]
+        (Array.push-back! &names
+                          @(ProgramInput.name (Array.unsafe-nth inputs i))))
+      names))
+
+  (doc analysis "returns the program of `session` with `inputs` added after its
+committed inputs, without committing them. Unlike `with-input` it does not fail
+if the inputs add diagnostics, so that editing tools can query a program that
+has errors.")
+  (defn analysis [session inputs]
+    (let-do [all (Array.copy (CompilerSession.inputs session))]
+      (for [i 0 (Array.length inputs)]
+        (Array.push-back! &all @(Array.unsafe-nth inputs i)))
+      @(Pair.b
+        &(derived (CompilerSession.program session)
+                  (CompilerSession.base session)
+                  &all
+                  (CompilerSession.files session)
+                  (CompilerSession.core-dir session)))))
+
+  (doc inputs "returns the committed inputs, in commit order.")
+  (defn inputs [session]
+    (let-do [found (the (Array SourceInput) [])]
+      (for [i 0 (Array.length (CompilerSession.inputs session))]
+        (let [input (Array.unsafe-nth (CompilerSession.inputs session) i)]
+          (Array.push-back! &found
+                            (SourceInput.init @(ProgramInput.name input)
+                                              @(ProgramInput.text input)))))
+      found))
+
+  (doc prepared? "checks whether the committed input `id` was committed with
+`prepare-input`, so that only its declarations are part of the program.")
+  (defn prepared? [session id]
+    (let-do [found false]
+      (for [i 0 (Array.length (CompilerSession.inputs session))]
+        (let [input (Array.unsafe-nth (CompilerSession.inputs session) i)]
+          (when (String.= (ProgramInput.name input) id)
+            (match-ref (ProgramInput.use input)
+              (InputUse.Declarations) (set! found true)
+              _ ()))))
+      found))
+
+  (doc globals "returns the globals that the session's program defines, in
+declaration order.")
+  (defn globals [session]
+    (match-ref (Program.resolution (CompilerSession.program session))
+      (Maybe.Just resolution)
+        @(ResolveNames.ordered
+          (ResolvedConstructors.globals
+            (ProgramResolution.constructors resolution)))
+      (Maybe.Nothing) []))
+
+  (doc core "returns the session's program as one module, including the
+definitions derived from its types, or an empty module if its declarations
+cannot be prepared.")
+  (defn core [session]
+    (match (Program.annotated (CompilerSession.program session))
+      (Maybe.Just annotated) @(AnnotatedModule.core &annotated)
+      (Maybe.Nothing) (CoreIR.empty-module)))
+
+  (doc provenance "returns the spans of every node, binder and global definition
+of the session's program.")
+  (defn provenance [session]
+    (Program.provenance (CompilerSession.program session)))
+
+  (doc input-uses "returns the names of the globals the definitions of the
+committed input `id` refer to.")
+  (defn input-uses [session id]
+    (ProgramQuery.uses (CompilerSession.program session) id))
+
+  (doc uses "returns the names of the globals that the definitions of `input`
+would refer to if it were committed as a cell. The input is not committed.
+Returns an empty array if `input` adds a diagnostic.")
+  (defn uses [session input]
+    (match (with-cell session input false)
+      (Result.Success program)
+        (ProgramQuery.uses &program (SourceInput.id input))
+      (Result.Error _) []))
+
+  (doc expanded-uses "returns the same as `uses`, for the cell `sourced`, whose
+syntax has already been expanded.")
+  (defn expanded-uses [session sourced]
+    (match (with-input session (expanded-input sourced))
+      (Result.Success program)
+        (ProgramQuery.uses &program
+                           &(expanded-name
+                             (SourceInput.id (SourcedSurfaceModule.input sourced))))
+      (Result.Error _) []))
+
+  (doc definitions "returns the committed definitions, in program order.")
+  (defn definitions [session]
+    (definitions-of (CompilerSession.program session)
+                    &(input-names (CompilerSession.inputs session))))
+
+  (private put-in-place)
+  (hidden put-in-place)
+  (doc put-in-place "returns `inputs` with the input named `place` replaced by
+`input`. Any other input with the same name as `input` is removed. If no input
+is named `place`, `input` is appended.")
+  (defn put-in-place [inputs place input]
+    (let-do [result (the (Array ProgramInput) [])
+             found false]
+      (for [i 0 (Array.length inputs)]
+        (let [held (Array.unsafe-nth inputs i)]
+          (cond
+            (String.= (ProgramInput.name held) place)
+              (do (set! found true) (Array.push-back! &result @&input))
+            (String.= (ProgramInput.name held) (ProgramInput.name &input)) ()
+            (Array.push-back! &result @held))))
+      (unless found (Array.push-back! &result input))
+      result))
+
+  (private input-of-name)
+  (hidden input-of-name)
+  (doc input-of-name "returns the committed input named `name`, if there is
+one.")
+  (defn input-of-name [session name]
+    (let-do [found (the (Maybe ProgramInput) (Maybe.Nothing))]
+      (for [i 0 (Array.length (CompilerSession.inputs session))]
+        (let [input (Array.unsafe-nth (CompilerSession.inputs session) i)]
+          (when (String.= (ProgramInput.name input) name)
+            (set! found (Maybe.Just @input)))))
+      found))
+
+  (private file-input)
+  (hidden file-input)
+  (defn file-input [input]
+    (ProgramInput.from-text @(SourceInput.id input)
+                            @(SourceInput.source input)
+                            false))
+
+  (doc upsert-input "commits the input `input` with all its definitions and
+returns them. If an input with the same id is already committed, the new one
+takes its position, so that later inputs still see its definitions. Otherwise it
+is appended.")
+  (defn upsert-input [session input]
+    (match (commit! session
+                    &(put-in-place (CompilerSession.inputs session)
+                                   (SourceInput.id input)
+                                   (file-input input)))
+      (Result.Success _)
+        (Result.Success
+          (definitions-of (CompilerSession.program session)
+                          &[@(SourceInput.id input)]))
+      (Result.Error diagnostic) (Result.Error diagnostic)))
+
+  (private changed-names)
+  (hidden changed-names)
+  (doc changed-names "returns the names of the global definitions that,
+according to `changes`, were resolved or typed again in `program` or removed
+from `before`, leaving out `name`.")
+  (defn changed-names [before program changes name]
+    (let-do [result (the (Array String) [])]
+      (for [i 0 (Array.length changes)]
+        (let [found (match-ref (Array.unsafe-nth changes i)
+                (ProgramChange.DefinitionChanged id)
+                  (Program.definition program @id)
+                (ProgramChange.DefinitionDropped id)
+                  (Program.definition before @id)
+                _ (Maybe.Nothing))]
+          (match found
+            (Maybe.Just record)
+              (match (record-name (Rc.value-ref &record))
+                (Maybe.Just found-name)
+                  (unless (or (String.= &found-name name)
+                              (Array.contains? &result &found-name))
+                    (Array.push-back! &result found-name))
+                (Maybe.Nothing) ())
+            (Maybe.Nothing) ())))
+      result))
+
+  (private owner-of)
+  (hidden owner-of)
+  (doc owner-of "returns the committed input that defines `name`, if one
+does.")
+  (defn owner-of [session name]
+    (let-do [found (the (Maybe String) (Maybe.Nothing))
+             definitions (definitions session)]
+      (for [i 0 (Array.length &definitions)]
+        (let [info (Array.unsafe-nth &definitions i)]
+          (when (String.= (SessionDefInfo.name info) name)
+            (set! found
+                  (Maybe.Just @(SourceInput.id (SessionDefInfo.source info)))))))
+      found))
 
   (private upsert-one)
   (hidden upsert-one)
-  (doc upsert-one "commits `input`, which holds one top-level form. A form that
-expands to several definitions is rejected. If `metadata` is true and the form
-defines nothing, its metadata is committed with no definition.")
+  (doc upsert-one "commits `input`, which must hold one top-level form. A form
+that defines more than one global is rejected. If a committed input defines the
+same name and nothing else, `input` takes its position. Otherwise it takes the
+position of the committed input with its own id, or is appended. If `metadata`
+is true, a form that defines nothing is committed as an input of its own.")
   (defn upsert-one [session input metadata]
-    (let [current (Array.unsafe-nth (CompilerSession.overlay session) 0)
-          probe (SessionOverlay.copy current)]
-      (match (extend-overlay &probe
-                             input
-                             (Maybe.Nothing)
-                             false
-                             &(SessionInputReplay.init @"" [] false))
-        (Result.Success probed)
-          (cond
-            (and metadata
-                 (Int.=
-                   (Array.length (SessionOverlay.definitions &probed))
-                   (Array.length (SessionOverlay.definitions current))))
-              (do
-                (set-overlay! session probed)
-                (Result.Success (the (Maybe UpsertReport) (Maybe.Nothing))))
-            (Int./=
-              (Int.-
-                (Array.length (SessionOverlay.definitions &probed))
-                (Array.length (SessionOverlay.definitions current)))
-              1)
-              (Result.Error
-                (session-diagnostic
-                  (String.copy
-                    "upsert expects exactly one definition; use upsert-input for a complete source input")
-                  (Maybe.Just
-                    (SourceSpan.init (String.copy (SourceInput.id input))
-                                     0
-                                     (String.length (SourceInput.source input))))))
-            (let [candidate (Array.unsafe-nth (SessionOverlay.definitions &probed)
-                                              (Int.dec
-                                                (Array.length (SessionOverlay.definitions &probed))))
-                  name (SessionDefInfo.name candidate)
-                  old-index (definition-index (SessionOverlay.definitions current)
-                                              name)
-                  owner-id (if (Int.>= old-index 0)
-                    (String.copy
-                      (SourceInput.id
-                        (SessionDefInfo.source
-                          (Array.unsafe-nth (SessionOverlay.definitions current)
-                                            old-index))))
-                    (String.copy ""))]
-              (if (and (Int.>= old-index 0)
-                       (Int.> (input-definition-count current &owner-id) 1))
+    (let [id @(SourceInput.id input)
+          inputs (put-in-place (CompilerSession.inputs session)
+                               &id
+                               (file-input input))]
+      (match (candidate session &inputs)
+        (Result.Error diagnostic) (Result.Error diagnostic)
+        (Result.Success probe)
+          (let [found (definitions-of (Pair.b &probe) &[@&id])]
+            (cond
+              (and metadata (Array.empty? &found))
+                (do
+                  (adopt! session inputs @(Pair.b &probe))
+                  (Result.Success (the (Maybe UpsertReport) (Maybe.Nothing))))
+              (Int./= (Array.length &found) 1)
                 (Result.Error
                   (session-diagnostic
-                    (fmt
-                      "definition %s belongs to input %s, which holds %d definitions; replace the whole input with upsert-input"
-                      name
-                      &owner-id
-                      (input-definition-count current &owner-id))
-                    (the (Maybe SourceSpan) (Maybe.Nothing))))
-                (let-do [inputs (Array.copy (SessionOverlay.inputs current))
-                         references (Array.copy (SessionOverlay.references current))
-                         shadow-dependents (if (and (Int.< old-index 0)
-                                                    (base-defines? session name))
-                           (dependents-of-name current name)
-                           (the (Array String) []))
-                         invalidated (if (Int.>= old-index 0)
-                           (invalidated-by current old-index)
-                           (Array.copy &shadow-dependents))
-                         next-id @(Array.unsafe-nth
-                           (IdAllocator.cell (SessionOverlay.node-allocator current))
-                           0)]
-                  (if (Int.>= old-index 0)
-                    (let-do [slot (input-index-of current &owner-id)]
-                      (Array.aset! &inputs slot (SourceInput.copy input))
-                      (unless (compatible-definition-kind?
-                          (SessionDefInfo.kind
-                            (Array.unsafe-nth (SessionOverlay.definitions current)
-                                              old-index))
-                          (SessionDefInfo.kind candidate))
-                        (Array.aset! &references slot (Maybe.Nothing))))
-                    (do
-                      (Array.push-back! &inputs (SourceInput.copy input))
-                      (Array.push-back! &references (Maybe.Nothing))
-                      (when (Int.> (Array.length &shadow-dependents) 0)
-                        (let-do [reordered (reordered-for-shadow &inputs
-                                                                 &references
-                                                                 (SourceInput.id input)
-                                                                 &shadow-dependents
-                                                                 current)]
-                          (set! inputs (Array.copy (Pair.a &reordered)))
-                          (set! references (Array.copy (Pair.b &reordered)))))))
-                  (let [rebuilt-result (rebuild-overlay session
-                                                        &inputs
-                                                        &references
-                                                        next-id)]
-                    (match-ref &rebuilt-result
-                      (Result.Success rebuilt)
-                        (let [committed-index (definition-index (SessionOverlay.definitions rebuilt)
-                                                                name)]
-                          (if (Int.< committed-index 0)
-                            (Result.Error
-                              (session-diagnostic
-                                (fmt "definition %s vanished during replay" name)
-                                (the (Maybe SourceSpan) (Maybe.Nothing))))
-                            (let-do [committed (Array.unsafe-nth (SessionOverlay.definitions rebuilt)
-                                                                 committed-index)]
-                              (set-overlay! session
-                                            (SessionOverlay.copy rebuilt))
-                              (Result.Success
-                                (Maybe.Just
-                                  (UpsertReport.init (SessionDefInfo.copy committed)
-                                                     invalidated))))))
-                      (Result.Error diagnostic)
-                        (Result.Error (Diagnostic.copy diagnostic))))))))
-        (Result.Error diagnostic) (Result.Error diagnostic))))
+                    @"upsert expects exactly one definition; use upsert-input for a complete source input"
+                    (Maybe.Just
+                      (SourceSpan.init @&id
+                                       0
+                                       (String.length (SourceInput.source input))))))
+              (let-do [name @(SessionDefInfo.name (Array.unsafe-nth &found 0))
+                       place (match (owner-of session &name)
+                         (Maybe.Just existing) existing
+                         (Maybe.Nothing) @&id)
+                       held (definitions-of (CompilerSession.program session)
+                                            &[@&place])
+                       before @(CompilerSession.program session)]
+                (if (Int.> (Array.length &held) 1)
+                  (Result.Error
+                    (session-diagnostic
+                      (fmt
+                        "definition %s belongs to input %s, which holds %d definitions; replace the whole input with upsert-input"
+                        &name
+                        &place
+                        (Array.length &held))
+                      (Maybe.Nothing)))
+                  ;; at its own position, the program computed for the check is
+                  ;; the one to commit
+                  (match (if (String.= &place &id)
+                      (do
+                        (adopt! session inputs @(Pair.b &probe))
+                        (Result.Success @(Pair.a &probe)))
+                      (commit! session
+                               &(put-in-place (CompilerSession.inputs session)
+                                              &place
+                                              (file-input input))))
+                    (Result.Error diagnostic) (Result.Error diagnostic)
+                    (Result.Success changes)
+                      (let [committed (definitions-of (CompilerSession.program session)
+                                                      &[@&id])]
+                        (if (Array.empty? &committed)
+                          (Result.Error
+                            (session-diagnostic (fmt "definition %s vanished"
+                                                     &name)
+                                                (Maybe.Nothing)))
+                          (Result.Success
+                            (Maybe.Just
+                              (UpsertReport.init @(Array.unsafe-nth &committed 0)
+                                                 (changed-names &before
+                                                                (CompilerSession.program session)
+                                                                &changes
+                                                                &name))))))))))))))
+
+  (private single-form?)
+  (hidden single-form?)
+  (defn single-form? [input]
+    (let-do [read (Surface.read-recovering (SourceInput.id input)
+                                           (SourceInput.source input))
+             forms (SurfaceModule.forms (Pair.a &read))
+             count 0]
+      (for [i 0 (Array.length forms)]
+        (match-ref (SurfaceNode.form (Box.peek (Array.unsafe-nth forms i)))
+          (SurfaceForm.Comment _) ()
+          _ (set! count (Int.inc count))))
+      (Int.= count 1)))
 
   (doc upsert "commits one definition, replacing a committed one of the same
-name, and reports what it invalidated. The input must be one top-level form: a
-function, value, macro, type, interface or implementation. For a function or
-value, the definitions that depend on it are invalidated. For the other kinds,
-every definition committed after it is. A definition that came from a
-multi-definition input can only be replaced with `upsert-input`.")
+name, and reports which other definitions had to be resolved or typed again. The
+input must be one top-level form that defines one global. A definition that came
+from a multi-definition input can only be replaced with `upsert-input`.")
   (defn upsert [session input]
-    (match (Surface.parse-input-diagnosed input)
-      (Result.Success parsed)
-        (if (Int.= 1
-                   (Array.length
-                     &(session-surface-items
-                       (SurfaceModule.forms (SourcedSurfaceModule.module &parsed)))))
-          (match (upsert-one session input false)
-            (Result.Error error) (Result.Error error)
-            (Result.Success (Maybe.Just report)) (Result.Success report)
-            (Result.Success (Maybe.Nothing))
-              (Result.Error
-                (session-diagnostic @"upsert requires a definition"
-                                    (Maybe.Nothing))))
+    (if (single-form? input)
+      (match (upsert-one session input false)
+        (Result.Error error) (Result.Error error)
+        (Result.Success (Maybe.Just report)) (Result.Success report)
+        (Result.Success (Maybe.Nothing))
           (Result.Error
-            (Diagnostic.init (String.copy "parse")
-                             (String.copy
-                               "upsert takes exactly one top-level form; use upsert-input for a complete source input")
-                             (Maybe.Just
-                               (SourceSpan.init (String.copy (SourceInput.id input))
-                                                0
-                                                (String.length (SourceInput.source input)))))))
+            (session-diagnostic @"upsert requires a definition" (Maybe.Nothing))))
+      (Result.Error
+        (Diagnostic.init @"parse"
+                         @"upsert takes exactly one top-level form; use upsert-input for a complete source input"
+                         (Maybe.Just
+                           (SourceSpan.init @(SourceInput.id input)
+                                            0
+                                            (String.length (SourceInput.source input))))))))
 
-      (Result.Error diagnostic) (Result.Error diagnostic)))
-
-  (doc upsert-cell "commits one REPL declaration or metadata form. Definitions
-replace the definition of the same name. A metadata form is committed without a
+  (doc upsert-cell "commits one REPL declaration or metadata form. A definition
+replaces the definition of the same name. A metadata form is committed with no
 definition.")
   (defn upsert-cell [session input]
-    (match (Surface.parse-input-diagnosed input)
-      (Result.Error error) (Result.Error error)
-      (Result.Success parsed)
-        (if (Int./= 1
-                    (Array.length
-                      &(session-surface-items
-                        (SurfaceModule.forms (SourcedSurfaceModule.module &parsed)))))
-          (Result.Error
-            (session-diagnostic
-              @"upsert-cell takes exactly one top-level form"
-              (Maybe.Nothing)))
-          (match (upsert-one session input true)
-            (Result.Error error) (Result.Error error)
-            (Result.Success (Maybe.Nothing))
-              (Result.Success (the (Array SessionDefInfo) []))
-            (Result.Success (Maybe.Just report))
-              (Result.Success
-                [(SessionDefInfo.copy (UpsertReport.definition &report))])))))
+    (if (single-form? input)
+      (match (upsert-one session input true)
+        (Result.Error error) (Result.Error error)
+        (Result.Success (Maybe.Nothing))
+          (Result.Success (the (Array SessionDefInfo) []))
+        (Result.Success (Maybe.Just report))
+          (Result.Success [@(UpsertReport.definition &report)]))
+      (Result.Error
+        (session-diagnostic
+          @"upsert-cell takes exactly one top-level form"
+          (Maybe.Nothing)))))
 
-  (private without-input)
-  (hidden without-input)
-  (doc without-input "returns the inputs and their reuse references, without the
-ones of input `id`.")
-  (sig without-input
-       (Fn [(Ref SessionOverlay) (Ref String)]
-           (Pair (Array SourceInput) (Array (Maybe CoreRef)))))
-  (defn without-input [overlay id]
-    (let-do [inputs (the (Array SourceInput) [])
-             reuse (the (Array (Maybe CoreRef)) [])
-             old-inputs (SessionOverlay.inputs overlay)
-             old-reuse (SessionOverlay.references overlay)
-             n (Array.length old-inputs)]
-      (for [i 0 n]
-        (unless-do (String.= (SourceInput.id (Array.unsafe-nth old-inputs i)) id)
-          (Array.push-back! &inputs
-                            (SourceInput.copy (Array.unsafe-nth old-inputs i)))
-          (Array.push-back! &reuse @(Array.unsafe-nth old-reuse i))))
-      (Pair.init inputs reuse)))
+  (private input-forms)
+  (hidden input-forms)
+  (doc input-forms "returns the forms of the input `name` of `program`, in
+order.")
+  (defn input-forms [program name]
+    (let-do [forms (the (Array (Rc FormRecord)) [])]
+      (for [i 0 (Array.length (Program.order program))]
+        (match (Program.form program
+                             @(Array.unsafe-nth (Program.order program) i))
+          (Maybe.Just record)
+            (when (String.= (FormRecord.input (Rc.value-ref &record)) name)
+              (Array.push-back! &forms record))
+          (Maybe.Nothing) ()))
+      forms))
 
-  (private definitions-of-input)
-  (hidden definitions-of-input)
-  (defn definitions-of-input [overlay id]
-    (let-do [result (the (Array SessionDefInfo) [])
-             definitions (SessionOverlay.definitions overlay)
-             n (Array.length definitions)]
-      (for [i 0 n]
-        (let [definition (Array.unsafe-nth definitions i)]
-          (when (String.= (SourceInput.id (SessionDefInfo.source definition)) id)
-            (Array.push-back! &result (SessionDefInfo.copy definition)))))
-      result))
+  (private runtime-of)
+  (hidden runtime-of)
+  (doc runtime-of "returns the runtime forms of `forms`, in order. These are the
+forms that are left out when an input is read for its declarations.")
+  (defn runtime-of [forms]
+    (let-do [runtime (the (Array (Box SurfaceNode)) [])]
+      (for [i 0 (Array.length forms)]
+        (let [held (FormRecord.runtime (Rc.value-ref (Array.unsafe-nth forms i)))]
+          (for [j 0 (Array.length held)]
+            (Array.push-back! &runtime @(Array.unsafe-nth held j)))))
+      (SurfaceModule.init runtime)))
 
-  (private shadow-dependents-for)
-  (hidden shadow-dependents-for)
-  (doc shadow-dependents-for "returns the committed definitions outside the
-input `input-id` that depend on a base name that its definitions in `overlay`
-shadow. They are replayed after it.")
-  (sig shadow-dependents-for
-       (Fn
-         [(Ref CompilerSession) (Ref SessionOverlay) (Ref String)]
-         (Array String)))
-  (defn shadow-dependents-for [session overlay input-id]
-    (let-do [result (the (Array String) [])
-             owned (definitions-of-input overlay input-id)]
-      (for [i 0 (Array.length &owned)]
-        (let [name (SessionDefInfo.name (Array.unsafe-nth &owned i))]
-          (when-do (base-defines? session name)
-            (let [dependents (dependents-of-name overlay name)]
-              (for [d 0 (Array.length &dependents)]
-                (let [dependent (Array.unsafe-nth &dependents d)]
-                  (unless (or (string-in? &result dependent)
-                              (owns-dependent? overlay
-                                               input-id
-                                               &[(String.copy dependent)]))
-                    (Array.push-back! &result (String.copy dependent)))))))))
-      result))
-
-  (sig upsert-input
-       (Fn
-         [(Ref CompilerSession) (Ref SourceInput)]
-         (Result (Array SessionDefInfo) Diagnostic)))
-  (defn- upsert-input-preparing [session input replay]
-    (let-do [current (Array.unsafe-nth (CompilerSession.overlay session) 0)
-             slot (input-index-of current (SourceInput.id input))
-             inputs (Array.copy (SessionOverlay.inputs current))
-             references (Array.copy (SessionOverlay.references current))
-             next-id @(Array.unsafe-nth
-               (IdAllocator.cell (SessionOverlay.node-allocator current))
-               0)]
-      (if (Int.>= slot 0)
-        (do
-          (Array.aset! &inputs slot (SourceInput.copy input))
-          (Array.aset! &references slot (the (Maybe CoreRef) (Maybe.Nothing))))
-        (do
-          (Array.push-back! &inputs (SourceInput.copy input))
-          (Array.push-back! &references (the (Maybe CoreRef) (Maybe.Nothing)))))
-      (match (rebuild-overlay-preparing session
-                                        &inputs
-                                        &references
-                                        next-id
-                                        replay)
-        (Result.Success rebuilt)
-          (let [dependents (shadow-dependents-for session
-                                                  &rebuilt
-                                                  (SourceInput.id input))]
-            (if (Int.= 0 (Array.length &dependents))
-              (let-do [committed (definitions-of-input &rebuilt
-                                                       (SourceInput.id input))]
-                (set-overlay! session rebuilt)
-                (Result.Success committed))
-              ;; the input shadows base names with earlier-committed
-              ;; dependents: replay once more with those dependents moved
-              ;; after it, so they resolve to the shadow
-              (let [reordered (reordered-for-shadow &inputs
-                                                    &references
-                                                    (SourceInput.id input)
-                                                    &dependents
-                                                    &rebuilt)
-                    converged-next @(Array.unsafe-nth
-                      (IdAllocator.cell (SessionOverlay.node-allocator &rebuilt))
-                      0)]
-                (match (rebuild-overlay-preparing session
-                                                  (Pair.a &reordered)
-                                                  (Pair.b &reordered)
-                                                  converged-next
-                                                  replay)
-                  (Result.Success converged)
-                    (let-do [committed (definitions-of-input &converged
-                                                             (SourceInput.id input))]
-                      (set-overlay! session converged)
-                      (Result.Success committed))
-                  (Result.Error diagnostic) (Result.Error diagnostic)))))
-        (Result.Error diagnostic) (Result.Error diagnostic))))
-
-  (doc upsert-input "commits the whole input `input`, with all its definitions,
-and returns them. What the input committed before is replaced in place, so later
-definitions that depend on it still resolve. Definitions it no longer holds are
-dropped. If the input was committed by `prepare-input` before, it is no longer
-replayed as declarations only.")
-  (defn upsert-input [session input]
-    (let-do [previous @(CompilerSession.projected-inputs session)
-             keep (the (Array String) [])]
-      (for [i 0 (Array.length &previous)]
-        (unless (String.= (Array.unsafe-nth &previous i) (SourceInput.id input))
-          (Array.push-back! &keep @(Array.unsafe-nth &previous i))))
-      (CompilerSession.set-projected-inputs! session keep)
-      (let-do [answer (upsert-input-preparing session
-                                              input
-                                              &(SessionInputReplay.init @""
-                                                                        []
-                                                                        false))]
-        (when (Result.error? &answer)
-          (CompilerSession.set-projected-inputs! session previous))
-        answer)))
+  (private declares?)
+  (hidden declares?)
+  (doc declares? "checks whether any of `forms` is kept when an input is read
+for its declarations: a form that declares something, defines a macro or runs
+only at compile time.")
+  (defn declares? [forms]
+    (let-do [found false]
+      (for [i 0 (Array.length forms)]
+        (let [form (Rc.value-ref (Array.unsafe-nth forms i))
+              expansion (FormRecord.expansion form)]
+          (when (or
+              (not (Array.empty? (ExpandedForm.forms expansion)))
+              (or
+                (not (Array.empty? (ExpandedForm.macros expansion)))
+                (Array.empty? (FormRecord.runtime form))))
+            (set! found true))))
+      found))
 
   (doc prepare-input "commits the declarations of `input` and returns its
-runtime syntax, without running it. Call it on a candidate session, and publish
-that session only once the runtime part is ready. On replay the input is
-expanded again and only its declarations are kept.")
+runtime forms without running them. The input is committed with the use that
+reads only declarations (see `InputUse`), at the position of the committed input
+with its id, or at the end. If the input has only runtime forms and no input
+with its id is committed, nothing is committed. If one is committed, it is still
+replaced, so that its old declarations are removed.")
   (defn prepare-input [session input]
-    (let-do [previous @(CompilerSession.projected-inputs session)
-             replay (SessionInputReplay.init @(SourceInput.id input) [] false)]
-      (unless (Array.contains?
-          (CompilerSession.projected-inputs session)
-          (SourceInput.id input))
-        (Array.push-back!
-          (CompilerSession.projected-inputs session)
-          @(SourceInput.id input)))
-      (match (upsert-input-preparing session input &replay)
-        (Result.Error error)
-          (do
-            (CompilerSession.set-projected-inputs! session previous)
-            (Result.Error error))
-        (Result.Success definitions)
-          (Result.Success
-            (PreparedSessionInput.init
-              (SourcedSurfaceModule.init @input
-                                         @(Array.unsafe-nth (SessionInputReplay.runtime &replay)
-                                                            0))
-              definitions
-              @(SessionInputReplay.declarations &replay))))))
+    (let [id @(SourceInput.id input)
+          inputs (put-in-place (CompilerSession.inputs session)
+                               &id
+                               (ProgramInput.declarations @&id
+                                                          @(SourceInput.source input)))]
+      (match (candidate session &inputs)
+        (Result.Error diagnostic) (Result.Error diagnostic)
+        (Result.Success result)
+          (let [forms (input-forms (Pair.b &result) &id)
+                runtime (SourcedSurfaceModule.init @input (runtime-of &forms))]
+            (if (or (declares? &forms)
+                    (Maybe.just? &(input-of-name session &id)))
+              (do
+                (adopt! session inputs @(Pair.b &result))
+                (Result.Success
+                  (PreparedSessionInput.init runtime
+                                             (definitions-of (CompilerSession.program session)
+                                                             &[id])
+                                             true)))
+              (Result.Success (PreparedSessionInput.init runtime [] false)))))))
 
-  (doc remove-input "drops everything `id` committed. It does not remove the
-definitions that depend on it: if they no longer resolve, it is an error.")
-  (sig remove-input
-       (Fn [(Ref CompilerSession) (Ref String)] (Result () Diagnostic)))
-  (defn remove-input [session id]
-    (let [current (Array.unsafe-nth (CompilerSession.overlay session) 0)
-          kept (without-input current id)
-          next-id @(Array.unsafe-nth
-            (IdAllocator.cell (SessionOverlay.node-allocator current))
-            0)]
-      (match (rebuild-overlay session (Pair.a &kept) (Pair.b &kept) next-id)
-        (Result.Success rebuilt)
-          (do (set-overlay! session rebuilt) (Result.Success ()))
+  (doc remove-inputs "removes the inputs `ids` in one step, if the remaining
+program has no new diagnostic. This allows removing inputs that depend on each
+other.")
+  (sig remove-inputs
+       (Fn [(Ref CompilerSession) (Ref (Array String))] (Result () Diagnostic)))
+  (defn remove-inputs [session ids]
+    (let-do [kept (the (Array ProgramInput) [])]
+      (for [i 0 (Array.length (CompilerSession.inputs session))]
+        (let [input (Array.unsafe-nth (CompilerSession.inputs session) i)]
+          (unless (Array.contains? ids (ProgramInput.name input))
+            (Array.push-back! &kept @input))))
+      (match (commit! session &kept)
+        (Result.Success _) (Result.Success ())
         (Result.Error diagnostic) (Result.Error diagnostic))))
 
-  (doc remove "removes the definition `name` and the definitions that depend on
-it, and reports them. For an interface, macro, type or implementation, every
-later definition goes. Removal drops whole inputs. A definition that came from a
-multi-definition input can only be removed with `remove-input`.")
+  (doc remove-input "removes the input `id`, if the remaining program has no new
+diagnostic.")
+  (sig remove-input
+       (Fn [(Ref CompilerSession) (Ref String)] (Result () Diagnostic)))
+  (defn remove-input [session id] (remove-inputs session &[@id]))
+
+  (doc remove "removes the definition `name` together with the input that
+contains it, and reports which other definitions changed. The input must contain
+no other definition. An input with several definitions can only be removed with
+`remove-input`.")
   (defn remove [session name]
-    (let [current (Array.unsafe-nth (CompilerSession.overlay session) 0)
-          index (definition-index (SessionOverlay.definitions current) name)]
-      (if (Int.< index 0)
+    (match (owner-of session name)
+      (Maybe.Nothing)
         (Result.Error
           (session-diagnostic
-            (String.concat
-              &[@"unknown session definition `" (String.copy name) @"`"])
-            (the (Maybe SourceSpan) (Maybe.Nothing))))
-        (let [owner-id (String.copy
-                (SourceInput.id
-                  (SessionDefInfo.source
-                    (Array.unsafe-nth (SessionOverlay.definitions current) index))))]
-          (if (Int.> (input-definition-count current &owner-id) 1)
+            (fmt "unknown session definition `%s`" name)
+            (Maybe.Nothing)))
+      (Maybe.Just id)
+        (let [held (definitions-of (CompilerSession.program session) &[@&id])]
+          (if (Int.> (Array.length &held) 1)
             (Result.Error
               (session-diagnostic
                 (fmt
-                  "definition %s belongs to input %s, which holds %d definitions; drop the whole input with remove-input"
+                  "definition %s belongs to input %s, which holds %d definitions; remove the whole input with remove-input"
                   name
-                  &owner-id
-                  (input-definition-count current &owner-id))
-                (the (Maybe SourceSpan) (Maybe.Nothing))))
-            (let-do [invalidated (invalidated-by current index)
-                     dropped-ids [(String.copy &owner-id)]
-                     definitions (SessionOverlay.definitions current)
-                     _ignored-ids (for [i 0 (Array.length definitions)]
-                       (let [definition (Array.unsafe-nth definitions i)]
-                         (when-do (string-in? &invalidated
-                                              (SessionDefInfo.name definition))
-                           (let [id (SourceInput.id (SessionDefInfo.source definition))]
-                             (unless (string-in? &dropped-ids id)
-                               (Array.push-back! &dropped-ids (String.copy id)))))))
-                     removed (the (Array String) [])
-                     _ignored-removed (for [i 0 (Array.length definitions)]
-                       (let [definition (Array.unsafe-nth definitions i)]
-                         (when-do (and
-                             (string-in? &dropped-ids
-                                         (SourceInput.id (SessionDefInfo.source definition)))
-                             (not
-                               (String.= (SessionDefInfo.name definition) name)))
-                           (Array.push-back! &removed
-                                             (String.copy (SessionDefInfo.name definition))))))
-                     inputs (the (Array SourceInput) [])
-                     references (the (Array (Maybe CoreRef)) [])
-                     _ignored-input-filter (for [i
-                                                 0
-                                                 (Array.length (SessionOverlay.inputs current))]
-                       (let [entry (Array.unsafe-nth (SessionOverlay.inputs current)
-                                                     i)]
-                         (unless-do (string-in? &dropped-ids
-                                                (SourceInput.id entry))
-                           (Array.push-back! &inputs (SourceInput.copy entry))
-                           (Array.push-back! &references
-                                             @(Array.unsafe-nth (SessionOverlay.references current)
-                                                                i)))))
-                     next-id @(Array.unsafe-nth
-                       (IdAllocator.cell (SessionOverlay.node-allocator current))
-                       0)]
-              (let [rebuilt-result (rebuild-overlay session
-                                                    &inputs
-                                                    &references
-                                                    next-id)]
-                (match-ref &rebuilt-result
-                  (Result.Success rebuilt)
-                    (do
-                      (set-overlay! session (SessionOverlay.copy rebuilt))
-                      (Result.Success
-                        (RemoveReport.init (String.copy name) removed)))
-                  (Result.Error diagnostic)
-                    (Result.Error (Diagnostic.copy diagnostic))))))))))
+                  &id
+                  (Array.length &held))
+                (Maybe.Nothing)))
+            (let-do [before @(CompilerSession.program session)
+                     kept (the (Array ProgramInput) [])]
+              (for [i 0 (Array.length (CompilerSession.inputs session))]
+                (let [input (Array.unsafe-nth (CompilerSession.inputs session) i)]
+                  (unless (String.= (ProgramInput.name input) &id)
+                    (Array.push-back! &kept @input))))
+              (match (commit! session &kept)
+                (Result.Error diagnostic) (Result.Error diagnostic)
+                (Result.Success changes)
+                  (Result.Success
+                    (RemoveReport.init @name
+                                       (changed-names &before
+                                                      (CompilerSession.program session)
+                                                      &changes
+                                                      name)))))))))
+
+  (private add-candidate!)
+  (hidden add-candidate!)
+  (defn add-candidate! [candidates seen prefix candidate]
+    (when-do (and
+        (String.starts-with? (Candidate.name &candidate) prefix)
+        (not (Set.contains? seen (Candidate.name &candidate))))
+      (Set.put! seen (Candidate.name &candidate))
+      (Array.push-back! candidates candidate)))
+
+  (doc type-of "returns the type of the global `reference`, printed as Carp
+source, if it has one.")
+  (defn type-of [session reference]
+    (let [found (Program.global-type (CompilerSession.program session) reference)]
+      (if (String.empty? &found) (Maybe.Nothing) (Maybe.Just found))))
+
+  (private constructor-ids)
+  (hidden constructor-ids)
+  (defn constructor-ids [program]
+    (let-do [ids (the (Set Int) (Set.create))]
+      (match-ref (Program.registered program)
+        (Maybe.Just core)
+          (for [i 0 (Array.length (CoreModule.constructors core))]
+            (Set.put! &ids
+                      (CoreRef.id
+                        (CoreConstructorDeclaration.reference
+                          (Array.unsafe-nth (CoreModule.constructors core) i)))))
+        (Maybe.Nothing) ())
+      ids))
+
+  (doc complete "returns the visible names starting with `prefix`: the
+program's definitions and implementations, latest first, then its builtins and
+derived functions by name, its types and its macros, each with its
+documentation.")
+  (defn complete [session prefix]
+    (let-do [program (CompilerSession.program session)
+             candidates (the (Array Candidate) [])
+             seen (the (Set String) (Set.create))
+             written (signatures program)
+             order (Program.definition-order program)
+             n (Array.length order)]
+      (for [i 0 n]
+        (match (Program.definition program
+                                   @(Array.unsafe-nth order
+                                                      (Int.- (Int.dec n) i)))
+          (Maybe.Just record)
+            (match (definition-info program &written (Rc.value-ref &record))
+              (Maybe.Just info)
+                (add-candidate! &candidates
+                                &seen
+                                prefix
+                                (Candidate.init @(SessionDefInfo.name &info)
+                                                @(SessionDefInfo.kind &info)
+                                                @(SessionDefInfo.scheme &info)
+                                                (ProgramQuery.documentation program
+                                                                            (SessionDefInfo.name &info))))
+              (Maybe.Nothing) ())
+          (Maybe.Nothing) ()))
+      (let-do [ids (Map.keys (Program.schemes program))
+               constructors (constructor-ids program)
+               found (the (Array Candidate) [])]
+        (for [i 0 (Array.length &ids)]
+          (match (Map.get-maybe (Program.schemes program)
+                                (Array.unsafe-nth &ids i))
+            (Maybe.Just binding)
+              (let [held (Rc.value-ref &binding)
+                    name (CoreRef.name (SchemeBinding.reference held))]
+                (Array.push-back! &found
+                                  (Candidate.init @name
+                                                  (if (Set.contains? &constructors
+                                                                     (Array.unsafe-nth &ids
+                                                                                       i))
+                                                    (SessionDefKind.Other @"constructor")
+                                                    (SessionDefKind.External))
+                                                  (Type.render-scheme (SchemeBinding.scheme held))
+                                                  (ProgramQuery.documentation program
+                                                                              name))))
+            (Maybe.Nothing) ()))
+        ;; the schemes are stored by id, in no particular order, so the
+        ;; candidates are sorted by name, then type. Core's `sort-by!` sorts in
+        ;; ascending order when given `>`, as `Array.sort!` does
+        (Array.sort-by! &found
+                        &(fn [a b]
+                          (or
+                            (String.> (Candidate.name a) (Candidate.name b))
+                            (and
+                              (String.= (Candidate.name a) (Candidate.name b))
+                              (String.> (Candidate.scheme a)
+                                        (Candidate.scheme b))))))
+        (for [i 0 (Array.length &found)]
+          (add-candidate! &candidates &seen prefix @(Array.unsafe-nth &found i))))
+      (let [names (ProgramQuery.type-names program)]
+        (for [i 0 (Array.length &names)]
+          (let [name (Array.unsafe-nth &names i)]
+            (add-candidate! &candidates
+                            &seen
+                            prefix
+                            (Candidate.init @name
+                                            (SessionDefKind.Other @"type")
+                                            @"type"
+                                            (ProgramQuery.documentation program
+                                                                        name))))))
+      (let [macros (ExpandEnvironment.macros
+              (ExpandSnapshot.environment (Program.expansion program)))]
+        (for [i 0 (Array.length macros)]
+          (let [name (ExpandMacro.name (Array.unsafe-nth macros i))]
+            (add-candidate! &candidates
+                            &seen
+                            prefix
+                            (Candidate.init @name
+                                            (SessionDefKind.Other @"macro")
+                                            @"macro"
+                                            (ProgramQuery.documentation program
+                                                                        name))))))
+      candidates))
+
+  (doc doc "returns the documentation of the visible name `name`, if it has any,
+with the span of its definition. A name defined in the base gets an empty span
+with no file.")
+  (defn doc [session name]
+    (let-do [candidates (complete session name)
+             result (the (Maybe DocInfo) (Maybe.Nothing))
+             place (the (Maybe SourceSpan) (Maybe.Nothing))
+             definitions (definitions-of (CompilerSession.program session)
+                                         &(input-names (CompilerSession.inputs session)))]
+      (for [i 0 (Array.length &definitions)]
+        (let [info (Array.unsafe-nth &definitions i)]
+          (when (String.= (SessionDefInfo.name info) name)
+            (set! place (Maybe.Just @(SessionDefInfo.span info))))))
+      (for [i 0 (Array.length &candidates)]
+        (let [candidate (Array.unsafe-nth &candidates i)]
+          (when (String.= (Candidate.name candidate) name)
+            (match-ref (Candidate.documentation candidate)
+              (Maybe.Just text)
+                (set! result
+                      (Maybe.Just
+                        (DocInfo.init @name
+                                      @(Candidate.kind candidate)
+                                      @(Candidate.scheme candidate)
+                                      @text
+                                      (match-ref &place
+                                        (Maybe.Just span) @span
+                                        (Maybe.Nothing)
+                                          (SourceSpan.init @"" 0 0)))))
+              (Maybe.Nothing) ()))))
+      result))
 
   (private rendered-expansion)
   (hidden rendered-expansion)
@@ -2034,19 +1091,29 @@ multi-definition input can only be removed with `remove-input`.")
       (Maybe.Nothing)
       (Maybe.Just (Surface.render-module module))))
 
+  (private expand-diagnostic)
+  (hidden expand-diagnostic)
+  (defn expand-diagnostic [error source-id]
+    (Diagnostic.init @"expand"
+                     @(CtError.message error)
+                     (Maybe.Just
+                       (SurfaceSpan.in-source (CtError.span error) source-id))))
+
   (doc expand "fully expands `input` against the session and returns it as
 source. Global compile-time state may change.")
   (defn expand [session input]
-    (let [overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)]
-      (match (Surface.parse-input-diagnosed input)
-        (Result.Success parsed)
-          (match (MacroExpand.expand-module-against (SourcedSurfaceModule.module &parsed)
-                                                    (Rc.value-ref (SessionOverlay.expansion overlay)))
+    (match (Surface.parse-input-diagnosed input)
+      (Result.Success parsed)
+        (let-do [environment (MacroExpand.resume
+                   (Program.expansion (CompilerSession.program session)))]
+          (match (MacroExpand.expand-forms &environment
+                                           (SurfaceModule.forms (SourcedSurfaceModule.module &parsed))
+                                           false)
             (Result.Success expanded)
               (Result.Success (rendered-expansion &expanded))
             (Result.Error error)
-              (Result.Error (expand-diagnostic &error (SourceInput.id input))))
-        (Result.Error diagnostic) (Result.Error diagnostic))))
+              (Result.Error (expand-diagnostic &error (SourceInput.id input)))))
+      (Result.Error diagnostic) (Result.Error diagnostic)))
 
   (doc trace-expand "expands `input` against the session and returns each
 compile-time step it took, in order, with the error that ended it, if any.")
@@ -2068,142 +1135,174 @@ compile-time step it took, in order, with the error that ended it, if any.")
   (doc expand-1 "expands the outermost macro call of each top-level form of
 `input` by one step. It returns `Nothing` if no top-level form is a macro call.")
   (defn expand-1 [session input]
-    (let [overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)]
-      (match (Surface.parse-input-diagnosed input)
-        (Result.Success parsed)
-          (match (MacroExpand.expand-module-1-against (SourcedSurfaceModule.module &parsed)
-                                                      (Rc.value-ref (SessionOverlay.expansion overlay)))
-            (Result.Success maybe-expanded)
-              (match maybe-expanded
-                (Maybe.Just expanded)
-                  (Result.Success (rendered-expansion &expanded))
-                (Maybe.Nothing) (Result.Success (Maybe.Nothing)))
-            (Result.Error error)
-              (Result.Error (expand-diagnostic &error (SourceInput.id input))))
-        (Result.Error diagnostic) (Result.Error diagnostic))))
+    (match (Surface.parse-input-diagnosed input)
+      (Result.Success parsed)
+        (match (MacroExpand.expand-module-1-against (SourcedSurfaceModule.module &parsed)
+                                                    (Program.expansion (CompilerSession.program session)))
+          (Result.Success maybe-expanded)
+            (match maybe-expanded
+              (Maybe.Just expanded)
+                (Result.Success (rendered-expansion &expanded))
+              (Maybe.Nothing) (Result.Success (Maybe.Nothing)))
+          (Result.Error error)
+            (Result.Error (expand-diagnostic &error (SourceInput.id input))))
+      (Result.Error diagnostic) (Result.Error diagnostic)))
+
+  (private cell-report)
+  (hidden cell-report)
+  (doc cell-report "returns the inference results for the input `name` of
+`program`: its global definitions, the types of its top-level forms, its locals
+and its expressions.")
+  (defn cell-report [program name]
+    (let-do [definitions (definitions-of program &[@name])
+             forms (the (Array SessionTypedEntity) [])
+             locals (the (Array SessionTypedEntity) [])
+             expressions (the (Array SessionTypedEntity) [])
+             roots (the (Array (Box MonoType)) [])
+             order (Program.definition-order program)]
+      (for [i 0 (Array.length order)]
+        (match (Program.definition program @(Array.unsafe-nth order i))
+          (Maybe.Just held)
+            (let [record (Rc.value-ref &held)
+                  types (DefinitionRecord.types record)
+                  spans (Program.record-provenance program record)]
+              (when-do (String.= &(input-name program record) name)
+                (match-ref (DefinitionRecord.core record)
+                  (DefinitionCore.Expression core)
+                    (match-ref (DefinitionTypes.value types)
+                      (Maybe.Just value)
+                        (do
+                          (Array.push-back! &roots @value)
+                          (match (CoreProvenance.node-span &spans
+                                                           (CoreIR.expression-id (Box.peek core)))
+                            (Maybe.Just span)
+                              (Array.push-back! &forms
+                                                (SessionTypedEntity.init @"form"
+                                                                         (Maybe.Nothing)
+                                                                         (Type.render (Box.peek value))
+                                                                         span))
+                            (Maybe.Nothing) ()))
+                      (Maybe.Nothing) ())
+                  _ ())
+                (for [j 0 (Array.length (DefinitionTypes.nodes types))]
+                  (let [node (Array.unsafe-nth (DefinitionTypes.nodes types) j)]
+                    (match (CoreProvenance.node-span &spans
+                                                     @(InferredNodeType.id node))
+                      (Maybe.Just span)
+                        (Array.push-back! &expressions
+                                          (SessionTypedEntity.init @"expression"
+                                                                   (Maybe.Nothing)
+                                                                   (Type.render (Box.peek (InferredNodeType.type node)))
+                                                                   span))
+                      (Maybe.Nothing) ())))
+                (for [j 0 (Array.length (DefinitionTypes.bindings types))]
+                  (let [local (Array.unsafe-nth (DefinitionTypes.bindings types)
+                                                j)]
+                    (match (CoreProvenance.binding-span &spans
+                                                        (InferredBindingType.reference local))
+                      (Maybe.Just span)
+                        (Array.push-back! &locals
+                                          (SessionTypedEntity.init @"local"
+                                                                   (Maybe.Just
+                                                                     @(CoreRef.name (InferredBindingType.reference local)))
+                                                                   (Type.render
+                                                                     (Box.peek (InferredBindingType.type local)))
+                                                                   span))
+                      (Maybe.Nothing) ())))))
+          (Maybe.Nothing) ()))
+      (for [i 0 (Array.length &definitions)]
+        (let [definition (Array.unsafe-nth &definitions i)]
+          (Array.push-back! &forms
+                            (SessionTypedEntity.init @"definition"
+                                                     (Maybe.Just @(SessionDefInfo.name definition))
+                                                     @(SessionDefInfo.scheme definition)
+                                                     @(SessionDefInfo.span definition)))))
+      (CellReport.init forms definitions locals expressions roots)))
+
+  (doc infer-cell "infers the types of `input` against the session, without
+committing it, and returns them. If the input adds a diagnostic, the first one
+is returned as the error.")
+  (defn infer-cell [session input]
+    (match (with-cell session input false)
+      (Result.Error diagnostic) (Result.Error diagnostic)
+      (Result.Success program)
+        (Result.Success (cell-report &program (SourceInput.id input)))))
+
+  (doc infer-expanded-cell "infers the types of the cell `sourced`, whose syntax
+has already been expanded (see `infer-cell`).")
+  (defn infer-expanded-cell [session sourced]
+    (match (with-input session (expanded-input sourced))
+      (Result.Error diagnostic) (Result.Error diagnostic)
+      (Result.Success program)
+        (Result.Success
+          (cell-report &program
+                       &(expanded-name
+                         (SourceInput.id (SourcedSurfaceModule.input sourced)))))))
 
   (private compile-diagnostic)
   (hidden compile-diagnostic)
   (defn compile-diagnostic [error input]
-    (Diagnostic.init (String.copy (CompileError.phase error))
-                     (String.copy (CompileError.message error))
+    (Diagnostic.init @(CompileError.phase error)
+                     @(CompileError.message error)
                      (match-ref (CompileError.span error)
                        (Maybe.Just span) (Maybe.Just @span)
                        (Maybe.Nothing)
                          (Maybe.Just
-                           (SourceSpan.init (String.copy (SourceInput.id input))
+                           (SourceSpan.init @(SourceInput.id input)
                                             0
                                             (String.length (SourceInput.source input)))))))
 
-  (doc emit-mark! "prints the milliseconds since `since` for the step `name` to
-stderr, if `CARP_DEBUG_EMIT` is set.")
-  (private emit-mark!)
-  (hidden emit-mark!)
-  (defn emit-mark! [name since]
-    (match (IO.getenv "CARP_DEBUG_EMIT")
-      (Maybe.Just _)
-        (IO.errorln
-          &(fmt "emit %s: %.0f ms"
-                name
-                (Double./
-                  (Double.from-long
-                    (Uint64.to-long (Uint64.- (System.nanotime) since)))
-                  1000000.0)))
-      (Maybe.Nothing) ()))
-
-  (doc prepare-emit "fills the cache of the base's normalized inference traces,
-so the first cell does not have to.")
-  (defn prepare-emit [session]
-    (when (Int.= (Array.length (CompilerSession.analysis session)) 0)
-      (Array.push-back! (CompilerSession.analysis session)
-                        (InferenceAnalysis.normalize (CompilerSession.base-inferred session)))))
+  (private annotated-cell)
+  (hidden annotated-cell)
+  (doc annotated-cell "returns the program of `session` with the cell `input`
+added at the end, together with its module for lowering, which has the derived
+definitions and the inference results. If the cell adds a diagnostic, the first
+one is returned as the error.")
+  (defn annotated-cell [session input]
+    (match (with-input session input)
+      (Result.Error diagnostic) (Result.Error diagnostic)
+      (Result.Success program)
+        (match (Program.annotated &program)
+          (Maybe.Just annotated)
+            (do
+              (set! *source-map* (Program.provenance &program))
+              (Result.Success (Pair.init program annotated)))
+          (Maybe.Nothing)
+            (Result.Error
+              (session-diagnostic
+                @"the session's declarations cannot be prepared"
+                (Maybe.Nothing))))))
 
   (doc emit-cell "compiles `input` against the session to an executable C
 translation unit, without committing it. Each non-unit top-level result is
-printed. The lowering caches are filled and restored.")
+printed.")
   (defn emit-cell [session input]
-    (let [overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)]
-      (match (Surface.parse-input-diagnosed input)
-        (Result.Success parsed)
-          (match (MacroExpand.expand-module-against (SourcedSurfaceModule.module &parsed)
-                                                    (Rc.value-ref (SessionOverlay.expansion overlay)))
-            (Result.Success expanded)
-              (let-do [started (System.nanotime)
-                       _m0 (emit-mark! "expanded" started)
-                       sourced (SourcedSurfaceModule.init (SourceInput.copy input)
-                                                          expanded)
-                       allocator (IdAllocator.copy (SessionOverlay.node-allocator overlay))
-                       _m1 (emit-mark! "allocator-copied" started)]
-                (match (Resolve.module-with-provenance-against &sourced
-                                                               &allocator
-                                                               (SessionOverlay.resolution overlay))
-                  (Result.Success resolved)
-                    (let [origin (the (Maybe SourceSpan)
-                                      (Maybe.Just
-                                        (SourceSpan.init (String.copy (SourceInput.id input))
-                                                         0
-                                                         (String.length (SourceInput.source input)))))]
-                      (match (CarpCompiler.derive-module-for-inference-provenanced &resolved
-                                                                                   &allocator
-                                                                                   &origin
-                                                                                   (ResolveSnapshot.recursive-types (SessionOverlay.resolution overlay)))
-                        (Result.Success derived)
-                          (match (Infer.module-against-diagnosed (ProvenancedCoreModule.core &derived)
-                                                                 (ProvenancedCoreModule.provenance &derived)
-                                                                 (SessionOverlay.inferred overlay))
-                            (Result.Success inferred)
-                              (let-do [_m2 (emit-mark! "inferred" started)
-                                       _prepared (prepare-lowering-context! session
-                                                                            overlay)
-                                       resident-core (Array.unsafe-nth (CompilerSession.lowering-core session)
-                                                                       0)
-                                       resident-inferred (Array.unsafe-nth
-                                         (CompilerSession.lowering-inferred session)
-                                         0)
-                                       core-before (CoreIR.mark-module resident-core)
-                                       inferred-before (InferenceAnalysis.mark resident-inferred)
-                                       cell-inferred (InferenceAnalysis.normalize &inferred)
-                                       _core-extended (CoreIR.append-module! resident-core
-                                                                             (ProvenancedCoreModule.core &derived))
-                                       _m3 (emit-mark! "core-appended" started)
-                                       _inferred-extended (InferenceAnalysis.append! resident-inferred
-                                                                                     &cell-inferred)
-                                       _m4 (emit-mark! "analysis-appended"
-                                                       started)
-                                       compiled (CarpCompiler.compile-inferred-module-echoed resident-core
-                                                                                             resident-inferred)
-                                       _core-retracted (CoreIR.retract-module! resident-core
-                                                                               &core-before)
-                                       _inferred-retracted (InferenceAnalysis.retract! resident-inferred
-                                                                                       &inferred-before)]
-                                (match compiled
-                                  (Result.Success c)
-                                    (do
-                                      (emit-mark! "compiled" started)
-                                      (Result.Success c))
-                                  (Result.Error error)
-                                    (Result.Error (compile-diagnostic &error
-                                                                      input))))
-                            (Result.Error diagnostic) (Result.Error diagnostic))
-                        (Result.Error error)
-                          (Result.Error (compile-diagnostic &error input))))
-                  (Result.Error error)
-                    (Result.Error
-                      (Resolve.diagnostic &error (SourceInput.id input)))))
+    (match (annotated-cell session
+                           (ProgramInput.from-text @(SourceInput.id input)
+                                                   @(SourceInput.source input)
+                                                   true))
+      (Result.Error diagnostic) (Result.Error diagnostic)
+      (Result.Success found)
+        (let [annotated (Pair.b &found)]
+          (match (CarpCompiler.compile-inferred-module-echoed (AnnotatedModule.core annotated)
+                                                              (AnnotatedModule.inferred annotated))
+            (Result.Success c) (Result.Success c)
             (Result.Error error)
-              (Result.Error (expand-diagnostic &error (SourceInput.id input))))
-        (Result.Error diagnostic) (Result.Error diagnostic))))
+              (Result.Error (compile-diagnostic &error input))))))
 
-  (private definition-references)
-  (hidden definition-references)
-  (defn definition-references [provenance]
+  (private cell-references)
+  (hidden cell-references)
+  (defn cell-references [program name]
     (let-do [result (the (Array CoreRef) [])
-             definitions (CoreProvenance.definitions provenance)]
-      (for [i 0 (Array.length definitions)]
-        (Array.push-back! &result
-                          (CoreRef.copy
-                            (BindingProvenance.reference (Array.unsafe-nth definitions
-                                                                           i)))))
+             order (Program.definition-order program)]
+      (for [i 0 (Array.length order)]
+        (match (Program.definition program @(Array.unsafe-nth order i))
+          (Maybe.Just record)
+            (when (String.= &(input-name program (Rc.value-ref &record)) name)
+              (match (DefinitionRecord.global (Rc.value-ref &record))
+                (Maybe.Just reference) (Array.push-back! &result reference)
+                (Maybe.Nothing) ()))
+          (Maybe.Nothing) ()))
       result))
 
   (private reference-in?)
@@ -2217,137 +1316,88 @@ printed. The lowering caches are filled and restored.")
 
   (private mark-resident-symbols!)
   (hidden mark-resident-symbols!)
-  (defn mark-resident-symbols! [backend globals cell-definitions]
-    (let-do [identities (the (Map Int String) (Map.create))
-             resident (the (Array String) [])
+  (doc mark-resident-symbols! "marks as resident every instance in `backend`
+whose global is defined in an input of `program` other than the cell `name`.")
+  (defn mark-resident-symbols! [backend program name]
+    (let-do [resident (the (Array String) [])
              instances (BackendModule.symbols backend)]
-      (for [i 0 (Array.length globals)]
-        (let [reference (Array.unsafe-nth globals i)]
-          (Map.put! &identities (CoreRef.id reference) (CoreRef.name reference))))
       (for [i 0 (Array.length instances)]
-        (let [instance (Array.unsafe-nth instances i)
-              reference (Specialization.reference instance)]
-          (unless (reference-in? cell-definitions reference)
-            (match (Map.get-maybe &identities (CoreRef.id reference))
-              (Maybe.Nothing) ()
-              (Maybe.Just name)
-                (when (String.= &name (CoreRef.name reference))
-                  (Array.push-back! &resident @(Specialization.symbol instance)))))))
+        (let [instance (Array.unsafe-nth instances i)]
+          (match (Program.definition program
+                                     @(CoreRef.id (Specialization.reference instance)))
+            (Maybe.Just record)
+              (unless (String.=
+                  &(input-name program (Rc.value-ref &record))
+                  name)
+                (Array.push-back! &resident @(Specialization.symbol instance)))
+            (Maybe.Nothing) ())))
       (BackendModule.set-resident-symbols! backend resident)))
 
-  (doc lower-expanded-cell-with-known-namespaced "lowers the expanded `sourced`
-as `lower-cell-with-known-namespaced` does: it resolves, derives, infers,
-specializes, plans ownership and lowers it.")
+  (private lower-input)
+  (hidden lower-input)
+  (doc lower-input "lowers the cell `input` against the session (see
+`lower-cell-with-known-namespaced`). `source` is the text of the cell, which is
+used to locate an error that has no span of its own.")
+  (defn lower-input [session input source echo known namespace]
+    (match (annotated-cell session @input)
+      (Result.Error diagnostic) (Result.Error diagnostic)
+      (Result.Success found)
+        (let-do [program (Pair.a &found)
+                 annotated (Pair.b &found)
+                 cell-definitions (cell-references program
+                                                   (ProgramInput.name input))
+                 _namespace (Specialize.use-symbol-namespace! namespace
+                                                              &cell-definitions)
+                 lowered (CarpCompiler.lower-inferred-module-with-known (AnnotatedModule.core annotated)
+                                                                        (AnnotatedModule.inferred annotated)
+                                                                        echo
+                                                                        known)
+                 _cleared (Specialize.clear-symbol-namespace!)]
+          (match lowered
+            (Result.Success incremental)
+              (let-do [stable (the (Array Specialization) [])
+                       instances (IncrementalLowering.instances &incremental)]
+                (mark-resident-symbols!
+                  (IncrementalLowering.module &incremental)
+                  program
+                  (ProgramInput.name input))
+                (for [i 0 (Array.length instances)]
+                  (let [instance (Array.unsafe-nth instances i)]
+                    (unless (reference-in? &cell-definitions
+                                           (Specialization.reference instance))
+                      (Array.push-back! &stable @instance))))
+                (IncrementalLowering.set-instances! &incremental stable)
+                (Result.Success incremental))
+            (Result.Error error)
+              (Result.Error (compile-diagnostic &error source))))))
+
+  (doc lower-cell-with-known-namespaced "lowers `input` against the session,
+starting from the `known` instances, without committing it. If `echo` is true,
+top-level results are printed. The backend module holds the new instances only.
+`namespace` prefixes the symbols of the cell's definitions.")
+  (defn lower-cell-with-known-namespaced [session input echo known namespace]
+    (lower-input session
+                 &(ProgramInput.from-text @(SourceInput.id input)
+                                          @(SourceInput.source input)
+                                          true)
+                 input
+                 echo
+                 known
+                 namespace))
+
+  (doc lower-expanded-cell-with-known-namespaced "lowers the cell `sourced`,
+whose syntax has already been expanded (see `lower-cell-with-known-namespaced`).")
   (defn lower-expanded-cell-with-known-namespaced [session
                                                    sourced
                                                    echo
                                                    known
                                                    namespace]
-    (let [overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)
-          input (SourcedSurfaceModule.input sourced)]
-      (let-do [started (System.nanotime)
-               _m0 (emit-mark! "expanded" started)
-               allocator (IdAllocator.copy (SessionOverlay.node-allocator overlay))
-               _m1 (emit-mark! "allocator-copied" started)]
-        (match (Resolve.module-with-provenance-against sourced
-                                                       &allocator
-                                                       (SessionOverlay.resolution overlay))
-          (Result.Success resolved)
-            (let [origin (the (Maybe SourceSpan)
-                              (Maybe.Just
-                                (SourceSpan.init (String.copy (SourceInput.id input))
-                                                 0
-                                                 (String.length (SourceInput.source input)))))]
-              (match (CarpCompiler.derive-module-for-inference-provenanced &resolved
-                                                                           &allocator
-                                                                           &origin
-                                                                           (ResolveSnapshot.recursive-types (SessionOverlay.resolution overlay)))
-                (Result.Success derived)
-                  (match (Infer.module-against-diagnosed (ProvenancedCoreModule.core &derived)
-                                                         (ProvenancedCoreModule.provenance &derived)
-                                                         (SessionOverlay.inferred overlay))
-                    (Result.Success inferred)
-                      (let-do [_m2 (emit-mark! "inferred" started)
-                               _prepared (prepare-lowering-context! session
-                                                                    overlay)
-                               resident-core (Array.unsafe-nth (CompilerSession.lowering-core session)
-                                                               0)
-                               resident-inferred (Array.unsafe-nth
-                                 (CompilerSession.lowering-inferred session)
-                                 0)
-                               core-before (CoreIR.mark-module resident-core)
-                               inferred-before (InferenceAnalysis.mark resident-inferred)
-                               cell-inferred (InferenceAnalysis.normalize &inferred)
-                               _core-extended (CoreIR.append-module! resident-core
-                                                                     (ProvenancedCoreModule.core &derived))
-                               _m3 (emit-mark! "core-appended" started)
-                               _inferred-extended (InferenceAnalysis.append! resident-inferred
-                                                                             &cell-inferred)
-                               _m4 (emit-mark! "analysis-appended" started)
-                               cell-definitions (definition-references
-                                 (ProvenancedCoreModule.provenance &derived))
-                               _namespace (Specialize.use-symbol-namespace! namespace
-                                                                            &cell-definitions)
-                               lowered (CarpCompiler.lower-inferred-module-with-known resident-core
-                                                                                      resident-inferred
-                                                                                      echo
-                                                                                      known)
-                               _namespace-cleared (Specialize.clear-symbol-namespace!)
-                               _core-retracted (CoreIR.retract-module! resident-core
-                                                                       &core-before)
-                               _inferred-retracted (InferenceAnalysis.retract! resident-inferred
-                                                                               &inferred-before)]
-                        (match lowered
-                          (Result.Success incremental)
-                            (let-do [_resident (mark-resident-symbols!
-                                       (IncrementalLowering.module &incremental)
-                                       (ResolveSnapshot.globals (SessionOverlay.resolution overlay))
-                                       &cell-definitions)
-                                     stable (the (Array Specialization) [])
-                                     instances (IncrementalLowering.instances &incremental)]
-                              ;; Cell definition IDs are allocated in
-                              ;; the resolver's global space, not the
-                              ;; expression allocator's ID space. Use
-                              ;; explicit definition provenance rather
-                              ;; than comparing unrelated watermarks.
-                              (for [i 0 (Array.length instances)]
-                                (let [instance (Array.unsafe-nth instances i)]
-                                  (unless (reference-in? &cell-definitions
-                                                         (Specialization.reference instance))
-                                    (Array.push-back! &stable @instance))))
-                              (emit-mark! "lowered" started)
-                              (IncrementalLowering.set-instances! &incremental
-                                                                  stable)
-                              (Result.Success incremental))
-                          (Result.Error error)
-                            (Result.Error (compile-diagnostic &error input))))
-                    (Result.Error diagnostic) (Result.Error diagnostic))
-                (Result.Error error)
-                  (Result.Error (compile-diagnostic &error input))))
-          (Result.Error error)
-            (Result.Error (Resolve.diagnostic &error (SourceInput.id input)))))))
-
-  (doc lower-cell-with-known-namespaced "lowers `input` against the session,
-starting from the `known` instances, without committing it. If `echo` is true,
-top-level results are printed. The backend module holds the new instances only.
-The returned cache must only be committed once the backend has published and run
-the cell. `namespace` prefixes the symbols of this cell's definitions.")
-  (defn lower-cell-with-known-namespaced [session input echo known namespace]
-    (let [overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)]
-      (match (Surface.parse-input-diagnosed input)
-        (Result.Success parsed)
-          (match (MacroExpand.expand-module-against (SourcedSurfaceModule.module &parsed)
-                                                    (Rc.value-ref (SessionOverlay.expansion overlay)))
-            (Result.Success expanded)
-              (lower-expanded-cell-with-known-namespaced session
-                                                         &(SourcedSurfaceModule.init @input
-                                                                                     expanded)
-                                                         echo
-                                                         known
-                                                         namespace)
-            (Result.Error error)
-              (Result.Error (expand-diagnostic &error (SourceInput.id input))))
-        (Result.Error diagnostic) (Result.Error diagnostic))))
+    (lower-input session
+                 &(expanded-input sourced)
+                 (SourcedSurfaceModule.input sourced)
+                 echo
+                 known
+                 namespace))
 
   (doc lower-cell-with-known "lowers `input` as
 `lower-cell-with-known-namespaced` does, without a symbol namespace.")
@@ -2373,77 +1423,127 @@ without committing it, and prints each non-unit top-level result.")
 top-level results.")
   (defn lower-cell-plain [session input] (lower-cell-with session input false))
 
-  (doc infer-expanded-cell "resolves, validates and infers the expanded
-`sourced`, and reports the types. It does not derive. The node allocator
-advances.")
-  (defn infer-expanded-cell [session sourced]
-    (let [overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)
-          input (SourcedSurfaceModule.input sourced)]
-      (match (Resolve.module-with-provenance-against sourced
-                                                     (SessionOverlay.node-allocator overlay)
-                                                     (SessionOverlay.resolution overlay))
-        (Result.Success resolved)
-          (match (Validate.type-declarations-knowing (ProvenancedCoreModule.core &resolved)
-                                                     (ResolveSnapshot.recursive-types (SessionOverlay.resolution overlay)))
-            (Maybe.Just error)
-              (Result.Error
-                (compile-diagnostic
-                  &(CompileError.init @"validate"
-                                      @(ValidateError.message &error)
-                                      (CoreProvenance.definition-span
-                                        (ProvenancedCoreModule.provenance &resolved)
-                                        (ValidateError.constructor &error)))
-                  input))
+  (private ownership-requests)
+  (hidden ownership-requests)
+  (defn ownership-requests [inferred reference]
+    (let-do [requests (the (Array SpecializationRequest) [])]
+      (for [i 0 (Array.length (InferredModule.calls inferred))]
+        (let [call (Array.unsafe-nth (InferredModule.calls inferred) i)]
+          (when (CoreIR.same-ref? (CallSite.reference call) reference)
+            (Array.push-back! &requests
+                              (SpecializationRequest.init @call
+                                                          @"session ownership query")))))
+      (when (Array.empty? &requests)
+        (let [environment (InferredModule.environment inferred)]
+          (for [i 0 (Array.length environment)]
+            (let [binding (Array.unsafe-nth environment i)]
+              (when (CoreIR.same-ref? (SchemeBinding.reference binding)
+                                      reference)
+                (Array.push-back! &requests
+                                  (SpecializationRequest.init
+                                    (CallSite.init -1
+                                                   @reference
+                                                   @(TypeScheme.body (SchemeBinding.scheme binding))
+                                                   (Maybe.Nothing))
+                                    @"session ownership query")))))))
+      requests))
+
+  (private action-context)
+  (hidden action-context)
+  (defn action-context [action]
+    (match-ref action
+      (OwnershipAction.Move site _ _ _) @(OwnershipSite.context site)
+      (OwnershipAction.Borrow site _ _) @(OwnershipSite.context site)
+      (OwnershipAction.Delete site _ _) @(OwnershipSite.context site)))
+
+  (private target-ownership-actions)
+  (hidden target-ownership-actions)
+  (defn target-ownership-actions [plan provenance reference]
+    (let-do [contexts (the (Array Int) [])
+             plan-contexts (OwnershipPlan.contexts plan)
+             result (the (Array SpannedOwnershipAction) [])]
+      (for [i 0 (Array.length plan-contexts)]
+        (match-ref (Array.unsafe-nth plan-contexts i)
+          (OwnershipContext.Definition candidate _ _)
+            (when (CoreIR.same-ref? candidate reference)
+              (Array.push-back! &contexts i))
+          _ ()))
+      (let [spanned (Ownership.spanned-actions plan provenance)]
+        (for [i 0 (Array.length &spanned)]
+          (let [action (Array.unsafe-nth &spanned i)]
+            (when (Array.contains? &contexts
+                                   &(action-context (SpannedOwnershipAction.action action)))
+              (Array.push-back! &result @action)))))
+      result))
+
+  (private find-reference)
+  (hidden find-reference)
+  (defn find-reference [program name]
+    (let-do [found (the (Maybe CoreRef) (Maybe.Nothing))
+             order (Program.definition-order program)]
+      (for [i 0 (Array.length order)]
+        (match (Program.definition program @(Array.unsafe-nth order i))
+          (Maybe.Just record)
+            (match (DefinitionRecord.global (Rc.value-ref &record))
+              (Maybe.Just reference)
+                (when (String.= (CoreRef.name &reference) name)
+                  (set! found (Maybe.Just reference)))
+              (Maybe.Nothing) ())
+          (Maybe.Nothing) ()))
+      found))
+
+  (doc ownership "specializes and plans the ownership of the definition `name`,
+and returns its moves, borrows and deletes with their spans.")
+  (defn ownership [session name]
+    (let [program (CompilerSession.program session)]
+      (match (find-reference program name)
+        (Maybe.Nothing)
+          (Result.Error
+            (session-diagnostic
+              (fmt "unknown session definition `%s`" name)
+              (Maybe.Nothing)))
+        (Maybe.Just reference)
+          (match (Program.annotated program)
             (Maybe.Nothing)
-              (match (Infer.module-against-diagnosed (ProvenancedCoreModule.core &resolved)
-                                                     (ProvenancedCoreModule.provenance &resolved)
-                                                     (SessionOverlay.inferred overlay))
-                (Result.Success inferred)
-                  (Result.Success
-                    (report input
-                            (ProvenancedCoreModule.core &resolved)
-                            &inferred
-                            (ProvenancedCoreModule.provenance &resolved)))
-                (Result.Error diagnostic) (Result.Error diagnostic)))
-        (Result.Error error)
-          (Result.Error (Resolve.diagnostic &error (SourceInput.id input))))))
-
-  (doc infer-cell "expands, resolves and infers `input` against the session,
-without committing it, and reports the types. It does not derive. The node
-allocator advances.")
-  (defn infer-cell [session input]
-    (let [overlay (Array.unsafe-nth (CompilerSession.overlay session) 0)]
-      (match (Surface.parse-input-diagnosed input)
-        (Result.Success parsed)
-          (match (MacroExpand.expand-module-against (SourcedSurfaceModule.module &parsed)
-                                                    (Rc.value-ref (SessionOverlay.expansion overlay)))
-            (Result.Success expanded)
-              (infer-expanded-cell session
-                                   &(SourcedSurfaceModule.init @input expanded))
-            (Result.Error error)
-              (Result.Error (expand-diagnostic &error (SourceInput.id input))))
-        (Result.Error diagnostic) (Result.Error diagnostic)))))
-
-(defmodule Session
-  (doc remove-inputs "removes the inputs `ids` together and checks that the rest
-still resolves. Inputs that depend on each other can be removed together.")
-  (sig remove-inputs
-       (Fn [(Ref CompilerSession) (Ref (Array String))] (Result () Diagnostic)))
-  (defn remove-inputs [session ids]
-    (let-do [current (Array.unsafe-nth (CompilerSession.overlay session) 0)
-             inputs (SessionOverlay.inputs current)
-             references (SessionOverlay.references current)
-             kept (the (Array SourceInput) [])
-             kept-references (the (Array (Maybe CoreRef)) [])
-             next-id @(Array.unsafe-nth
-               (IdAllocator.cell (SessionOverlay.node-allocator current))
-               0)]
-      (for [i 0 (Array.length inputs)]
-        (unless-do (Array.contains? ids
-                                    (SourceInput.id (Array.unsafe-nth inputs i)))
-          (Array.push-back! &kept (SourceInput.copy (Array.unsafe-nth inputs i)))
-          (Array.push-back! &kept-references @(Array.unsafe-nth references i))))
-      (match (rebuild-overlay session &kept &kept-references next-id)
-        (Result.Error error) (Result.Error error)
-        (Result.Success rebuilt)
-          (do (set-overlay! session rebuilt) (Result.Success ()))))))
+              (Result.Error
+                (session-diagnostic
+                  @"the session's declarations cannot be prepared"
+                  (Maybe.Nothing)))
+            (Maybe.Just annotated)
+              (let [core (AnnotatedModule.core &annotated)
+                    inferred (AnnotatedModule.inferred &annotated)
+                    provenance (Program.provenance program)
+                    requests (ownership-requests inferred &reference)]
+                (if (Array.empty? &requests)
+                  (Result.Error
+                    (Diagnostic.init @"specialize"
+                                     (fmt "no inferred specialization for `%s`"
+                                          name)
+                                     (CoreProvenance.binding-span &provenance
+                                                                  &reference)))
+                  (match (Specialize.module-with core inferred &requests)
+                    (Result.Error error)
+                      (Result.Error
+                        (Diagnostic.init @"specialize"
+                                         @(SpecializeError.message &error)
+                                         (CoreProvenance.binding-span &provenance
+                                                                      &reference)))
+                    (Result.Success specialized)
+                      (match (Ownership.prepare &specialized
+                                                &(OwnershipClassify.facts-from-module core))
+                        (Result.Error error)
+                          (Result.Error
+                            (Diagnostic.init @"ownership"
+                                             @(OwnershipError.message &error)
+                                             (CoreProvenance.binding-span &provenance
+                                                                          &reference)))
+                        (Result.Success plan)
+                          (Result.Success
+                            (OwnershipReport.init @name
+                                                  (match (type-of session
+                                                                  &reference)
+                                                    (Maybe.Just scheme) scheme
+                                                    (Maybe.Nothing) @"")
+                                                  (target-ownership-actions &plan
+                                                                            &provenance
+                                                                            &reference))))))))))))

@@ -8,21 +8,21 @@
 language worker uses it, and others only while the worker is paused. `engine`
 is the REPL engine that sources are analysed against. `epoch` is the session
 revision of the session data. That data is `candidates`, the completion
-candidates, `type-heads`, the known type heads, and `roots`, the bindings of
-earlier results. `failure` says why sources cannot be analysed, if they cannot.
-`document` and `revision` identify the source analysed last. `syntax`, `models`
-and `analyses` hold its parsed source, semantic model and analysis.")
+candidates of the session, and `results`, the input that declares the retained
+results. `failure` says why sources cannot be analysed, if they cannot.
+`document` and `revision` identify the source analysed last. `syntax`,
+`programs` and `analyses` hold its parsed source, the program it was analysed
+in and its analysis.")
 (deftype ReplLanguageContext
   [engine (Ptr ReplEngineState)
    epoch Long
    document String
    revision Long
    syntax (Array EditingSurfaceModule)
-   models (Array EditingModel)
+   programs (Array Program)
    analyses (Array ReplAnalysis)
    candidates (Array Candidate)
-   type-heads (Array ResolvedTypeHead)
-   roots (Array (Box SurfaceNode))
+   results String
    failure (Maybe String)])
 
 (defmodule ReplLanguage
@@ -158,209 +158,191 @@ and `analyses` hold its parsed source, semantic model and analysis.")
             (unless (cancelled) (publish-editing! request reply publish))))
       (ignore (WorkBudget.end!))))
 
-  (private compile-documentation!)
-  (hidden compile-documentation!)
-  (defn compile-documentation! [context binding lines]
-    (match-ref (SourceLexicalBinding.identity binding)
-      (SourceLexicalIdentity.Local _) ()
-      (SourceLexicalIdentity.Cell identity)
-        (let [engine (Pointer.to-ref @(ReplLanguageContext.engine context))
-              overlay (Array.unsafe-nth
-                (CompilerSession.overlay (ReplEngineState.session engine))
-                0)
-              expansion (Rc.value-ref (SessionOverlay.expansion overlay))
-              name (SourceLexicalBinding.name binding)]
-          (match (CtEval.lookup-status (ExpandSnapshot.state expansion)
-                                       (ExpandScope.frame (ExpandSnapshot.scope expansion))
-                                       name)
-            (CtEnvLookup.Found cell)
-              (when (Int.= @identity @(CellId.index &cell))
-                (append-documentation! (ReplLanguageContext.candidates context)
-                                       name
-                                       lines))
-            _ ()))))
+  (private result-declarations)
+  (hidden result-declarations)
+  (doc result-declarations "returns source that declares each retained result of
+`engine` as a global of its type. A primitive is declared by value and anything
+else by reference, because that is the type a result has in the code that uses
+it.")
+  (defn result-declarations [engine]
+    (let-do [lines (the (Array String) [])
+             values (ReplEngineState.results engine)]
+      (for [i 0 (Array.length values)]
+        (let-do [value (Array.unsafe-nth values i)
+                 type (if (ReplValues.primitive? (ReplValue.type value))
+                   @(ReplValue.type value)
+                   (fmt "(Ref %s)" (ReplValue.type value)))]
+          (Array.push-back! &lines
+                            (fmt "(register _%d %s)"
+                                 @(ReplValue.number value)
+                                 &type))
+          (when (Int.= i (Int.dec (Array.length values)))
+            (Array.push-back! &lines (fmt "(register _ %s)" &type)))))
+      (String.join "\n" &lines)))
 
-  (private runtime-documentation!)
-  (hidden runtime-documentation!)
-  (defn runtime-documentation! [context reference lines]
-    (let [engine (Pointer.to-ref @(ReplLanguageContext.engine context))
-          overlay (Array.unsafe-nth
-            (CompilerSession.overlay (ReplEngineState.session engine))
-            0)
-          globals (ResolveSnapshot.globals (SessionOverlay.resolution overlay))]
-      (for [i 0 (Array.length globals)]
-        (when (CoreIR.same-ref? reference (Array.unsafe-nth globals i))
-          (append-documentation! (ReplLanguageContext.candidates context)
-                                 (CoreRef.name reference)
-                                 lines)))))
+  (private result-name?)
+  (hidden result-name?)
+  (doc result-name? "checks whether `name` is the name of a retained result,
+`_` or `_` and a number.")
+  (defn result-name? [name]
+    (or (String.= name "_")
+        (and (String.starts-with? name "_")
+             (and (Int.> (String.length name) 1)
+                  (Char.num? (String.char-at name 1))))))
 
-  (private runtime-reply)
-  (hidden runtime-reply)
-  (private append-documentation!)
-  (hidden append-documentation!)
-  (defn append-documentation! [candidates name lines]
-    (for [i 0 (Array.length candidates)]
-      (let [candidate (Array.unsafe-nth candidates i)]
-        (when (String.= name (Candidate.name candidate))
-          (match-ref (Candidate.documentation candidate)
-            (Maybe.Nothing) ()
-            (Maybe.Just text) (Array.push-back! lines @text))))))
+  (private role-kind)
+  (hidden role-kind)
+  (doc role-kind "returns the highlight kind for the name `name` with the role
+`role`, if it is highlighted at all.")
+  (defn role-kind [role name]
+    (cond
+      (String.= role "syntax") (Maybe.Just (ReplHighlightKind.Syntax))
+      (String.= role "macro") (Maybe.Just (ReplHighlightKind.Macro))
+      (or (String.= role "type") (String.= role "type parameter"))
+        (Maybe.Just (ReplHighlightKind.Type))
+      (String.= role "parameter") (Maybe.Just (ReplHighlightKind.Parameter))
+      (or (String.= role "local") (String.= role "pattern"))
+        (Maybe.Just (ReplHighlightKind.Local))
+      (or (String.= role "function") (String.= role "value"))
+        (Maybe.Just
+          (cond
+            (result-name? name) (ReplHighlightKind.Result)
+            (String.= role "function") (ReplHighlightKind.Function)
+            (ReplHighlightKind.Value)))
+      (Maybe.Nothing)))
+
+  (private add-semantic!)
+  (hidden add-semantic!)
+  (doc add-semantic! "adds to `analysis` a highlight for each name in the source
+`source` that `program` has a role for.")
+  (defn add-semantic! [analysis program source]
+    (let-do [roles (ProgramQuery.roles program (ReplAnalysis.document analysis))
+             highlights (ReplAnalysis.highlights analysis)]
+      (for [i 0 (Array.length &roles)]
+        (let [use (Array.unsafe-nth &roles i)
+              span (SourceUse.span use)
+              start @(SourceSpan.start span)
+              end @(SourceSpan.end span)]
+          (when (and (Int.<= 0 start)
+                     (and (Int.<= start end) (Int.<= end (String.length source))))
+            (match (role-kind (SourceUse.role use)
+                              &(String.byte-slice source start end))
+              (Maybe.Just kind)
+                (Array.push-back! highlights
+                                  (ReplHighlight.init (ReplRange.init start end)
+                                                      kind))
+              (Maybe.Nothing) ()))))))
+
+  (private add-diagnostics!)
+  (hidden add-diagnostics!)
+  (defn add-diagnostics! [analysis diagnostics]
+    (for [i 0 (Array.length diagnostics)]
+      (let [diagnostic (Array.unsafe-nth diagnostics i)]
+        (Array.push-back! (ReplAnalysis.diagnostics analysis)
+                          (ReplDiagnostic.init
+                            (match-ref (Diagnostic.span diagnostic)
+                              (Maybe.Nothing) (Maybe.Nothing)
+                              (Maybe.Just span)
+                                (if (String.= (SourceSpan.source-id span)
+                                              (ReplAnalysis.document analysis))
+                                  (Maybe.Just
+                                    (ReplRange.init @(SourceSpan.start span)
+                                                    @(SourceSpan.end span)))
+                                  (Maybe.Nothing)))
+                            (ReplSeverity.Error)
+                            @(Diagnostic.message diagnostic))))))
+
+  (private documentation!)
+  (hidden documentation!)
+  (doc documentation! "adds to `lines` the documentation of `name`, a type if
+`type` is true and a global otherwise, if it has any.")
+  (defn documentation! [engine name type lines]
+    (let [session (ReplEngineState.session engine)]
+      (if type
+        (match (Session.type-documentation session name)
+          (Maybe.Just text) (Array.push-back! lines text)
+          (Maybe.Nothing) ())
+        (match (Session.doc session name)
+          (Maybe.Just info)
+            (unless (String.empty? (DocInfo.documentation &info))
+              (Array.push-back! lines @(DocInfo.documentation &info)))
+          (Maybe.Nothing) ()))))
 
   (private editing-reply)
   (hidden editing-reply)
-  (private type-reply)
-  (hidden type-reply)
-  (defn type-reply [context request scope]
-    (let-do [editing (Array.unsafe-nth (ReplLanguageContext.syntax context) 0)
-             model (Array.unsafe-nth (ReplLanguageContext.models context) 0)
+  (doc editing-reply "answers a completion or documentation request, using the
+program the source was analysed in. Documentation describes the name at the
+cursor. In a qualified name that is the part the cursor is on, or the last part
+if the cursor is after the name. Completion returns the names that can be
+completed there.")
+  (defn editing-reply [context request]
+    (let-do [engine (Pointer.to-ref @(ReplLanguageContext.engine context))
+             editing (Array.unsafe-nth (ReplLanguageContext.syntax context) 0)
              word (ReplLanguageSyntax.word (EditingSurfaceModule.syntax editing)
                                            @(ReplLanguageRequest.cursor request))
-             heads @(ReplLanguageContext.type-heads context)
-             pending (ResolutionObservations.type-heads (EditingModel.observations model))
+             document (ReplLanguageRequest.document request)
+             cursor @(ReplLanguageRequest.cursor request)
              names (the (Array String) [])
              lines (the (Array String) [])
              documentation (match-ref (ReplLanguageRequest.operation request)
                (ReplQuery.Documentation) true
                _ false)]
-      (for [i 0 (Array.length pending)]
-        (let [head (Array.unsafe-nth pending i)]
-          (TypeCatalogue.add! &heads
-                              (ResolvedTypeHead.name head)
-                              @(ResolvedTypeHead.arity head))))
-      (when @(ReplWord.active &word)
-        (if documentation
-          (match (SessionEditing.scope-at model
-                                          @(ReplLanguageRequest.cursor request))
-            (Maybe.Nothing)
-              (Array.push-back! &lines
-                                @"type scope unavailable in partial analysis")
-            (Maybe.Just runtime-scope)
-              (match (Resolve.query-type (EditingModel.observations model)
-                                         &runtime-scope
-                                         (ReplWord.name &word))
-                (Result.Error error)
-                  (Array.push-back! &lines @(ResolveError.message &error))
-                (Result.Success type)
-                  (match-ref &type
-                    (CoreType.Variable _)
-                      (Array.push-back! &lines
-                                        (fmt "%s : type parameter"
-                                             (ReplWord.name &word)))
-                    _
-                      (let-do [identity (TypeCatalogue.name &type)
-                               known false]
-                        (for [i 0 (Array.length &heads)]
-                          (when (String.=
-                              (ResolvedTypeHead.name (Array.unsafe-nth &heads i))
-                              &identity)
-                            (set! known true)))
-                        (if known
-                          (do
-                            (Array.push-back! &lines
-                                              (fmt "%s : type"
-                                                   (ReplWord.name &word)))
-                            (let [engine (Pointer.to-ref @(ReplLanguageContext.engine context))]
-                              (match (Session.type-documentation (ReplEngineState.session engine)
-                                                                 &identity)
-                                (Maybe.Nothing) ()
-                                (Maybe.Just text) (Array.push-back! &lines text))))
+      (when (and @(ReplWord.active &word)
+                 (not (Array.empty? (ReplLanguageContext.programs context))))
+        (let [program (Array.unsafe-nth (ReplLanguageContext.programs context) 0)]
+          (cond
+            (ProgramQuery.quoted? program document cursor)
+              (Array.push-back! &lines @"quoted syntax")
+            documentation
+              (match (ProgramQuery.describe program
+                                            document
+                                            (Int.max @(ReplWord.start &word)
+                                                     (Int.min cursor
+                                                              (Int.dec @(ReplWord.end &word)))))
+                (Maybe.Just described)
+                  (let-do [name (ProgramDescription.name &described)
+                           type (ProgramDescription.type &described)]
+                    (Array.push-back! &lines
+                                      (fmt "%s : %s"
+                                           name
+                                           (if (String.empty? type)
+                                             "type unavailable in partial analysis"
+                                             type)))
+                    (documentation! engine name (String.= type "type") &lines))
+                (Maybe.Nothing)
+                  (let [candidates (ProgramQuery.complete program
+                                                          document
+                                                          cursor
+                                                          (ReplWord.name &word))]
+                    (for [i 0 (Array.length &candidates)]
+                      (let [candidate (Array.unsafe-nth &candidates i)]
+                        (when-do (String.= (ProgramCandidate.name candidate)
+                                           (ReplWord.name &word))
                           (Array.push-back! &lines
-                                            (fmt "unknown type %s"
-                                                 (ReplWord.name &word))))))))
-          (do
-            (for [i 0 (Array.length &heads)]
-              (let [name (ResolvedTypeHead.name (Array.unsafe-nth &heads i))]
-                (match (SessionEditing.scope-at model
-                                                @(ReplLanguageRequest.cursor request))
-                  (Maybe.Nothing) ()
-                  (Maybe.Just runtime-scope)
-                    (match (Resolve.type-spelling (EditingModel.observations model)
-                                                  &runtime-scope
-                                                  name)
-                      (Maybe.Nothing) ()
-                      (Maybe.Just spelling)
-                        (when (and
-                            (String.starts-with? &spelling
-                                                 (ReplWord.prefix &word))
-                            (not (Array.contains? &names &spelling)))
-                          (Array.push-back! &names spelling))))))
-            (let [parameters (SourceCompileScope.locals scope)]
-              (for [i 0 (Array.length parameters)]
-                (let [parameter (Array.unsafe-nth parameters i)
-                      name (SourceLexicalBinding.name parameter)
-                      introducing (match-ref (SourceLexicalBinding.declaration parameter)
-                        (Maybe.Nothing) false
-                        (Maybe.Just span)
-                          (and
-                            (Int.= @(SourceSpan.start span)
-                                   @(ReplWord.start &word))
-                            (Int.= @(SourceSpan.end span) @(ReplWord.end &word))))]
-                  (when (and (not introducing)
-                             (String.starts-with? name (ReplWord.prefix &word)))
-                    (Array.push-back! &names @name)))))
-            (for [i 0 (Int.min 8 (Array.length &names))]
-              (Array.push-back! &lines
-                                (fmt "%s : type" (Array.unsafe-nth &names i)))))))
+                                            (fmt "%s : %s"
+                                                 (ProgramCandidate.name candidate)
+                                                 (ProgramCandidate.detail candidate)))
+                          (documentation! engine
+                                          (ProgramCandidate.name candidate)
+                                          (String.= (ProgramCandidate.detail candidate)
+                                                    "type")
+                                          &lines))))))
+            (let [candidates (ProgramQuery.complete program
+                                                    document
+                                                    cursor
+                                                    (ReplWord.prefix &word))]
+              (for [i 0 (Array.length &candidates)]
+                (let-do [candidate (Array.unsafe-nth &candidates i)]
+                  (Array.push-back! &names @(ProgramCandidate.name candidate))
+                  (when (Int.< (Array.length &lines) 8)
+                    (Array.push-back! &lines
+                                      (fmt "%s : %s"
+                                           (ProgramCandidate.name candidate)
+                                           (ProgramCandidate.detail candidate))))))))))
       (ReplEditingReply.init @(ReplWord.start &word)
                              @(ReplWord.end &word)
                              names
-                             (String.join "
-" &lines))))
-
-  (defn editing-reply [context request]
-    (let [model (Array.unsafe-nth (ReplLanguageContext.models context) 0)
-          editing (Array.unsafe-nth (ReplLanguageContext.syntax context) 0)
-          word (ReplLanguageSyntax.word (EditingSurfaceModule.syntax editing)
-                                        @(ReplLanguageRequest.cursor request))]
-      (match (SessionEditing.compile-scope-at model
-                                              @(ReplLanguageRequest.cursor request))
-        (Maybe.Nothing) (runtime-reply context request)
-        (Maybe.Just scope)
-          (if (match-ref (SourceCompileScope.context &scope)
-              (SourceContext.Type) true
-              _ false)
-            (type-reply context request &scope)
-            (let-do [names (the (Array String) [])
-                     lines (the (Array String) [])
-                     documentation (match-ref (ReplLanguageRequest.operation request)
-                       (ReplQuery.Documentation) true
-                       _ false)
-                     _context (match-ref (SourceCompileScope.context &scope)
-                       (SourceContext.Evaluation) ()
-                       (SourceContext.Quoted)
-                         (Array.push-back! &lines @"quoted syntax")
-                       (SourceContext.Type)
-                         (Array.push-back! &lines
-                                           @"type namespace queries are unavailable"))
-                     visible (if @(ReplWord.active &word)
-                       (SessionEditing.compile-visible model
-                                                       &scope
-                                                       (if documentation
-                                                         (ReplWord.name &word)
-                                                         (ReplWord.prefix &word)))
-                       [])]
-              (for [i 0 (Array.length &visible)]
-                (let [binding (Array.unsafe-nth &visible i)
-                      name (SourceLexicalBinding.name binding)]
-                  (if documentation
-                    (when-do (String.= name (ReplWord.name &word))
-                      (Array.push-back! &lines
-                                        (fmt "%s : %s"
-                                             name
-                                             (SourceLexicalBinding.role binding)))
-                      (compile-documentation! context binding &lines))
-                    (do
-                      (Array.push-back! &names @name)
-                      (when (Int.< (Array.length &lines) 8)
-                        (Array.push-back! &lines
-                                          (fmt "%s : %s"
-                                               name
-                                               (SourceLexicalBinding.role binding))))))))
-              (ReplEditingReply.init @(ReplWord.start &word)
-                                     @(ReplWord.end &word)
-                                     names
-                                     (String.join "
-" &lines)))))))
+                             (String.join "\n" &lines))))
 
   (private prepare-source!)
   (hidden prepare-source!)
@@ -377,7 +359,7 @@ and `analyses` hold its parsed source, semantic model and analysis.")
                        @(ReplLanguageContext.revision context))))]
       (when-do fresh
         (ReplLanguageContext.set-syntax! context [])
-        (ReplLanguageContext.set-models! context [])
+        (ReplLanguageContext.set-programs! context [])
         (ReplLanguageContext.set-analyses! context [])
         (ReplLanguageContext.set-document! context
                                            @(ReplLanguageRequest.document request))
@@ -388,19 +370,8 @@ and `analyses` hold its parsed source, semantic model and analysis.")
           (ReplLanguageContext.set-candidates! context
                                                (Session.complete (ReplEngineState.session engine)
                                                                  ""))
-          (ReplLanguageContext.set-type-heads! context
-                                               (Session.type-heads (ReplEngineState.session engine)))
-          (match (alias-bindings engine)
-            (Result.Success bindings)
-              (do
-                (ReplLanguageContext.set-roots! context bindings)
-                (ReplLanguageContext.set-failure! context (Maybe.Nothing)))
-            (Result.Error error)
-              (ReplLanguageContext.set-failure! context
-                                                (Maybe.Just
-                                                  (fmt
-                                                    "result alias environment unavailable: %s"
-                                                    (Diagnostic.message &error))))))
+          (ReplLanguageContext.set-results! context (result-declarations engine))
+          (ReplLanguageContext.set-failure! context (Maybe.Nothing)))
         (let-do [input (SourceInput.init @(ReplLanguageRequest.document request)
                                          @(ReplLanguageRequest.source request))
                  editing (Surface.editing-input &input)
@@ -423,6 +394,7 @@ and `analyses` hold its parsed source, semantic model and analysis.")
         (publish
           (ReplLanguageUpdate.Analysis
             @(Array.unsafe-nth (ReplLanguageContext.analyses context) 0))))))
+
   (private analyze-request)
   (hidden analyze-request)
   (doc backend "answers the language request `request`. Host commands are
@@ -472,209 +444,33 @@ only. Other sources get a syntax analysis and then a semantic one. Sources over
                                 []
                                 []
                                 []
-                                []
-                                []
+                                @""
                                 (Maybe.Nothing))))
 
   (doc dispose "frees a context made by `create`.")
   (defn dispose [context]
     (let [-owned (Pointer.to-value context)] (Pointer.free context)))
 
-  (private alias-bindings)
-  (hidden alias-bindings)
-  (defn alias-bindings [engine]
-    (let [source (fmt "[%s]"
-                      &(ReplValues.aliases (ReplEngineState.results engine)))
-          input (SourceInput.init @"repl:aliases" source)]
-      (match (Surface.parse-input-diagnosed &input)
-        (Result.Error error) (Result.Error error)
-        (Result.Success parsed)
-          (let-do [node @(Box.peek
-                     (Array.unsafe-nth
-                       (SurfaceModule.forms (SourcedSurfaceModule.module &parsed))
-                       0))]
-            (Surface.reanchor! &node &(SurfaceSpan.anywhere))
-            (match-ref (SurfaceNode.form &node)
-              (SurfaceForm.Array bindings) (Result.Success @bindings)
-              _
-                (Result.Error
-                  (Diagnostic.init @"repl"
-                                   @"invalid result alias environment"
-                                   (Maybe.Nothing))))))))
-
-  (private global-kind)
-  (hidden global-kind)
-  (defn global-kind [candidates name]
-    (let-do [kind (ReplHighlightKind.Value)]
-      (for [i 0 (Array.length candidates)]
-        (let [candidate (Array.unsafe-nth candidates i)]
-          (when (String.= name (Candidate.name candidate))
-            (set! kind
-                  (match-ref (Candidate.kind candidate)
-                    (SessionDefKind.Function) (ReplHighlightKind.Function)
-                    (SessionDefKind.External) (ReplHighlightKind.External)
-                    (SessionDefKind.Interface) (ReplHighlightKind.Interface)
-                    (SessionDefKind.Value) (ReplHighlightKind.Value)
-                    (SessionDefKind.Other label)
-                      (cond
-                        (String.= label "macro") (ReplHighlightKind.Macro)
-                        (String.= label "type") (ReplHighlightKind.Type)
-                        (String.= label "constructor")
-                          (ReplHighlightKind.Function)
-                        (ReplHighlightKind.Value)))))))
-      kind))
-
-  (private reference-kind)
-  (hidden reference-kind)
-  (defn reference-kind [model candidates reference]
-    (let [role (SessionEditing.role-of model reference)]
-      (cond
-        (String.= &role "result") (ReplHighlightKind.Result)
-        (String.= &role "parameter") (ReplHighlightKind.Parameter)
-        (not @(CoreRef.global reference)) (ReplHighlightKind.Local)
-        (SessionEditing.function? model reference) (ReplHighlightKind.Function)
-        (global-kind candidates (CoreRef.name reference)))))
-
-  (private add-semantic!)
-  (hidden add-semantic!)
-  (defn add-semantic! [analysis model candidates]
-    (let-do [highlights (ReplAnalysis.highlights analysis)
-             surface (EditingModel.surface-uses model)
-             uses (ResolutionObservations.uses (EditingModel.observations model))]
-      (for [i 0 (Array.length surface)]
-        (let [fact (Array.unsafe-nth surface i)
-              span (SourceSemanticFact.span fact)]
-          (Array.push-back! highlights
-                            (ReplHighlight.init
-                              (ReplRange.init @(SourceSpan.start span)
-                                              @(SourceSpan.end span))
-                              (let [role (SourceSemanticFact.role fact)]
-                                (cond
-                                  (String.= role "type")
-                                    (ReplHighlightKind.Type)
-                                  (String.= role "macro")
-                                    (ReplHighlightKind.Macro)
-                                  (String.= role "compile-time-function")
-                                    (ReplHighlightKind.Function)
-                                  (String.= role "compile-time-parameter")
-                                    (ReplHighlightKind.Parameter)
-                                  (String.= role "compile-time-local")
-                                    (ReplHighlightKind.Local)
-                                  (String.= role "compile-time-value")
-                                    (ReplHighlightKind.Value)
-                                  (ReplHighlightKind.Syntax)))))))
-      (for [i 0 (Array.length uses)]
-        (let [fact (Array.unsafe-nth uses i)
-              span (ResolvedSourceUse.span fact)
-              role (ResolvedSourceUse.role fact)]
-          (Array.push-back! highlights
-                            (ReplHighlight.init
-                              (ReplRange.init @(SourceSpan.start span)
-                                              @(SourceSpan.end span))
-                              (cond
-                                (String.= role "syntax")
-                                  (ReplHighlightKind.Syntax)
-                                (String.= role "function-declaration")
-                                  (ReplHighlightKind.Function)
-                                (match-ref (ResolvedSourceUse.reference fact)
-                                  (Maybe.Just reference)
-                                    (reference-kind model candidates reference)
-                                  (Maybe.Nothing)
-                                    (global-kind candidates
-                                                 (ResolvedSourceUse.name fact))))))))))
-
-  (private add-diagnostics!)
-  (hidden add-diagnostics!)
-  (defn add-diagnostics! [analysis diagnostics]
-    (for [i 0 (Array.length diagnostics)]
-      (let [diagnostic (Array.unsafe-nth diagnostics i)]
-        (Array.push-back! (ReplAnalysis.diagnostics analysis)
-                          (ReplDiagnostic.init
-                            (match-ref (Diagnostic.span diagnostic)
-                              (Maybe.Nothing) (Maybe.Nothing)
-                              (Maybe.Just span)
-                                (if (String.= (SourceSpan.source-id span)
-                                              (ReplAnalysis.document analysis))
-                                  (Maybe.Just
-                                    (ReplRange.init @(SourceSpan.start span)
-                                                    @(SourceSpan.end span)))
-                                  (Maybe.Nothing)))
-                            (ReplSeverity.Error)
-                            @(Diagnostic.message diagnostic))))))
-
-  (private description)
-  (hidden description)
-  (defn description [model reference name]
-    (match (SessionEditing.type-of model reference)
-      (Maybe.Just text) (fmt "%s : %s" name &text)
-      (Maybe.Nothing) (fmt "%s : type unavailable in partial analysis" name)))
-
-  (private editing-reply)
-  (hidden editing-reply)
-  (defn runtime-reply [context request]
-    (let-do [editing (Array.unsafe-nth (ReplLanguageContext.syntax context) 0)
-             word (ReplLanguageSyntax.word (EditingSurfaceModule.syntax editing)
-                                           @(ReplLanguageRequest.cursor request))
-             cursor @(ReplLanguageRequest.cursor request)
-             names (the (Array String) [])
-             lines (the (Array String) [])]
-      (when (and @(ReplWord.active &word)
-                 (not (Array.empty? (ReplLanguageContext.models context))))
-        (let [model (Array.unsafe-nth (ReplLanguageContext.models context) 0)]
-          (match (if (match-ref (ReplLanguageRequest.operation request)
-                (ReplQuery.Documentation) true
-                _ false)
-              (SessionEditing.reference-at model
-                                           @(ReplWord.start &word)
-                                           @(ReplWord.end &word))
-              (the (Maybe CoreRef) (Maybe.Nothing)))
-            (Maybe.Just reference)
-              (do
-                (Array.push-back! &lines
-                                  (description model
-                                               &reference
-                                               (ReplWord.name &word)))
-                (runtime-documentation! context &reference &lines))
-            (Maybe.Nothing)
-              (match (SessionEditing.scope-at model cursor)
-                (Maybe.Nothing)
-                  (Array.push-back! &lines
-                                    @"lexical scope unavailable in partial analysis")
-                (Maybe.Just scope)
-                  (let [visible (Resolve.visible-names (EditingModel.observations model)
-                                                       &scope
-                                                       (if (match-ref (ReplLanguageRequest.operation request)
-                                                           (ReplQuery.Documentation)
-                                                             true
-                                                           _ false)
-                                                         (ReplWord.name &word)
-                                                         (ReplWord.prefix &word)))]
-                    (for [i 0 (Array.length &visible)]
-                      (let [candidate (Array.unsafe-nth &visible i)
-                            name (ResolvedSourceCandidate.name candidate)
-                            reference (ResolvedSourceCandidate.reference candidate)]
-                        (match-ref (ReplLanguageRequest.operation request)
-                          (ReplQuery.Complete)
-                            (do
-                              (Array.push-back! &names @name)
-                              (when (Int.< (Array.length &lines) 8)
-                                (Array.push-back! &lines
-                                                  (description model
-                                                               reference
-                                                               name))))
-                          (ReplQuery.Documentation)
-                            (when-do (String.= name (ReplWord.name &word))
-                              (Array.push-back! &lines
-                                                (description model
-                                                             reference
-                                                             name))
-                              (runtime-documentation! context reference &lines))
-                          _ ()))))))))
-      (ReplEditingReply.init @(ReplWord.start &word)
-                             @(ReplWord.end &word)
-                             names
-                             (String.join "
-" &lines))))
+  (private analysed)
+  (hidden analysed)
+  (doc analysed "returns the session's program with the retained results
+declared and the source of `editing` added after them as a cell, together with
+that source.")
+  (defn analysed [context editing]
+    (let-do [engine (Pointer.to-ref @(ReplLanguageContext.engine context))
+             input (EditingSurfaceModule.input editing)
+             inputs (the (Array ProgramInput) [])]
+      (unless (String.empty? (ReplLanguageContext.results context))
+        (Array.push-back! &inputs
+                          (ProgramInput.from-text @"repl:results"
+                                                  @(ReplLanguageContext.results context)
+                                                  true)))
+      (Array.push-back! &inputs
+                        (ProgramInput.init @(SourceInput.id input)
+                                           @(SourceInput.source input)
+                                           (InputUse.Cell)
+                                           (Maybe.Just @(EditingSurfaceModule.module editing))))
+      (Session.analysis (ReplEngineState.session engine) &inputs)))
 
   (defn analyze-request [pointer request cancelled publish]
     (let-do [context (Pointer.to-ref pointer)
@@ -701,30 +497,29 @@ only. Other sources get a syntax analysis and then a semantic one. Sources over
                                               (or (cancelled)
                                                   (Long.> (ReplNative.now)
                                                           deadline))))]
-          (when (Array.empty? (ReplLanguageContext.models context))
-            (let-do [model (SessionEditing.analyze (ReplEngineState.session engine)
-                                                   (Array.unsafe-nth (ReplLanguageContext.syntax context)
-                                                                     0)
-                                                   (ReplLanguageContext.roots context)
-                                                   "result")
+          (when (Array.empty? (ReplLanguageContext.programs context))
+            (let-do [editing (Array.unsafe-nth (ReplLanguageContext.syntax context)
+                                               0)
+                     program (analysed context editing)
+                     diagnostics (Program.all-diagnostics &program)
                      analysis (Array.unsafe-nth (ReplLanguageContext.analyses context)
                                                 0)]
               (add-semantic! analysis
-                             &model
-                             (ReplLanguageContext.candidates context))
+                             &program
+                             (SourceInput.source (EditingSurfaceModule.input editing)))
               (unless (WorkBudget.stopped?)
-                (add-diagnostics! analysis (EditingModel.diagnostics &model)))
+                (add-diagnostics! analysis &diagnostics))
               (ReplAnalysis.set-state! analysis
                                        (cond
                                          (WorkBudget.stopped?)
                                            (ReplAnalysisState.Unavailable (stopped-reason deadline))
-                                         (and @(EditingModel.complete &model)
+                                         (and (Array.empty? &diagnostics)
                                               (match-ref (ReplAnalysis.completeness analysis)
                                                 (ReplCompleteness.Complete) true
                                                 _ false))
                                            (ReplAnalysisState.Ready)
                                          (ReplAnalysisState.Partial)))
-              (Array.push-back! (ReplLanguageContext.models context) model)))
+              (Array.push-back! (ReplLanguageContext.programs context) program)))
           (unless-do (cancelled)
             (publish
               (ReplLanguageUpdate.Analysis

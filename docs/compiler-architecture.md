@@ -1,16 +1,15 @@
 # compiler phase boundaries
 
-the compiler uses one preparation path and one concrete lowering path.
-`CarpCompiler` remains the facade for existing callers; semantic passes live in
-the libraries that own their inputs and invariants.
+the compiler uses one preparation path, the program, and one concrete lowering
+path. `CarpCompiler` is the facade for callers; semantic passes live in the
+libraries that own their inputs and invariants.
 
 ```mermaid
 flowchart TD
-    Loaded[loaded surface module] --> Frontend[CompilerFrontend: expand, resolve, validate, derive, infer]
-    Frontend --> Annotated[AnnotatedModule: core plus inference]
-    Annotated --> Types[type tooling]
+    Inputs[inputs: files and cells, in order] --> Program[Program: read, expand, declare, resolve, derive, infer]
+    Program --> Queries[ProgramQuery: editor queries]
+    Program --> Annotated[AnnotatedModule: core plus inference]
     Annotated --> Planning[driver: specialization and ownership fixed point]
-    Warm[warm session: resident core and normalized traces] --> Planning
     Planning --> Plans[ownership tooling]
     Planning --> Symbols[BackendSymbolSelection: native tables and echo plan]
     Symbols --> Lowering[BackendLower: ownership rewriting and lambda lifting]
@@ -21,17 +20,21 @@ flowchart TD
 
 ## preparation
 
-`carp-frontend/carp-frontend.carp` loads the reader, expansion, resolution,
-inference, derivation, and validation libraries. it has no backend dependency.
-batch lowering, library compilation, and ownership tooling call its common
-`infer-module-with`. this path owns validation and phase-tagged diagnostics,
-including the check for duplicate global identities after derivation.
+`carp-program` builds a program from its inputs. it reads them, follows their
+loads, expands them one unit at a time (a unit is a top-level form, or one form
+in the body of a `(defmodule Name ...)`), collects their declarations, resolves
+each definition, derives the definitions that the types need, and infers types.
+every phase recovers from errors and stores its results per input, form and
+definition, and `Program.with-inputs` reuses the results that an edit cannot
+affect (see `carp-program/README.md`). the batch compiler (`load-program` in
+`driver-load.carp`), sessions, the REPL and the language server all start from
+a program. `CarpCompiler.annotate-program` turns a program without diagnostics
+into an `AnnotatedModule` for lowering. `carp-frontend` keeps the source map
+and the phase-tagged errors that the drivers print.
 
-derivation is separate from orchestration. its pass order remains semantic:
-accessors precede copies, copies precede deletes, and generic string fallbacks
-precede concrete generic closure. `DeriveContext` contains each invocation’s
-identity policy and the ids of generated string functions. those fields no
-longer live in process globals or require temporary global policy changes.
+derivation is separate from orchestration. `Derive.type-definitions` derives
+the definitions of one type at a time, from facts about the whole program, and
+the program stores the derived definitions of each type with the type.
 registered foreign-type derivation belongs to this same library.
 
 concrete field-type instantiation belongs to `CoreInstantiation`, an optional
@@ -39,24 +42,18 @@ bridge between core ir and the type algebra. derivation, specialization, c
 layout, and llvm layout share one structural walk. their variable lookup policies
 retain distinct binding precedence, recovery, and diagnostics. binding storage
 is borrowed; inference retains its own fresh-variable and lifetime conversion.
-ownership classification uses this bridge too, preserving its variable-zero
-recovery for unresolved declared types.
 
 ## owned handoffs
 
-preparation consumes intermediate modules at function boundaries so an earlier
-full-program representation does not remain alive through later phases.
-`CoreIR.index-call-sites` consumes its input and replaces only functions,
-values, and roots. the ten unchanged declaration arrays keep their storage.
-a derivation preserving provenance returns its constructed module directly.
-generic closure passes its owned module and optional inference base directly
-to the preparation result builder. plain lowering likewise returns the backend
-directly; incremental lowering builds the result that also owns an instance
-cache. neither path relies on product-type patterns in the reference compiler.
+the program stores records, not a module. `Program.annotated` assembles the
+module for lowering from the records once per compile, and the later phases
+consume intermediate modules at function boundaries, so an earlier full-program
+representation does not stay alive through later phases. plain lowering returns
+the backend directly; incremental lowering builds the result that also owns an
+instance cache.
 
-`RefLift` belongs to ownership preparation. its source-map identity policy is
-an explicit argument to `module-with-source-map`; the standalone `module`
-entry uses owner-local generated ids. the pass no longer reads driver state.
+`RefLift` belongs to ownership preparation. the locals it creates get fresh
+ids, and it reads no driver state.
 
 backend lowering retains lambda lifting's module and closure array in their
 owned pair. cleanup borrows the pair's fields and replaces each body expression
@@ -82,10 +79,9 @@ resolved plan and its index are released before backend materialization.
 the driver creates one `SpecializeContext` for each fixed core/inference
 input and shares its indexes across named roots, ownership-closure rounds,
 and echo demands. each specialization call owns temporary work separately:
-its normalized types, dispatch memo, and worklist buckets are released before
+its instance buckets, trace positions and dispatch memo are released before
 ownership planning. context and work travel as separate references, so the
-ownership checker can track their lifetimes. normalized-type slots are lazy
-and untouched slots own no boxed types.
+ownership checker can track their lifetimes.
 
 the driver owns the specialization/ownership fixed point. ownership reports
 concrete delete requirements; capture analysis adds copier and deleter demands
@@ -148,28 +144,24 @@ batch, rooted library, and incremental lowering use the same ownership closure,
 echo augmentation, symbol resolution, and backend handoff. their differences
 are explicit roots, known concrete instances, and echo policy.
 
-## inference and session storage
+## program storage
 
-`carp-infer/analysis.carp` owns trace normalization, joining, and append-only
-checkpoints. `NormalizedAnalysis` has no solver substitution. joining accepts
-normalized inputs; joining raw results first applies each result’s own
-substitution. ordinary batch inference retains its substitution unchanged.
-the session caches normalized base analysis once and only normalizes its small
-transient delta on warm lowering.
+a program stores the types of each definition on the definition's record, fully
+substituted, so records inferred in different runs can be combined without
+further work (`Program.inferred-module`). versions of a program share the
+records that an edit did not affect, through `Rc`, and a record is immutable
+once a program holds it. a session is a program together with the inputs
+committed to it; a query derives a program with its cell added and discards it
+afterwards.
 
-core storage likewise belongs to `CoreIR`. sessions coordinate core and inference
-checkpoints and retract both after successful or failed transient lowering.
-marks support nested append-only transactions on the same resident value;
-they do not restore edits to pre-existing entries.
+ids are unique in the process (`CoreIR.fresh-id!`), and a global keeps its id
+from one version of a program to the next (`CoreIR.global-id`). no c name is
+built from an id, so the c that a program compiles to does not depend on what
+the process compiled before.
 
-## state and compatibility
+## state
 
-the compiler and session facade entry points retain their existing arguments
-and results. internal derivation passes now require a `DeriveContext`, and
-`CoreIR.index-call-sites` takes an owned module instead of a reference.
-
-this establishes invocation-owned derivation state and read-only planning
-analysis. other services still carry process state, including expansion,
-resolution, specialization naming defaults, source maps, and backend emission. they still
-require serialized invocations; this change does not make the whole compiler
+services still carry process state, including expansion, resolution's
+per-definition records, specialization naming defaults, source maps, and
+backend emission. they require serialized invocations; the compiler is not
 concurrent.
