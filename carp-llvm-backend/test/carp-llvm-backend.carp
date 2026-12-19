@@ -453,6 +453,109 @@ answer
     (Result.Error error)
       (do (IO.errorln (BackendError.message &error)) (globals-failure))))
 
+;; --- debug scopes for bodies whose root has no source position ---
+
+; returns the ids of the roots of the function bodies, global initializers and
+; top-level expressions of `backend`
+(defn root-ids [backend]
+  (let-do [ids (the (Array Int) [])
+           declarations (BackendModule.declarations backend)
+           roots (BackendModule.roots backend)]
+    (for [i 0 (Array.length declarations)]
+      (match-ref (Array.unsafe-nth declarations i)
+        (BackendDeclaration.Function _ _ _ body)
+          (Array.push-back! &ids (Specialize.expression-id (Box.peek body)))
+        (BackendDeclaration.Global _ _ initializer)
+          (Array.push-back! &ids
+                            (Specialize.expression-id (Box.peek initializer)))
+        _ ()))
+    (for [i 0 (Array.length roots)]
+      (Array.push-back! &ids
+                        (Specialize.expression-id (Box.peek (Array.unsafe-nth roots
+                                                                              i)))))
+    ids))
+
+; positions every node of the last resolution except the roots of `backend`, as
+; lowering leaves a body whose root it made itself
+(defn install-rootless-line-map! [backend]
+  (let-do [map (BackendLineMap.empty)
+           nodes &*provenance-nodes*
+           roots (root-ids backend)]
+    (for [i 0 (Array.length nodes)]
+      (let [id @(NodeProvenance.id (Array.unsafe-nth nodes i))]
+        (unless (Array.contains? &roots &id)
+          (BackendLineMap.put! &map id "examples/globals.carp" 7 3))))
+    (BackendModule.set-line-map! backend map)))
+
+; returns the symbol of the global `name`, found like `find-function-symbol`
+(defn find-global-symbol [backend name]
+  (let-do [declarations (BackendModule.declarations backend)
+           encoded (CAbi.component name)
+           prefix (fmt "C%d_%s__" (String.length &encoded) &encoded)
+           found @""]
+    (for [i 0 (Array.length declarations)]
+      (match-ref (Array.unsafe-nth declarations i)
+        (BackendDeclaration.Global symbol _ _)
+          (when (String.starts-with? symbol &prefix)
+            (set! found (String.copy symbol)))
+        _ ()))
+    found))
+
+(deftype RootlessRun [verify String
+                      ir String
+                      bump String
+                      answer String])
+
+; emits the globals program with a rootless line map, and returns what the
+; verifier says, the IR, and the symbols of `bump` and `answer`
+(defn run-rootless [backend]
+  (let-do [_map (install-rootless-line-map! backend)
+           ctx (LLVM.context-create)
+           builder (LLVM.builder-create ctx)
+           mod (LLVM.module-create (String.cstr &@"rootless") ctx)
+           _init (do
+             (ignore (LLVM.initialize-native-target))
+             (ignore (LLVM.initialize-native-asm-printer))
+             0)
+           triple (LLVM.default-target-triple)
+           tm (LLVM.create-target-machine
+             (LLVM.target-from-triple (String.cstr &triple))
+             (String.cstr &triple)
+             (String.cstr &@"")
+             (String.cstr &@"")
+             LLVM.codegen-level-default
+             LLVM.reloc-pic
+             LLVM.codemodel-default)
+           td (LLVM.create-target-data-layout tm)
+           _setup (do
+             (LLVM.set-target mod (String.cstr &triple))
+             (LLVM.set-module-data-layout mod td)
+             0)
+           verify (match (LLVMBackend.emit-module ctx builder mod td backend)
+             (Result.Success _) (LLVM.verify-module mod)
+             (Result.Error message) message)
+           result (RootlessRun.init verify
+                                    (LLVM.print-module mod)
+                                    (find-function-symbol backend "bump")
+                                    (find-global-symbol backend "answer"))]
+    (LLVM.dispose-target-data td)
+    (LLVM.dispose-target-machine tm)
+    (LLVM.module-dispose mod)
+    (LLVM.builder-dispose builder)
+    (LLVM.context-dispose ctx)
+    result))
+
+(def rootless-run
+  (match (lower-to-backend &globals-source)
+    (Result.Success backend) (run-rootless &backend)
+    (Result.Error error)
+      (RootlessRun.init @(BackendError.message &error) @"" @"" @"")))
+
+(defn has-subprogram? [run symbol]
+  (and (not (String.empty? symbol))
+       (contains-text? (RootlessRun.ir run)
+                       &(fmt "!DISubprogram(name: \"%s\"" symbol))))
+
 ;; --- the template tier: deftemplate via the C shim ---
 
 (deftype TemplateRun
@@ -970,6 +1073,16 @@ answer
     44
     @(GlobalsRun.bump &globals-run)
     "globals: set! on a global from a function (bump == 44)")
+  (assert-equal test
+    ""
+    (RootlessRun.verify &rootless-run)
+    "debug info passes the verifier when the root of a body has no position")
+  (assert-true test
+    (has-subprogram? &rootless-run (RootlessRun.bump &rootless-run))
+    "a function whose root has no position has a subprogram")
+  (assert-true test
+    (has-subprogram? &rootless-run (RootlessRun.answer &rootless-run))
+    "a global initializer whose root has no position has a subprogram")
   (assert-true test
     @(TemplateRun.emitted &strings-run)
     "strings: llvm backend emits string literals with no errors")
