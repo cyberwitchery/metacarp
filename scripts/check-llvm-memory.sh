@@ -2,9 +2,11 @@
 # Run the LLVM backend's memory fixtures under both backends.
 #
 # Each fixture in carp-llvm-backend/test/memory is built with --log-memory by
-# metacarp and by metacarp --emit llvm. A fixture exits non-zero when its own
-# Debug.memory-balance check fails, and both drivers must print the same
-# output, so a delete one backend places and the other drops fails here (#79).
+# metacarp, by metacarp --emit llvm, and by metacarp --emit llvm -g. A fixture
+# exits non-zero when its own Debug.memory-balance check fails, and every build
+# must print the same output, so a delete one backend places and the other drops
+# fails here (#79). The -g build also has to get its debug info past the LLVM
+# verifier, for the program and the Core it loads.
 set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -29,8 +31,12 @@ trap 'rm -rf "$work_dir"' EXIT
 failed=0
 for fixture in "$fixture_dir"/*.carp; do
   name=$(basename "$fixture" .carp)
-  for lane in c llvm; do
-    if [[ "$lane" == c ]]; then compiler=("$metacarp"); else compiler=("$metacarp" --emit llvm); fi
+  for lane in c llvm llvm-debug; do
+    case "$lane" in
+      c) compiler=("$metacarp") ;;
+      llvm) compiler=("$metacarp" --emit llvm) ;;
+      llvm-debug) compiler=("$metacarp" --emit llvm -g) ;;
+    esac
     # -x builds into ./out, so each lane gets its own directory
     mkdir -p "$work_dir/$lane"
     # the programs' output is compared; the build's diagnostics (clang
@@ -46,13 +52,15 @@ for fixture in "$fixture_dir"/*.carp; do
       failed=1
     fi
   done
-  if ! diff -u "$work_dir/$name.c.out" "$work_dir/$name.llvm.out" \
-    >"$work_dir/$name.diff"
-  then
-    printf '[fail] %s: the drivers disagree\n' "$name"
-    sed 's/^/       /' "$work_dir/$name.diff"
-    failed=1
-  fi
+  for lane in llvm llvm-debug; do
+    if ! diff -u "$work_dir/$name.c.out" "$work_dir/$name.$lane.out" \
+      >"$work_dir/$name.$lane.diff"
+    then
+      printf '[fail] %s: the c and %s builds disagree\n' "$name" "$lane"
+      sed 's/^/       /' "$work_dir/$name.$lane.diff"
+      failed=1
+    fi
+  done
 done
 
 exit "$failed"
