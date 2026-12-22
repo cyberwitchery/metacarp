@@ -481,23 +481,29 @@ backends, and `test_a_c_macro_gets_each_argument_once_and_as_an_lvalue` in
 
 **before changing.** `RefLift.extract-operand`, and `hoist-node` in the backend.
 
-### 22. a delete moves to the last use of a value only if nothing can still hold a borrow of it [semantic]
+### 22. a delete moves to the last use of a value only if everything that can hold a borrow of it is known [semantic]
 
-**invariant.** `Ownership.delete-movable?` looks at every value bound in the
-`let` chain that mentions the binder. the delete stays at the end of the scope if
-the type of one of them can hold a borrow, or if evaluating it can store one: a
-`set!`, a call that is given a reference to something that can hold a borrow, or
-any raw pointer. a type registered without fields can hold anything. a `Ptr` in a
-type of indirections with a deleter, such as `Box`, is memory the type owns.
+**invariant.** `Ownership.holders-of` walks the values bound in the `let` chain
+after the binder. a binding joins the holders if its value mentions one and its
+type can hold a borrow, and the delete goes after the last mention of any holder.
+the delete stays at the end of the scope if a value that mentions a holder can
+store a borrow elsewhere: with a `set!`, with a call that is given a reference to
+something that can hold one, or as a raw pointer. a type registered without
+fields can hold anything. a `Ptr` in a type of indirections with a deleter, such
+as `Box`, is memory the type owns.
 
-**failure mode.** the value is freed while something still reads it. nothing is
-reported at compile time, and the program often prints the right text anyway,
-because freed memory keeps its content until it is used again.
+**failure mode.** if a holder is missed, the value is freed while something still
+reads it. nothing is reported at compile time, and the program often prints the
+right text anyway, because freed memory keeps its content until it is used
+again. if too much counts as a holder, programs hold all their large values at
+once, and no test of behaviour notices.
 
-**enforced by.** `carp-llvm-backend/test/memory/kept-borrow.carp`, which
-allocates a value of the same size before each read, and the sanitizer job.
+**enforced by.** `kept-borrow.carp` and `early-delete.carp` in
+`carp-llvm-backend/test/memory`. the first allocates a value of the same size
+before each read, and the second reads the memory balance inside the scope. the
+sanitizer job covers the reference corpus.
 
-**before changing.** `type-keeps-borrow-in?`, `stores-borrow?` and
+**before changing.** `type-keeps-borrow-in?`, `stores-borrow?`, `holders-of` and
 `insert-delete-at-last-use`. a no about a type is only remembered once the
 outermost question is answered, because a type can contain itself.
 

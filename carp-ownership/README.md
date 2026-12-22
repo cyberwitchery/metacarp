@@ -58,11 +58,12 @@ it (the let, the set! site, the branch body), so the backend can tell a
 set!-site delete from a scope-exit delete on the same binder. `match-ref`
 branches borrow and never schedule deletes.
 
-a delete runs when the scope ends, or after the last use of the value if no
-borrow of it can be left by then (`Ownership.delete-movable?`). a borrow can be
-left in the value of a later `let`, in a place that evaluating it writes to, or
-in a raw pointer, which has no lifetime and so counts as in use until the scope
-ends.
+a delete runs after the last use of the value and of everything that can hold a
+borrow of it, so a function that works on several large values one after the
+other holds one at a time. `Ownership.holders-of` follows the borrows through the
+later `let`s of the scope by the types of their values. the delete stays at the
+end of the scope if a borrow can be somewhere else: in a place that a `set!` or
+a call writes to, or in a raw pointer, which has no lifetime.
 
 ## argument order
 

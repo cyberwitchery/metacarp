@@ -6,13 +6,13 @@ translation unit. it is two stages in one library:
 `BackendLower` rewrites specialized bodies into emission shape: array literals
 are hoisted out of value positions (anf-style, freed after use unless
 consumed), the ownership plan's deletes are inserted at the expression that
-consumes each one — let scopes, or the last use in a chain of `let`s if
-`Ownership.delete-movable?` finds that no borrow can outlive it, `set!` sites (evaluate the new value, delete
-the old, assign), by-value match branch exits, function exits for parameters —
-wildcard pattern slots with a deleter are bound to fresh locals so their
-payloads can be freed, capturing lambdas are lifted into closure functions
-with heap-allocated environments, and top-level results are echoed through
-their `str` implementations when the driver asks.
+consumes each one — let scopes, or the last use of a value and of its borrows
+if `Ownership.holders-of` can follow them, `set!` sites (evaluate the new
+value, delete the old, assign), by-value match branch exits, function exits for
+parameters — wildcard pattern slots with a deleter are bound to fresh locals so
+their payloads can be freed, capturing lambdas are lifted into closure
+functions with heap-allocated environments, and top-level results are echoed
+through their `str` implementations when the driver asks.
 
 `CBackend` renders the result: struct/sum-type layouts with unit members
 elided, pattern-binding extraction, the parameterized primitive templates
