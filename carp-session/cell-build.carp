@@ -1,0 +1,453 @@
+(load "carp-session.carp")
+
+(doc CellRuntimeUse "is where the compiled runtime of a cell build came from.
+`Cached` was in the cache already. `Compiled` was compiled for this build.")
+(deftype CellRuntimeUse
+  (Cached [])
+  (Compiled []))
+
+(doc CellBuilder "holds what `Session.build-cell` needs to build cells. `cache`
+is the directory of the compiled runtimes, `core-dir` the directory of the
+runtime headers and `flags` the flags of every clang call. `compiler` is what
+clang says about its version and target.")
+(deftype CellBuilder [cache String
+                      core-dir String
+                      flags String
+                      compiler String])
+
+(doc CellBuild "describes a finished cell build. `runtime` is where the runtime
+came from. The others are times in milliseconds: `emit-ms` for making the C,
+`runtime-ms` for finding or compiling the runtime, `compile-ms` for compiling
+the cell and `link-ms` for linking the executable.")
+(deftype CellBuild
+  [runtime CellRuntimeUse
+   emit-ms Double
+   runtime-ms Double
+   compile-ms Double
+   link-ms Double])
+
+(doc CellRuntime "is a compiled runtime in the cache. `directory` holds its
+files. If `split` is false, its headers have state of their own, so it has no
+object file and every cell compiles the functions of the headers again.")
+(deftype CellRuntime [directory String
+                      split Bool])
+
+(doc CellGlobals "is what the headers of a runtime define besides functions.
+`names` holds the global variables that other files can see. `private-state` is
+whether there are variables that only one object file can see.")
+(deftype CellGlobals [names (Array String)
+                      private-state Bool])
+
+(doc CellBuilder "compiles the C of cells and keeps the compiled runtime.
+
+Most of the time that clang takes for a cell goes into the runtime headers,
+which define their functions instead of only declaring them. So the headers are
+compiled once, to a precompiled header and an object file with the functions,
+and a cell is compiled with the one and linked with the other. The functions can
+still be inlined into the cell.
+
+The cache has a file `<hash>.entry` for each runtime, which names the directory
+of the runtime and holds the key that it was compiled for. A directory does not
+change after its entry is written, so processes can share a cache.")
+(defmodule CellBuilder
+  (private rename-file)
+  (hidden rename-file)
+  (register rename-file (Fn [(Ptr CChar) (Ptr CChar)] Int) "rename")
+
+  (private remove-directory)
+  (hidden remove-directory)
+  (register remove-directory (Fn [(Ptr CChar)] Int) "rmdir")
+
+  (hidden elapsed-ms)
+  (defn elapsed-ms [since]
+    (Double./
+      (Double.from-long (Uint64.to-long (Uint64.- (System.nanotime) since)))
+      1000000.0))
+
+  (private failure)
+  (hidden failure)
+  (defn failure [phase message]
+    (Diagnostic.init @phase message (the (Maybe SourceSpan) (Maybe.Nothing))))
+
+  (doc quote-argument "quotes `value` as one shell argument.")
+  (defn quote-argument [value]
+    (let-do [buffer (StringBuf.create)]
+      (StringBuf.append-char &buffer \')
+      (for [i 0 (String.length value)]
+        (let [c (String.char-at value i)]
+          (if (Char.= c \')
+            (StringBuf.append-str &buffer "'\\''")
+            (StringBuf.append-char &buffer c))))
+      (StringBuf.append-char &buffer \')
+      (StringBuf.into-string buffer)))
+
+  (private run)
+  (hidden run)
+  (doc run "runs the shell command `command`, which writes to `log` what it has
+to say. If the command fails, that is the message of the error.")
+  (defn run [phase command log]
+    (let-do [status (System.system
+               &(fmt "{ %s; } > %s 2>&1" command &(quote-argument log)))
+             said (Result.from-success (IO.read-file log) @"")]
+      (compiler-remove-file log)
+      (if (Int.= status 0)
+        (Result.Success said)
+        (Result.Error
+          (failure phase
+                   (if (String.empty? &said) (fmt "failed: %s" command) said))))))
+
+  (private unique-suffix)
+  (hidden unique-suffix)
+  (defn unique-suffix []
+    (fmt "%d-%s" (compiler-process-id) &(Uint64.str (System.nanotime))))
+
+  (doc create "creates a builder that keeps compiled runtimes in the directory
+`cache`, which it makes if necessary, and compiles against the runtime headers
+in `core-dir`. `optimize` and `log-memory` mean what `--optimize` and
+`--log-memory` mean to the compiler. `flags` holds more flags for clang, written
+as in a shell. The flags in `CARP_EXTRA_CFLAGS` are added to them.")
+  (defn create [cache core-dir optimize log-memory flags]
+    (let-do [all [(if optimize @"-O3 -D NDEBUG" @"")
+                  (if log-memory @"-D LOG_MEMORY" @"")
+                  (fmt "-I . -I %s" &(quote-argument core-dir))
+                  (String.join " " flags)
+                  (Maybe.from (IO.getenv "CARP_EXTRA_CFLAGS") @"")]
+             log (fmt "%s/clang-%s.log" cache &(unique-suffix))]
+      (if (Int./= 0 (System.system &(fmt "mkdir -p %s" &(quote-argument cache))))
+        (Result.Error
+          (failure "cache" (fmt "cannot make the directory %s" cache)))
+        (match (run "clang" "clang --version && pwd" &log)
+          (Result.Success compiler)
+            (Result.Success
+              (CellBuilder.init @cache @core-dir (String.join " " &all) compiler))
+          (Result.Error error) (Result.Error error)))))
+
+  (private all-flags)
+  (hidden all-flags)
+  (doc all-flags "returns the flags of `builder` followed by those that
+compile-time code asked for.")
+  (defn all-flags [builder]
+    (fmt "%s %s"
+         (CellBuilder.flags builder)
+         &(String.join " " &(CtEval.collected-cflags))))
+
+  (private runtime-key)
+  (hidden runtime-key)
+  (doc runtime-key "returns the text that identifies a compiled runtime:
+everything that decides what clang makes of `includes`, except for the contents
+of the headers. Clang checks those itself when it reads a precompiled header.")
+  (defn runtime-key [builder flags includes] (String.join "
+" &[(fmt "metacarp %s, session api %d" version (Session.api-version))
+    @(CellBuilder.compiler builder)
+    @flags
+    @includes]))
+
+  (private word-in?)
+  (hidden word-in?)
+  (defn word-in? [words word] (Array.contains? words word))
+
+  (doc globals-of "reads the global variables that the LLVM IR `ir` defines. It
+returns `Nothing` if a name cannot be written in C.")
+  (defn globals-of [ir]
+    (let-do [names (the (Array String) [])
+             private-state false
+             writable true
+             lines (String.lines ir)]
+      (for [i 0 (Array.length &lines)]
+        (let [line (Array.unsafe-nth &lines i)]
+          ;; @name = <linkage and other words> global|constant <type> <value>
+          (when (and (String.starts-with? line "@")
+                     (not (String.starts-with? line "@llvm.")))
+            (let-do [words (String.words line)
+                     kind (Maybe.from (Array.index-of &words "global") -1)
+                     fixed (Maybe.from (Array.index-of &words "constant") -1)
+                     variable (and (Int.> kind 0)
+                                   (or (Int.< fixed 0) (Int.< kind fixed)))
+                     end (if variable kind fixed)
+                     before (Array.prefix &words (Int.max end 0))]
+              (cond
+                (or (word-in? &before "internal") (word-in? &before "private"))
+                  (when variable (set! private-state true))
+                (or (word-in? &before "external")
+                    (or (word-in? &before "extern_weak")
+                        (word-in? &before "available_externally")))
+                  ()
+                (String.starts-with? line "@\"") (set! writable false)
+                (Array.push-back! &names
+                                  (String.byte-slice (Array.unsafe-nth &words 0)
+                                                     1
+                                                     (String.length (Array.unsafe-nth &words
+                                                                                      0)))))))))
+      (if writable
+        (Maybe.Just (CellGlobals.init names private-state))
+        (Maybe.Nothing))))
+
+  (private in-directory)
+  (hidden in-directory)
+  (defn in-directory [directory name] (fmt "%s/%s" directory name))
+
+  (private remove-runtime!)
+  (hidden remove-runtime!)
+  (defn remove-runtime! [directory]
+    (let-do [files [@"runtime.h"
+                    @"runtime.ll"
+                    @"runtime.pch"
+                    @"runtime.o"
+                    @"clang.log"]]
+      (for [i 0 (Array.length &files)]
+        (compiler-remove-file
+          &(in-directory directory (Array.unsafe-nth &files i))))
+      (ignore (remove-directory (String.cstr directory)))))
+
+  (private write)
+  (hidden write)
+  (defn write [content path]
+    (match (IO.write-file content path)
+      (Result.Success _) (Result.Success ())
+      (Result.Error error)
+        (Result.Error (failure "cache" (fmt "cannot write %s: %s" path &error)))))
+
+  (private compile-headers)
+  (hidden compile-headers)
+  (doc compile-headers "compiles `includes` into the directory `directory`, and
+returns whether the functions of the headers went into an object file. Global
+variables are made weak first: clang defines them in every object file that
+uses the precompiled header, and the linker then keeps one. Variables that only
+one object file can see cannot be shared like that, so headers that have them
+only get a precompiled header.")
+  (defn compile-headers [directory flags includes]
+    (let-do [header (in-directory directory "runtime.h")
+             ir (in-directory directory "runtime.ll")
+             pch (quote-argument &(in-directory directory "runtime.pch"))
+             object (quote-argument &(in-directory directory "runtime.o"))
+             log (in-directory directory "clang.log")
+             quoted (quote-argument &header)
+             ;; linker flags are for the link, and clang says so on every call
+             quiet @"-Wno-unused-command-line-argument"]
+      (match (write includes &header)
+        (Result.Error error) (Result.Error error)
+        (Result.Success _)
+          (match (run "clang"
+                      &(fmt
+                        "clang %s %s -Xclang -disable-llvm-passes -S -emit-llvm -x c -o %s %s"
+                        &quiet
+                        flags
+                        &(quote-argument &ir)
+                        &quoted)
+                      &log)
+            (Result.Error error) (Result.Error error)
+            (Result.Success _)
+              (let-do [globals (match (IO.read-file &ir)
+                         (Result.Success text) (globals-of &text)
+                         (Result.Error _) (Maybe.Nothing))
+                       split (match-ref &globals
+                         (Maybe.Just found)
+                           (not @(CellGlobals.private-state found))
+                         (Maybe.Nothing) false)
+                       weak (match-ref &globals
+                         (Maybe.Just found)
+                           (String.concat
+                             &(Array.copy-map &(fn [name] (fmt "#pragma weak %s
+" name)) (CellGlobals.names found)))
+                         (Maybe.Nothing) @"")]
+                (compiler-remove-file &ir)
+                (if (not split)
+                  (match (run "clang"
+                              &(fmt "clang %s %s -x c-header -o %s %s"
+                                    &quiet
+                                    flags
+                                    &pch
+                                    &quoted)
+                              &log)
+                    (Result.Success _) (Result.Success false)
+                    (Result.Error error) (Result.Error error))
+                  (match (write &(String.append &weak includes) &header)
+                    (Result.Error error) (Result.Error error)
+                    (Result.Success _)
+                      (match (run "clang"
+                                  &(fmt
+                                    "clang %s %s -fpch-codegen -x c-header -o %s %s && clang %s %s -c -o %s %s"
+                                    &quiet
+                                    flags
+                                    &pch
+                                    &quoted
+                                    &quiet
+                                    flags
+                                    &object
+                                    &pch)
+                                  &log)
+                        (Result.Success _) (Result.Success true)
+                        (Result.Error error) (Result.Error error)))))))))
+
+  (private entry-path)
+  (hidden entry-path)
+  (defn entry-path [builder key]
+    (fmt "%s/%d.entry" (CellBuilder.cache builder) (String.hash key)))
+
+  (private find-runtime)
+  (hidden find-runtime)
+  (doc find-runtime "returns the runtime that the cache has for `key`. An entry
+is the name of the directory, `split` or `whole`, and the key, a line each. The
+key is compared in full, since different keys can have the same hash.")
+  (defn find-runtime [builder key]
+    (match (IO.read-file &(entry-path builder key))
+      (Result.Error _) (Maybe.Nothing)
+      (Result.Success entry)
+        (let-do [end (String.index-of &entry \newline)
+                 name (String.byte-slice &entry 0 (Int.max end 0))
+                 split (String.= &entry &(String.concat &[@&name @"
+split
+" @key]))
+                 whole (String.= &entry &(String.concat &[@&name @"
+whole
+" @key]))]
+          (if (or split whole)
+            (Maybe.Just
+              (CellRuntime.init
+                (in-directory (CellBuilder.cache builder) &name)
+                split))
+            (Maybe.Nothing)))))
+
+  (private compile-runtime)
+  (hidden compile-runtime)
+  (doc compile-runtime "compiles the runtime for `key` and puts it in the cache,
+in place of the one that is there.")
+  (defn compile-runtime [builder key flags includes]
+    (let-do [entry (entry-path builder key)
+             name (fmt "%d-%s" (String.hash key) &(unique-suffix))
+             directory (in-directory (CellBuilder.cache builder) &name)
+             old (find-runtime builder key)
+             fresh (String.append &directory ".entry")]
+      (if (Int./= 0
+                  (System.system &(fmt "mkdir %s" &(quote-argument &directory))))
+        (Result.Error
+          (failure "cache" (fmt "cannot make the directory %s" &directory)))
+        (match (compile-headers &directory flags includes)
+          (Result.Error error)
+            (do (remove-runtime! &directory) (Result.Error error))
+          (Result.Success split) (match (write &(String.join "
+" &[@&name (if split @"split" @"whole") @key]) &fresh) (Result.Error error)
+                (do (remove-runtime! &directory) (Result.Error error)) (Result.Success _)
+                (if (Int./= 0
+                            (rename-file (String.cstr &fresh)
+                                         (String.cstr &entry)))
+                  (do
+                    (compiler-remove-file &fresh)
+                    (remove-runtime! &directory)
+                    (Result.Error
+                      (failure "cache" (fmt "cannot write %s" &entry))))
+                  (do
+                    (match-ref &old
+                      (Maybe.Just replaced)
+                        (remove-runtime! (CellRuntime.directory replaced))
+                      (Maybe.Nothing) ())
+                    (Result.Success (CellRuntime.init directory split)))))))))
+
+  (private compile-body)
+  (hidden compile-body)
+  (defn compile-body [runtime flags c object log]
+    (run "clang"
+         &(fmt
+           "clang -Wno-unused-command-line-argument %s -include-pch %s -c -o %s %s"
+           flags
+           &(quote-argument
+             &(in-directory (CellRuntime.directory runtime) "runtime.pch"))
+           &(quote-argument object)
+           &(quote-argument c))
+         log))
+
+  (private link-objects)
+  (hidden link-objects)
+  (defn link-objects [runtime flags object output log]
+    (run "link"
+         ;; the objects come first, because a linker may drop a library that
+         ;; nothing before it needs
+         &(fmt
+           "clang -Wno-unused-command-line-argument %s %s -o %s %s -lm"
+           &(quote-argument object)
+           &(if @(CellRuntime.split runtime)
+             (quote-argument
+               &(in-directory (CellRuntime.directory runtime) "runtime.o"))
+             @"")
+           &(quote-argument output)
+           flags)
+         log))
+
+  (private attempt)
+  (hidden attempt)
+  (doc attempt "compiles and links the C file `c` with the cached runtime, or
+with a new one if there is none or `renew` is true.")
+  (defn attempt [builder includes c output renew emit-ms]
+    (let-do [flags (all-flags builder)
+             key (runtime-key builder &flags includes)
+             object (String.append output ".o")
+             log (String.append output ".log")
+             started (System.nanotime)
+             cached (if renew (Maybe.Nothing) (find-runtime builder &key))
+             use (if (Maybe.just? &cached)
+               (CellRuntimeUse.Cached)
+               (CellRuntimeUse.Compiled))
+             found (match cached
+               (Maybe.Just runtime) (Result.Success runtime)
+               (Maybe.Nothing) (compile-runtime builder &key &flags includes))
+             runtime-ms (elapsed-ms started)]
+      (match found
+        (Result.Error error) (Result.Error (Pair.init use error))
+        (Result.Success runtime)
+          (let-do [compile-started (System.nanotime)
+                   compiled (compile-body &runtime &flags c &object &log)
+                   compile-ms (elapsed-ms compile-started)
+                   link-started (System.nanotime)
+                   linked (match compiled
+                     (Result.Success _)
+                       (link-objects &runtime &flags &object output &log)
+                     (Result.Error error) (Result.Error error))
+                   link-ms (elapsed-ms link-started)]
+            (compiler-remove-file &object)
+            (match linked
+              (Result.Success _)
+                (Result.Success
+                  (CellBuild.init use emit-ms runtime-ms compile-ms link-ms))
+              (Result.Error error) (Result.Error (Pair.init use error)))))))
+
+  (doc build "compiles the C of a cell, given as its runtime includes and the
+rest (see `Session.emit-cell-parts`), to the executable `output`. If the build
+fails with a cached runtime, it is tried once more with a new one, since a
+header or clang may have changed after the runtime was compiled.")
+  (defn build [builder includes body output emit-ms]
+    (let-do [c (String.append output ".c")]
+      (match (write body &c)
+        (Result.Error error) (Result.Error error)
+        (Result.Success _)
+          (let-do [first (attempt builder includes &c output false emit-ms)
+                   stale (match-ref &first
+                     (Result.Error failed)
+                       (match-ref (Pair.a failed)
+                         (CellRuntimeUse.Cached) true
+                         (CellRuntimeUse.Compiled) false)
+                     (Result.Success _) false)
+                   result (if stale
+                     (attempt builder includes &c output true emit-ms)
+                     first)]
+            (compiler-remove-file &c)
+            (match result
+              (Result.Success built) (Result.Success built)
+              (Result.Error failed) (Result.Error @(Pair.b &failed))))))))
+
+(defmodule Session
+  (doc build-cell "compiles `input` against the session to the executable
+`output`, without committing it. The executable prints each non-unit top-level
+result. Next to `output`, the files `output` with `.c`, `.o` and `.log` added are
+written and removed again.")
+  (defn build-cell [session builder input output]
+    (let-do [started (System.nanotime)
+             emitted (emit-cell-parts session input)
+             emit-ms (CellBuilder.elapsed-ms started)]
+      (match emitted
+        (Result.Error diagnostic) (Result.Error diagnostic)
+        (Result.Success parts)
+          (CellBuilder.build builder
+                             (Pair.a &parts)
+                             (Pair.b &parts)
+                             output
+                             emit-ms)))))
