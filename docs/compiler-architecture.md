@@ -52,8 +52,12 @@ representation does not stay alive through later phases. plain lowering returns
 the backend directly; incremental lowering builds the result that also owns an
 instance cache.
 
-`RefLift` belongs to ownership preparation. the locals it creates get fresh
-ids, and it reads no driver state.
+`RefLift` belongs to ownership preparation. it binds every argument that is not
+a literal, a variable or a borrow of a variable to a temporary, in evaluation
+order, so both backends render calls whose arguments do nothing when they are
+evaluated. it also gives a place to borrowed temporaries and static array
+literals. ownership plans the deletes of these temporaries like those of any
+binding. the locals it creates get fresh ids, and it reads no driver state.
 
 backend lowering retains lambda lifting's module and closure array in their
 owned pair. cleanup borrows the pair's fields and replaces each body expression

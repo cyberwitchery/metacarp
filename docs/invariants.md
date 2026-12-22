@@ -461,11 +461,51 @@ tests in `carp-program/test/analysis.carp`.
 
 **before changing.** `part-of`, `dispatch-key`, `still-held?` and `reached`.
 
+### 21. after `RefLift`, evaluating an argument of a call does nothing [semantic]
+
+**invariant.** each argument of a call and each element of a literal is a
+literal, a variable, a borrow of a variable, or a `deref` of one of these
+(`RefLift.atomic?`). everything else is bound to a `_reflift` temporary before
+the call, in the order it is written. a pass after `RefLift` must not put an
+expression with an effect back into an argument. a `deref` must not be bound:
+its value belongs to what it is read from, and a temporary would be deleted.
+
+**failure mode.** the c compiler chooses the order of the arguments, so the c and
+llvm backends print different things. a c macro runs an argument twice, or does
+not compile because it needs an lvalue. a bound `deref` of a closure or a string
+is freed twice.
+
+**enforced by.** `carp-llvm-backend/test/memory/argument-order.carp` under both
+backends, and `test_a_c_macro_gets_each_argument_once_and_as_an_lvalue` in
+`test/cli.py`.
+
+**before changing.** `RefLift.extract-operand`, and `hoist-node` in the backend.
+
+### 22. a delete moves to the last use of a value only if nothing can still hold a borrow of it [semantic]
+
+**invariant.** `Ownership.delete-movable?` looks at every value bound in the
+`let` chain that mentions the binder. the delete stays at the end of the scope if
+the type of one of them can hold a borrow, or if evaluating it can store one: a
+`set!`, a call that is given a reference to something that can hold a borrow, or
+any raw pointer. a type registered without fields can hold anything. a `Ptr` in a
+type of indirections with a deleter, such as `Box`, is memory the type owns.
+
+**failure mode.** the value is freed while something still reads it. nothing is
+reported at compile time, and the program often prints the right text anyway,
+because freed memory keeps its content until it is used again.
+
+**enforced by.** `carp-llvm-backend/test/memory/kept-borrow.carp`, which
+allocates a value of the same size before each read, and the sanitizer job.
+
+**before changing.** `type-keeps-borrow-in?`, `stores-borrow?` and
+`insert-delete-at-last-use`. a no about a type is only remembered once the
+outermost question is answered, because a type can contain itself.
+
 ---
 
 ## primitive lowering
 
-### 21. one lowering authority per primitive; a renderer arm must mean the same as the definition it bypasses [implementation]
+### 23. one lowering authority per primitive; a renderer arm must mean the same as the definition it bypasses [implementation]
 
 **invariant.** call-site lowering knowledge lives in two places: the registry
 (`PrimitiveLowering.ParameterizedTemplate` payloads, `template-c-for` source
@@ -487,7 +527,7 @@ there is no diagnostic. it shows only as leaked memory (see 15).
 names `template-c-for` knows in carp-primitives, and the `PrimitiveTemplate`
 descriptors.
 
-### 22. the dispatch for `length` is written twice and must stay identical [implementation]
+### 24. the dispatch for `length` is written twice and must stay identical [implementation]
 
 the arm in `carp-c-expressions.carp` lowers `Array.length`,
 `StaticArray.length` and the string and pattern lengths inline (`strlen` for
@@ -497,9 +537,9 @@ says so in a comment. the template exists only for references in value
 position, such as `&Array.length` passed to a higher-order function. call
 sites always take the arm. editing one without the other makes value-position
 and call-site lengths differ for `String` and `Pattern`, which is the failure of
-entry 21 at a smaller scale. only the two comments enforce it.
+entry 23 at a smaller scale. only the two comments enforce it.
 
-### 23. arm-only primitives have prototypes and no bodies; using one as a value must keep being rejected [implementation]
+### 25. arm-only primitives have prototypes and no bodies; using one as a value must keep being rejected [implementation]
 
 `prototype` in `carp-c-declarations.carp` emits a declaration for plain
 intrinsics, and nothing defines them. a reference to one in value position is
@@ -513,7 +553,7 @@ follow the `length` pattern (22), not an exemption.
 
 ## c names and layout
 
-### 24. c type names and record layout are the reference's, because core writes them by hand [semantic]
+### 26. c type names and record layout are the reference's, because core writes them by hand [semantic]
 
 core's own c templates name generated types and their members directly:
 `Box.from-ptr` is `"Box__$a $NAME($a* p)"` with a body that writes `b.data`.
@@ -536,7 +576,7 @@ either diverges.
 
 ## resolution
 
-### 25. resolution's per-definition records are reset for each definition, and its tables for each collection [implementation]
+### 27. resolution's per-definition records are reset for each definition, and its tables for each collection [implementation]
 
 `Resolve.begin-definition!` clears the per-definition records: the lookups,
 scopes, uses, mentions, type names and type regions, which the program stores
@@ -558,7 +598,7 @@ resolutions never share an id, and they never reach c names (see 4).
 **enforced by.** the query suite of carp-program, which checks the records of
 each definition.
 
-### 26. a definition shadows the binding its type derived; the derived binding still exists [semantic]
+### 28. a definition shadows the binding its type derived; the derived binding still exists [semantic]
 
 `(deftype (Box a) [data (Ptr a)])` derives `Box.init` from the field, and core
 then defines a value-taking `Box.init` over it. the reference lets the later
@@ -575,7 +615,7 @@ accessor.
 **enforced by.** `definition-shadows-the-derived-constructor?` in the resolve
 suite.
 
-### 27. a member belongs to the longest declared type that its name starts with [semantic]
+### 29. a member belongs to the longest declared type that its name starts with [semantic]
 
 a type that is declared more than once has generations, and every name under
 the type resolves to the generation that is live at the place of the reference:
@@ -602,7 +642,7 @@ second input declares a type and the type in its module again` in
 
 ## compile-time language
 
-### 28. `ExpandConfig.init [@"Dynamic"]` is required at every driver that loads core [implementation]
+### 30. `ExpandConfig.init [@"Dynamic"]` is required at every driver that loads core [implementation]
 
 the sites are the `ExpandConfig.init` calls in `driver.carp` and
 `driver-llvm.carp`, and `Session.create` in carp-session. marking `Dynamic` a
@@ -614,7 +654,7 @@ binding `reduce`", only for macros that use a backtick, far from the omission.
 enforce it for the existing drivers. a new driver has no guard until it copies
 the configuration.
 
-### 29. there are two compile-time file stacks, and they are not interchangeable [implementation]
+### 31. there are two compile-time file stacks, and they are not interchangeable [implementation]
 
 `*ct-load-stack*` drives the meaning of `current-file` and `relative-to`
 through the `Unsafe.load-stack` builtin. `*ct-step-files*` attributes trace
@@ -624,7 +664,7 @@ attributes trace steps to the wrong file. the session's macro-provenance tests
 (`macro-generated-errors-anchor-to-invocations?` and its neighbours) enforce
 it.
 
-### 30. compile-time dispatch order is the reference's: builtins beat definitions of the same name [semantic]
+### 32. compile-time dispatch order is the reference's: builtins beat definitions of the same name [semantic]
 
 `apply-builtin` runs before environment lookup, in `run-call-values`, and a
 macro bound to the same name still beats both. there is one call path, so the
@@ -638,7 +678,7 @@ compile-time strings are indexed by unicode character, as in the reference's
 `Commands.hs`, while runtime strings are indexed by byte. these asymmetries
 are the reference's and are not ours to normalize.
 
-### 31. transient expansion runs against a copy of the snapshot [implementation]
+### 33. transient expansion runs against a copy of the snapshot [implementation]
 
 expanding against an `ExpandSnapshot` copies it and leaves it unchanged, so
 compile-time `set!` effects and failures in transient source cannot change the
@@ -653,7 +693,7 @@ macros hold it through `Rc`. its only mutable state is its inline caches, and a
 cache entry is valid only for the frame and environment epoch it was filled for
 (see 33).
 
-### 32. compile-time arithmetic is the reference's [semantic]
+### 34. compile-time arithmetic is the reference's [semantic]
 
 the evaluator mirrors the reference (`commandArith`, `commandDiv` and
 `commandRound` in `Commands.hs`, `promoteNumber` in `Types.hs`): `CtNumber`
@@ -670,7 +710,7 @@ observable.
 expansion diff, and `expands-float-macro-arithmetic?` in the integration
 suite.
 
-### 33. inline-cache soundness rests on what `define-local!` does not bump [semantic]
+### 35. inline-cache soundness rests on what `define-local!` does not bump [semantic]
 
 `CtIR.Sym` and `CallSym` with a `CtRef.Free` cache an environment resolution
 under a base frame and an epoch, where the base is the frame the body was
@@ -696,7 +736,7 @@ caches never hit. that fails quietly as lost speed, not as a wrong answer.
 all of which a mis-scoped local breaks loudly. `CARP_DEBUG_CT` reports hit and
 miss counts when the question is whether the caches work at all.
 
-### 34. a unit is a top-level form, or one form in the body of a `(defmodule Name ...)` [implementation]
+### 36. a unit is a top-level form, or one form in the body of a `(defmodule Name ...)` [implementation]
 
 `Program` splits each input into units (`InputUnit`). a unit is a top-level
 form. a `(defmodule Name ...)` form is split, recursively, into an opening
@@ -716,7 +756,7 @@ expanded again as well.
 `carp-program/test/editing.carp`; the reference suite, whose outputs and
 inferred types are the same with and without units.
 
-### 35. the spans in a record refer to the text as it was when the record was created [implementation]
+### 37. the spans in a record refer to the text as it was when the record was created [implementation]
 
 `FormRecord.anchor` is the byte offset at which the form started when its
 records were created, and `Program.shifts` holds how far each form has moved
@@ -743,7 +783,7 @@ as everywhere in a program; lines and columns are computed from the text.
 `what is reported about a type is reported where an edit moves it` in
 `carp-program/test/editing.carp`.
 
-### 36. a unit is replayed from its journal only if nothing it read has changed [implementation]
+### 38. a unit is replayed from its journal only if nothing it read has changed [implementation]
 
 `MacroExpand.expand-unit!` records the reads and changes of a unit's expansion
 in an `ExpandJournal`. the reads are the names looked up and the cells read
@@ -768,7 +808,7 @@ and reads), and in `carp-program/test/editing.carp`: `an edit expands no later
 form that read nothing it changed`, and the macro, dynamic value and removal
 cases next to it.
 
-### 37. the gensym counter is not recorded as a read or a change [semantic]
+### 39. the gensym counter is not recorded as a read or a change [semantic]
 
 core's `gensym-with` reads and writes `*gensym-counter*`, so by the rules of 36
 every macro that generates a name would depend on every macro expanded before
@@ -785,7 +825,7 @@ defines itself is ordinary state and follows the inputs in order.
 compile-time counter follows the inputs in order` in the session oracle; the
 fixed point.
 
-### 38. a journal can only be replayed on an environment derived from the one it was recorded in [implementation]
+### 40. a journal can only be replayed on an environment derived from the one it was recorded in [implementation]
 
 an effect refers to frames and cells by id, so it can only be applied to a
 store that contains them. every expansion of a program starts from
@@ -801,7 +841,7 @@ snapshot taken before the units ran.
 
 ## session bookkeeping
 
-### 39. a session's inputs are its program's inputs, in commit order [implementation]
+### 41. a session's inputs are its program's inputs, in commit order [implementation]
 
 `CompilerSession.inputs` holds the committed inputs after the base. every
 commit builds the candidate list of inputs (`put-in-place` keeps a replaced
@@ -815,7 +855,7 @@ behind the inputs that depend on it.
 **enforced by.** `multi-definition-input-upsert-is-atomic?` in the session
 suite and `refused commits leave nothing` in the oracle.
 
-### 40. a name refers to its latest definition [semantic]
+### 42. a name refers to its latest definition [semantic]
 
 a program binds a name to its last declaration, regardless of kind: a later
 function or value replaces an earlier one (`add-function!`, `add-value!`,
@@ -829,7 +869,7 @@ removing it makes those uses refer to the previous definition again.
 replaced use gives what its inputs give` in the oracle, and `a primitive
 builtin the program declares again is replaced` in the resolver suite.
 
-### 41. queries derive a program and discard it [implementation]
+### 43. queries derive a program and discard it [implementation]
 
 `infer-cell`, `emit-cell`, the `lower-cell` entry points and `analysis` derive
 the session's program with the cell added and never store it. only `commit!`
@@ -843,7 +883,7 @@ of it, a later commit could see a cell that was never committed.
 
 ## bootstrap and core loading
 
-### 42. `add-c` and `relative-include` are redefined after core loads [implementation]
+### 44. `add-c` and `relative-include` are redefined after core loads [implementation]
 
 in `load-with-core` in `driver-load.carp`: core's `Dynamic.carp` defines
 `add-c` through a `Project` `cmod` setting this compiler does not track. the
@@ -851,7 +891,7 @@ compiler's own definitions have to come after `(load "Core.carp")`, or core's
 version wins and programs that use `add-c` fail obscurely. only construction
 order and a comment enforce it.
 
-### 43. the compiler prelude is an input of programs that load core [implementation]
+### 45. the compiler prelude is an input of programs that load core [implementation]
 
 `boot-inputs` in `driver-load.carp` adds `ModuleLoader.compiler-prelude-text`
 (generic `prefix` and `suffix` built on core's `slice`) after the boot text,
@@ -861,7 +901,7 @@ integration suite. the batch compiler and `Session.create` both start from
 `boot-inputs`. `ModuleLoader.with-compiler-prelude` adds the same forms to a
 module that a test builds by hand.
 
-### 44. core is read through its own loads [implementation]
+### 46. core is read through its own loads [implementation]
 
 a program that loads core reads `Core.carp` and follows its `load` forms
 through the loader callback (`load-target`, `resolve-load-target`), so the set
@@ -874,7 +914,7 @@ core's files change.
 
 ## building the compiler itself
 
-### 45. never write a `let` with several body forms [semantic, about the reference compiler]
+### 47. never write a `let` with several body forms [semantic, about the reference compiler]
 
 the reference compiler drops every `let` body form after the first, silently:
 
@@ -887,7 +927,7 @@ load graph that relies on a second body form therefore behaves differently in
 a compiler built through the reference and in one built by itself. use
 `let-do`. the fixed point is the gate.
 
-### 46. a `sig` before its definition can make the reference reject sound code [accident, about the reference compiler]
+### 48. a `sig` before its definition can make the reference reject sound code [accident, about the reference compiler]
 
 when a `sig` is placed before its `defn`, the reference's ownership check can
 treat a borrow as depending on a value whose scope ends earlier, and reject
@@ -919,7 +959,7 @@ before its definition with `private` and `hidden` where possible, and use `sig`
 only for functions whose type has to be stated. the reference build in CI is
 the gate.
 
-### 47. the reference can make a loop's borrow depend on a value created inside the loop [accident, about the reference compiler]
+### 49. the reference can make a loop's borrow depend on a value created inside the loop [accident, about the reference compiler]
 
 when the body of a loop over a collection creates a value and fills it, by
 reference, from references into the collection, the reference's ownership check
