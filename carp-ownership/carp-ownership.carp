@@ -126,6 +126,26 @@ can change.")
    ended (Array CoreRef)
    origins (Array (Pair CoreRef BorrowOrigin))])
 
+(doc DeleterTypes "is what placing deletes needs to know about types.
+`constructors` holds the constructors of the declared types, and `deletes` the C
+symbols of the deleters by type key. `keeps` and `untracked` remember, by type
+key, the answers of `Ownership.type-keeps-borrow?` and
+`Ownership.untracked-type?`.")
+(deftype DeleterTypes
+  [constructors (Array CoreConstructorDeclaration)
+   deletes (Array (Pair String String))
+   keeps (Map String Bool)
+   untracked (Map String Bool)])
+
+(defmodule DeleterTypes
+  (doc for-module "returns the types of a module with `constructors` whose
+deleters are `deletes`, with no question answered yet.")
+  (defn for-module [constructors deletes]
+    (DeleterTypes.init (Array.copy constructors)
+                       (Array.copy deletes)
+                       (Map.create)
+                       (Map.create))))
+
 (doc Ownership "plans the moves and deletes of a specialized module and checks
 its borrows.")
 (defmodule Ownership
@@ -1021,18 +1041,21 @@ has none.")
       (refs-without (BorrowState.ended state) binder)
       @(BorrowState.origins state)))
 
+  (private origins-without)
+  (hidden origins-without)
+  (defn origins-without [origins binder]
+    (let-do [result (the (Array (Pair CoreRef BorrowOrigin)) [])]
+      (for [i 0 (Array.length origins)]
+        (unless (CoreIR.same-ref? (Pair.a (Array.unsafe-nth origins i)) binder)
+          (Array.push-back! &result @(Array.unsafe-nth origins i))))
+      result))
+
   (defn state-set-origin [state binder origin]
-    (let-do [origins (the (Array (Pair CoreRef BorrowOrigin)) [])
-             old (BorrowState.origins state)
-             n (Array.length old)]
-      (for [i 0 n]
-        (unless (CoreIR.same-ref? (Pair.a (Array.unsafe-nth old i)) binder)
-          (set! origins (Array.push-back origins @(Array.unsafe-nth old i)))))
-      (set! origins
-            (Array.push-back origins (Pair.init (CoreRef.copy binder) origin)))
-      (BorrowState.init @(BorrowState.moved state)
-                        @(BorrowState.ended state)
-                        origins)))
+    (BorrowState.init @(BorrowState.moved state)
+                      @(BorrowState.ended state)
+                      (Array.push-back
+                        (origins-without (BorrowState.origins state) binder)
+                        (Pair.init (CoreRef.copy binder) origin))))
 
   ;; a match branch re-binds its pattern bindings from the scrutinee on every
   ;; entry, so like a loop-re-entered let binder they must not inherit a
@@ -1068,6 +1091,39 @@ was moved before, it counts as having gone out of scope.")
         (Array.push-back @(BorrowState.moved state) (CoreRef.copy local))
         (Array.push-back @(BorrowState.ended state) (CoreRef.copy local))
         @(BorrowState.origins state))))
+
+  (private borrowed-elsewhere?)
+  (hidden borrowed-elsewhere?)
+  (doc borrowed-elsewhere? "checks whether the origin of a binding other than
+`binder` names it as an owner.")
+  (defn borrowed-elsewhere? [origins binder]
+    (let-do [found false]
+      (for [i 0 (Array.length origins)]
+        (let [pair (Array.unsafe-nth origins i)]
+          (when (and (not found) (not (CoreIR.same-ref? (Pair.a pair) binder)))
+            (match-ref (Pair.b pair)
+              (BorrowOrigin.Local owners)
+                (set! found (contains-ref? owners binder))
+              (BorrowOrigin.Param owners)
+                (set! found (contains-ref? owners binder))
+              _ ()))))
+      found))
+
+  (private state-end-scope)
+  (hidden state-end-scope)
+  (doc state-end-scope "returns `state` after the scope of `local` ends.
+`yields-reference?` says whether the scope's value is a reference. A borrow of
+`local` can only be used later through that value or through another binding, so
+without either the state forgets it. This keeps the state as large as the scope
+is deep rather than as the function is long.")
+  (defn state-end-scope [state local yields-reference?]
+    (if (or yields-reference?
+            (borrowed-elsewhere? (BorrowState.origins state) local))
+      (state-mark-ended state local)
+      (BorrowState.init
+        (refs-without (BorrowState.moved state) local)
+        (refs-without (BorrowState.ended state) local)
+        (origins-without (BorrowState.origins state) local))))
 
   (private state-mark-moved-checked)
   (hidden state-mark-moved-checked)
@@ -1573,7 +1629,7 @@ position that takes ownership of its value (see `handed-on`).")
 
   (defn analyze [expr state parameters facts flags tail?]
     (match-ref expr
-      (SpecializedExpr.Let _ _ binder value body)
+      (SpecializedExpr.Let _ type binder value body)
         (let [evaluated (analyze (Box.peek value)
                                  state
                                  parameters
@@ -1596,7 +1652,7 @@ position that takes ownership of its value (see `handed-on`).")
                                   tail?)]
           ;; the binding dies at scope exit: any borrow into it still held by
           ;; an outer binding is dangling from here on.
-          (state-mark-ended &after-body binder))
+          (state-end-scope &after-body binder (ref-type? (Box.peek type))))
       (SpecializedExpr.Do _ _ es)
         (let-do [current @state
                  n (Array.length es)]
@@ -1985,107 +2041,283 @@ not.")
       (SpecializedExpr.Lambda _ _ _ b) (mentions? binder (Box.peek b))
       _ false))
 
-  (doc type-can-alias? "checks whether a value of `type` can hold a reference:
-it contains a reference, or it is a function, whose environment can hold one.")
-  (private type-can-alias?)
-  (hidden type-can-alias?)
-  (sig type-can-alias? (Fn [(Ref MonoType)] Bool))
-  (defn type-can-alias? [type]
+  (private type-keeps-borrow-in?)
+  (hidden type-keeps-borrow-in?)
+  (private fields-keep-borrow?)
+  (hidden fields-keep-borrow?)
+  (private ask-type)
+  (hidden ask-type)
+  (private untracked-type?)
+  (hidden untracked-type?)
+  (private type-keeps-borrow?)
+  (hidden type-keeps-borrow?)
+  (sig type-keeps-borrow-in?
+       (Fn [(Ref MonoType) Bool (Ref DeleterTypes) (Ref (Array String))] Bool))
+  (sig fields-keep-borrow?
+       (Fn
+         [(Ref MonoType)
+          (Ref String)
+          (Ref String)
+          Bool
+          (Ref DeleterTypes)
+          (Ref (Array String))]
+         Bool))
+  (doc fields-keep-borrow? "answers `type-keeps-borrow-in?` for a type that is
+declared or registered under `name` and has the key `key`. A registered type
+without fields says nothing about what it holds, so it can hold a borrow. A
+`Ptr` in a type whose members are all indirections and that has a deleter, such
+as `Box`, points to memory the type owns, so what it points to decides.")
+  (defn fields-keep-borrow? [type name key untracked types asked]
+    (let-do [declared false
+             found false
+             constructors (DeleterTypes.constructors types)
+             owns-pointers (and
+               (CoreIR.indirection-nominal? constructors name)
+               (Maybe.just?
+                 &(CAbi.symbol-for-key (DeleterTypes.deletes types) key)))]
+      (for [i 0 (Array.length constructors)]
+        (let [constructor (Array.unsafe-nth constructors i)
+              result (Box.peek (CoreConstructorDeclaration.result constructor))]
+          (match-ref result
+            (CoreType.Named candidate _)
+              (when-do (and (not found) (String.= candidate name))
+                (set! declared true)
+                (let [subst (PatternTyping.instance-bindings result type)
+                      fields (CoreConstructorDeclaration.arguments constructor)]
+                  (for [j 0 (Array.length fields)]
+                    (let [field (PatternTyping.field-type (Box.peek (Array.unsafe-nth fields
+                                                                                      j))
+                                                          &subst)
+                          pointee (match-ref &field
+                            (MonoType.Named field-name arguments)
+                              (if (and owns-pointers
+                                       (and (String.= field-name "Ptr")
+                                            (Int.= 1 (Array.length arguments))))
+                                (Maybe.Just
+                                  (MonoType.copy
+                                    (Box.peek (Array.unsafe-nth arguments 0))))
+                                (Maybe.Nothing))
+                            _ (Maybe.Nothing))
+                          held (Maybe.from pointee field)]
+                      (when (type-keeps-borrow-in? &held untracked types asked)
+                        (set! found true))))))
+            _ ())))
+      (or found (not declared))))
+
+  (doc type-keeps-borrow-in? "answers `type-keeps-borrow?`, or
+`untracked-type?` if `untracked` is true. `asked` collects the keys of the types
+the question reaches: a type inside itself is decided by its other fields. A yes
+is remembered at once. A no can depend on a type still being decided, so
+`ask-type` remembers it.")
+  (defn type-keeps-borrow-in? [type untracked types asked]
     (match-ref type
-      (MonoType.Reference _ _) true
-      (MonoType.Function _ _) true
-      (MonoType.Named _ arguments)
-        (let-do [found false]
-          (for [i 0 (Array.length arguments)]
-            (when (type-can-alias? (Box.peek (Array.unsafe-nth arguments i)))
-              (set! found true)))
-          found)
+      (MonoType.Reference inner _)
+        (or (not untracked)
+            (type-keeps-borrow-in? (Box.peek inner) untracked types asked))
+      (MonoType.Function _ _) (not untracked)
+      (MonoType.Named name arguments)
+        (cond
+          (CAbi.unmanaged-scalar? type) false
+          (String.= name "Pattern") false
+          (String.= name "Ptr") true
+          (or (String.= name "Array") (String.= name "StaticArray"))
+            (let-do [found false]
+              (for [i 0 (Array.length arguments)]
+                (when (type-keeps-borrow-in?
+                    (Box.peek (Array.unsafe-nth arguments i))
+                    untracked
+                    types
+                    asked)
+                  (set! found true)))
+              found)
+          (let [key (CAbi.type-key type)
+                known (if untracked
+                  (DeleterTypes.untracked types)
+                  (DeleterTypes.keeps types))]
+            (match (Map.get-maybe known &key)
+              (Maybe.Just answer) answer
+              (Maybe.Nothing)
+                (if (Array.contains? asked &key)
+                  false
+                  (do
+                    (Array.push-back! asked (String.copy &key))
+                    (let-do [found (fields-keep-borrow? type
+                                                        name
+                                                        &key
+                                                        untracked
+                                                        types
+                                                        asked)]
+                      (when found (Map.put! known &key &true))
+                      found))))))
       _ false))
 
-  (doc live-past-here? "checks whether `binder` occurs anywhere in the rest of
-the scope, borrowed or not.")
-  (sig live-past-here? (Fn [(Ref CoreRef) (Ref SpecializedExpr)] Bool))
-  (defn live-past-here? [binder expr] (mentions? binder expr))
+  (doc ask-type "answers `type-keeps-borrow-in?` for a type nothing is being
+decided for. If the answer is no, no type the question reached can hold a borrow
+either, so all of them are remembered.")
+  (sig ask-type (Fn [(Ref MonoType) Bool (Ref DeleterTypes)] Bool))
+  (defn ask-type [type untracked types]
+    (let-do [asked (the (Array String) [])
+             found (type-keeps-borrow-in? type untracked types &asked)
+             known (if untracked
+               (DeleterTypes.untracked types)
+               (DeleterTypes.keeps types))]
+      (unless found
+        (for [i 0 (Array.length &asked)]
+          (Map.put! known (Array.unsafe-nth &asked i) &false)))
+      found))
 
-  (doc alias-binding? "checks whether binding `value` could keep a reference to
-`binder`: it mentions the binder and its type can hold a reference.")
-  (private alias-binding?)
-  (hidden alias-binding?)
-  (sig alias-binding? (Fn [(Ref CoreRef) (Ref SpecializedExpr)] Bool))
-  (defn alias-binding? [binder value]
-    (and (mentions? binder value)
-         (type-can-alias? &(Specialize.expression-type value))))
+  (doc type-keeps-borrow? "checks whether a value of `type` can hold a borrow:
+it is or contains a reference, a function, whose environment can hold one, a raw
+pointer, or a registered type without fields.")
+  (sig type-keeps-borrow? (Fn [(Ref MonoType) (Ref DeleterTypes)] Bool))
+  (defn type-keeps-borrow? [type types] (ask-type type false types))
 
-  (doc aliased-in-scope? "checks whether anything in the scope could keep a
-reference to `binder`, so it must live to scope exit. It looks at `let` and
-`set!` forms and their nested scopes, but not into call arguments, array
-literals or lambda bodies.")
-  (private aliased-in-scope?)
-  (hidden aliased-in-scope?)
-  (sig aliased-in-scope? (Fn [(Ref CoreRef) (Ref SpecializedExpr)] Bool))
-  (sig aliased-in-any?
-       (Fn [(Ref CoreRef) (Ref (Array (Box SpecializedExpr)))] Bool))
-  (sig aliased-in-branches?
-       (Fn [(Ref CoreRef) (Ref (Array SpecializedMatchBranch))] Bool))
-  (private aliased-in-any?)
-  (hidden aliased-in-any?)
-  (private aliased-in-branches?)
-  (hidden aliased-in-branches?)
-  (defn aliased-in-any? [binder es]
+  (doc untracked-type? "checks whether a value of `type` can hold a borrow that
+no lifetime follows: a raw pointer, or a registered type without fields.")
+  (sig untracked-type? (Fn [(Ref MonoType) (Ref DeleterTypes)] Bool))
+  (defn untracked-type? [type types] (ask-type type true types))
+
+  (doc live-past-here? "checks whether one of `holders` occurs anywhere in
+`expr`, the rest of a scope, borrowed or not.")
+  (sig live-past-here? (Fn [(Ref (Array CoreRef)) (Ref SpecializedExpr)] Bool))
+  (defn live-past-here? [holders expr]
     (let-do [found false]
-      (for [i 0 (Array.length es)]
-        (when (aliased-in-scope? binder (Box.peek (Array.unsafe-nth es i)))
+      (for [i 0 (Array.length holders)]
+        (when (and (not found) (mentions? (Array.unsafe-nth holders i) expr))
           (set! found true)))
       found))
-  (defn aliased-in-branches? [binder branches]
+
+  (private stores-borrow?)
+  (hidden stores-borrow?)
+  (private stores-borrow-in-any?)
+  (hidden stores-borrow-in-any?)
+  (private stores-borrow-in-branches?)
+  (hidden stores-borrow-in-branches?)
+  (private place-argument?)
+  (hidden place-argument?)
+  (sig stores-borrow? (Fn [(Ref SpecializedExpr) (Ref DeleterTypes)] Bool))
+  (sig stores-borrow-in-any?
+       (Fn [(Ref (Array (Box SpecializedExpr))) (Ref DeleterTypes)] Bool))
+  (sig stores-borrow-in-branches?
+       (Fn [(Ref (Array SpecializedMatchBranch)) (Ref DeleterTypes)] Bool))
+  (defn stores-borrow-in-branches? [branches types]
     (let-do [found false]
       (for [i 0 (Array.length branches)]
-        (when (aliased-in-scope? binder
-                                 (Box.peek
-                                   (SpecializedMatchBranch.body (Array.unsafe-nth branches
-                                                                                  i))))
+        (when (and (not found)
+                   (stores-borrow?
+                     (Box.peek
+                       (SpecializedMatchBranch.body (Array.unsafe-nth branches i)))
+                     types))
           (set! found true)))
       found))
-  (defn aliased-in-scope? [binder expr]
-    (match-ref expr
-      (SpecializedExpr.Let _ _ _ value inner)
-      (or (alias-binding? binder (Box.peek value))
-          (aliased-in-scope? binder (Box.peek inner)))
-      ;; a set! can put an alias into a binding that outlives this scope
-      (SpecializedExpr.Set _ _ _ value)
-      (alias-binding? binder (Box.peek value))
-      (SpecializedExpr.Do _ _ es)
-      (aliased-in-any? binder es)
-      (SpecializedExpr.If _ _ c t e)
-      (or (aliased-in-scope? binder (Box.peek c))
-          (or (aliased-in-scope? binder (Box.peek t))
-              (aliased-in-scope? binder (Box.peek e))))
-      (SpecializedExpr.While _ _ c b)
-      (or (aliased-in-scope? binder (Box.peek c))
-          (aliased-in-scope? binder (Box.peek b)))
-      (SpecializedExpr.Match _ _ _ scrutinee branches)
-      (or
-        (aliased-in-scope? binder (Box.peek scrutinee))
-        (aliased-in-branches? binder branches))
-      (SpecializedExpr.Annotation _ _ inner _)
-      (aliased-in-scope? binder (Box.peek inner))
-      _
-      false))
+  (defn stores-borrow-in-any? [es types]
+    (let-do [found false]
+      (for [i 0 (Array.length es)]
+        (when (and (not found)
+                   (stores-borrow? (Box.peek (Array.unsafe-nth es i)) types))
+          (set! found true)))
+      found))
 
-  (doc delete-movable? "checks whether a planned delete of `binder` may move
-from the end of `body` to just after its last use.")
-  (sig delete-movable? (Fn [(Ref CoreRef) (Ref SpecializedExpr)] Bool))
-  (defn delete-movable? [binder body]
-    (cond
-      (reflift? binder)
-      false
-      ;; a conditional move needs path-sensitive placement instead: the paths
-      ;; that gave the value away must not also free it.
-      (consumed? binder body)
-      false
-      (aliased-in-scope? binder body)
-      false
-      true))
+  (doc place-argument? "checks whether a call could store a borrow through the
+argument `argument`: it is a reference to something that can hold one. A
+reference to a function is only ever called.")
+  (sig place-argument? (Fn [(Ref SpecializedExpr) (Ref DeleterTypes)] Bool))
+  (defn place-argument? [argument types]
+    (match-ref &(Specialize.expression-type argument)
+      (MonoType.Reference inner _)
+        (match-ref (Box.peek inner)
+          (MonoType.Function _ _) false
+          _ (type-keeps-borrow? (Box.peek inner) types))
+      _ false))
+
+  (doc stores-borrow? "checks whether evaluating `expr` can leave a borrow
+behind that its own type does not show. A `set!` of a value that can hold one
+does, and so does a call that is given a place that can hold one, such as
+`Array.push-back!` on an array of references. A raw pointer always counts,
+because nothing says how long the code it is given to keeps it.")
+  (defn stores-borrow? [expr types]
+    (or
+      (untracked-type? &(Specialize.expression-type expr) types)
+      (match-ref expr
+        (SpecializedExpr.Set _ _ _ value)
+          (or
+            (type-keeps-borrow?
+              &(Specialize.expression-type (Box.peek value))
+              types)
+            (stores-borrow? (Box.peek value) types))
+        (SpecializedExpr.Call _ _ callee args)
+          (or
+            (Array.any? &(fn [arg] (place-argument? (Box.peek arg) types)) args)
+            (or (stores-borrow? (Box.peek callee) types)
+                (stores-borrow-in-any? args types)))
+        (SpecializedExpr.GlobalCall _ _ _ _ _ args)
+          (or
+            (Array.any? &(fn [arg] (place-argument? (Box.peek arg) types)) args)
+            (stores-borrow-in-any? args types))
+        (SpecializedExpr.Let _ _ _ value body)
+          (or (stores-borrow? (Box.peek value) types)
+              (stores-borrow? (Box.peek body) types))
+        (SpecializedExpr.Do _ _ es) (stores-borrow-in-any? es types)
+        (SpecializedExpr.If _ _ c t e)
+          (or (stores-borrow? (Box.peek c) types)
+              (or (stores-borrow? (Box.peek t) types)
+                  (stores-borrow? (Box.peek e) types)))
+        (SpecializedExpr.While _ _ c b)
+          (or (stores-borrow? (Box.peek c) types)
+              (stores-borrow? (Box.peek b) types))
+        (SpecializedExpr.Match _ _ _ scrutinee branches)
+          (or
+            (stores-borrow? (Box.peek scrutinee) types)
+            (stores-borrow-in-branches? branches types))
+        (SpecializedExpr.Annotation _ _ inner _)
+          (stores-borrow? (Box.peek inner) types)
+        (SpecializedExpr.ArrayLit _ _ es) (stores-borrow-in-any? es types)
+        (SpecializedExpr.StaticArrayLit _ _ es) (stores-borrow-in-any? es types)
+        (SpecializedExpr.Lambda _ _ _ b) (stores-borrow? (Box.peek b) types)
+        _ false)))
+
+  (private follow-holders!)
+  (hidden follow-holders!)
+  (doc follow-holders! "adds to `holders` each binding of the `let` chain `expr`
+whose value mentions a holder and has a type that can hold a borrow. It returns
+false if a value that mentions a holder can store a borrow where no binding shows
+it.")
+  (sig follow-holders!
+       (Fn [(Ref SpecializedExpr) (Ref DeleterTypes) (Ref (Array CoreRef))] Bool))
+  (defn follow-holders! [expr types holders]
+    (match-ref expr
+      (SpecializedExpr.Let _ _ binder value inner)
+        (cond
+          (not (live-past-here? holders (Box.peek value)))
+            (follow-holders! (Box.peek inner) types holders)
+          (stores-borrow? (Box.peek value) types) false
+          (do
+            (when (type-keeps-borrow?
+                &(Specialize.expression-type (Box.peek value))
+                types)
+              (Array.push-back! holders (CoreRef.copy binder)))
+            (follow-holders! (Box.peek inner) types holders)))
+      _ true))
+
+  (doc holders-of "returns the names that keep the value of `binder` in use
+within `body`: `binder`, and the bindings that can hold a borrow of it, directly
+or through each other. A planned delete of `binder` may move to just after the
+last use of all of them. It returns nothing if the delete has to stay at the end
+of the scope. A delete only ever moves along the `let` chain at the start of
+`body`, so only the values bound there matter.")
+  (sig holders-of
+       (Fn
+         [(Ref CoreRef) (Ref SpecializedExpr) (Ref DeleterTypes)]
+         (Maybe (Array CoreRef))))
+  (defn holders-of [binder body types]
+    ;; a conditional move needs path-sensitive placement instead: the paths
+    ;; that gave the value away must not also free it.
+    (if (or (reflift? binder) (consumed? binder body))
+      (Maybe.Nothing)
+      (let [holders [(CoreRef.copy binder)]]
+        (if (follow-holders! body types &holders)
+          (Maybe.Just holders)
+          (Maybe.Nothing)))))
 
   (private collect-into!)
   (hidden collect-into!)

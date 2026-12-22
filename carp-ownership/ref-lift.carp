@@ -1,10 +1,14 @@
 (load "../carp-specialize/carp-specialize.carp")
 
-(doc RefLift "lifts each borrow of a value that is not a place, such as `&(f
-x)`, into a new `let`-bound temporary around the rest of its sequence. The
-temporary then lives as long as the sequence, and ownership deletes it like any
-binding. Static array literals are lifted the same way. Borrows in `while`
-conditions are not lifted. It runs on the specialized module before ownership.")
+(doc RefLift "gives each value that a program does not name, but needs a place
+for, a new `let`-bound temporary around the rest of its sequence: a borrow of
+such a value, as in `&(f x)`, a static array literal, and each argument of a call
+or element of a literal that is not `atomic?`. The bindings are in evaluation
+order, so arguments run once each and from left to right, whatever C does with
+the call, and a function of a C header can be a macro. A temporary lives as long
+as the sequence, and ownership deletes it like any binding. The temporaries of a
+`while` condition live for one evaluation of it. It runs on the specialized
+module before ownership.")
 
 (defmodule RefLift
   (private lvalue?)
@@ -24,6 +28,42 @@ conditions are not lifted. It runs on the specialized module before ownership.")
       (PrimitiveRegistry.named? reference "ref")
       (Int.= (Array.length args) 1)))
 
+  (private deref-call?)
+  (hidden deref-call?)
+  (defn deref-call? [reference args]
+    (and
+      (PrimitiveRegistry.named? reference "deref")
+      (Int.= (Array.length args) 1)))
+
+  (private atomic?)
+  (hidden atomic?)
+  (doc atomic? "checks whether `expr` can stay in the argument list of a call: a
+literal, a variable, the borrow of a variable, or what a variable points to.
+Evaluating it does nothing, so it makes no difference how often that happens.
+Literals stay because a C builtin can require a constant. A `deref` has to stay:
+its value belongs to whatever it is read from, and ownership would delete a
+temporary that holds it.")
+  (defn atomic? [expr]
+    (match-ref expr
+      (SpecializedExpr.IntLit _ _ _) true
+      (SpecializedExpr.LongLit _ _ _) true
+      (SpecializedExpr.ByteLit _ _ _) true
+      (SpecializedExpr.FloatLit _ _ _) true
+      (SpecializedExpr.DoubleLit _ _ _) true
+      (SpecializedExpr.CharLit _ _ _) true
+      (SpecializedExpr.BoolLit _ _ _) true
+      (SpecializedExpr.StringLit _ _ _) true
+      (SpecializedExpr.PatternLit _ _ _) true
+      (SpecializedExpr.UnitLit _ _) true
+      (SpecializedExpr.Reference _ _ _) true
+      (SpecializedExpr.GlobalValue _ _ _ _ _ _) true
+      (SpecializedExpr.Annotation _ _ inner _) (atomic? (Box.peek inner))
+      (SpecializedExpr.GlobalCall _ _ reference _ _ args)
+        (and
+          (or (ref-call? reference args) (deref-call? reference args))
+          (atomic? (Box.peek (Array.unsafe-nth args 0))))
+      _ false))
+
   (private scope?)
   (hidden scope?)
   (defn scope? [expr]
@@ -38,6 +78,8 @@ conditions are not lifted. It runs on the specialized module before ownership.")
 
   (private lift-node)
   (hidden lift-node)
+  (private bind)
+  (hidden bind)
   (private extract)
   (hidden extract)
   (private extract-array)
@@ -83,14 +125,30 @@ conditions are not lifted. It runs on the specialized module before ownership.")
           (Ref (Array Int))]
          SpecializedExpr))
 
+  (doc bind "adds a new temporary for `value` to `cell` and returns a reference
+to it.")
+  (defn bind [value cell]
+    (let-do [type (Specialize.expression-type &value)
+             tmp (CoreRef.init (CoreIR.fresh-id!) @"_reflift" false)]
+      (Array.push-back! cell (Pair.init (CoreRef.copy &tmp) value))
+      (SpecializedExpr.Reference (CoreIR.fresh-id!) (Box.init type) tmp)))
+
+  (doc extract-operand "extracts `expr`, and binds what is left of it unless it
+is `atomic?`.")
+  (private extract-operand)
+  (hidden extract-operand)
+  (defn extract-operand [expr cell counter]
+    (let [value (extract expr cell counter)]
+      (if (atomic? &value) value (bind value cell))))
+
   (defn extract-array [args cell counter]
     (let-do [result (the (Array (Box SpecializedExpr)) [])]
       (for [i 0 (Array.length args)]
         (Array.push-back! &result
                           (Box.init
-                            (extract (Box.peek (Array.unsafe-nth args i))
-                                     cell
-                                     counter))))
+                            (extract-operand (Box.peek (Array.unsafe-nth args i))
+                                             cell
+                                             counter))))
       result))
 
   (defn extract [expr cell counter]
@@ -103,22 +161,13 @@ conditions are not lifted. It runs on the specialized module before ownership.")
         ;; alive to the statement's end (the `address` test relies on two
         ;; inline array literals coexisting), so a nested lift scope here
         ;; would free the inner literal too early.
-        (let-do [operand (extract (Box.peek (Array.unsafe-nth args 0))
-                                  cell
-                                  counter)
-                 operand-type (Specialize.expression-type &operand)
-                 fresh-id (CoreIR.fresh-id!)
-                 tmp (CoreRef.init fresh-id @"_reflift" false)]
-          (Array.push-back! cell (Pair.init (CoreRef.copy &tmp) operand))
+        (let [operand (extract (Box.peek (Array.unsafe-nth args 0)) cell counter)]
           (SpecializedExpr.GlobalCall @id
                                       (Box.init (MonoType.copy (Box.peek type)))
                                       (CoreRef.copy reference)
                                       (Box.init (MonoType.copy (Box.peek signature)))
                                       (String.copy symbol)
-                                      [(Box.init
-                                         (SpecializedExpr.Reference (CoreIR.fresh-id!)
-                                                                    (Box.init operand-type)
-                                                                    (CoreRef.copy &tmp)))]))
+                                      [(Box.init (bind operand cell))]))
         (SpecializedExpr.GlobalCall @id
                                     (Box.init (MonoType.copy (Box.peek type)))
                                     (CoreRef.copy reference)
@@ -128,7 +177,8 @@ conditions are not lifted. It runs on the specialized module before ownership.")
       (SpecializedExpr.Call id type callee args)
       (SpecializedExpr.Call @id
                             (Box.init (MonoType.copy (Box.peek type)))
-                            (Box.init (extract (Box.peek callee) cell counter))
+                            (Box.init
+                              (extract-operand (Box.peek callee) cell counter))
                             (extract-array args cell counter))
       ; a `set!` in a sequence: its temporaries live to the end of the
       ; sequence, so the target can borrow from them (the `deftest`
@@ -318,8 +368,7 @@ conditions are not lifted. It runs on the specialized module before ownership.")
       (SpecializedExpr.While id type condition body)
         (SpecializedExpr.While @id
                                (Box.init (MonoType.copy (Box.peek type)))
-                               (Box.init
-                                 (SpecializedExpr.copy (Box.peek condition)))
+                               (Box.init (lift-node (Box.peek condition) counter))
                                (Box.init (lift-node (Box.peek body) counter)))
       (SpecializedExpr.Match id type by-reference scrutinee branches)
         (let-do [cell (the (Array (Pair CoreRef SpecializedExpr)) [])

@@ -26,7 +26,9 @@ owner (a `Local`-origin reference in tail position) and uses of a borrow whose
 owner has already moved. branch joins union moves and join origins across
 `if`/`match`/`while`, `set!` updates a binding's origin, and shared-lifetime
 accessors propagate an argument's origin to the result. only owned locals count
-as moved, so unmanaged values are copied, not moved.
+as moved, so unmanaged values are copied, not moved. when the scope of a binding
+ends and no borrow of it is left, the state forgets the binding, so its size
+follows the depth of the scopes and not the length of the function.
 
 a local is moved wherever it is used as a value that the receiving code keeps:
 as an argument passed by value, as the value of a `let` binding or a `set!`, as
@@ -55,6 +57,22 @@ branch body never mentions are still covered — and the payloads a wildcard
 it (the let, the set! site, the branch body), so the backend can tell a
 set!-site delete from a scope-exit delete on the same binder. `match-ref`
 branches borrow and never schedule deletes.
+
+a delete runs after the last use of the value and of everything that can hold a
+borrow of it, so a function that works on several large values one after the
+other holds one at a time. `Ownership.holders-of` follows the borrows through the
+later `let`s of the scope by the types of their values. the delete stays at the
+end of the scope if a borrow can be somewhere else: in a place that a `set!` or
+a call writes to, or in a raw pointer, which has no lifetime.
+
+## argument order
+
+`RefLift` runs before the borrow check. it binds each argument of a call and
+each element of a literal to a temporary, unless it is a literal, a variable, a
+borrow of a variable or what a variable points to. c does not say in which order
+it evaluates the arguments of a call, and a macro can evaluate one more than once
+or need it to be an lvalue, so without the temporaries the backends would run
+arguments in different orders.
 
 ## structured borrow places
 

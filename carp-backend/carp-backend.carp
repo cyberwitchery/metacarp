@@ -654,8 +654,7 @@ so they only appear as `let` values, which the backend can allocate.")
       (SpecializedExpr.While id type condition body)
         (SpecializedExpr.While @id
                                (Box.init (MonoType.copy (Box.peek type)))
-                               (Box.init
-                                 (SpecializedExpr.copy (Box.peek condition)))
+                               (Box.init (hoist-node (Box.peek condition)))
                                (Box.init (hoist-node (Box.peek body))))
       (SpecializedExpr.Set id type reference value)
         (let-do [cell (the (Array (Pair CoreRef SpecializedExpr)) [])
@@ -1036,17 +1035,13 @@ data, not its elements.")
 
   (sig insert-cleanup
        (Fn
-         [(Ref SpecializedExpr)
-          (Ref (Array ScopeDelete))
-          (Ref (Array (Pair String String)))
-          (Ref (Array CoreConstructorDeclaration))]
+         [(Ref SpecializedExpr) (Ref (Array ScopeDelete)) (Ref DeleterTypes)]
          SpecializedExpr))
   (sig map-recurse
        (Fn
          [(Ref (Array (Box SpecializedExpr)))
           (Ref (Array ScopeDelete))
-          (Ref (Array (Pair String String)))
-          (Ref (Array CoreConstructorDeclaration))]
+          (Ref DeleterTypes)]
          (Array (Box SpecializedExpr))))
   (sig rewrite-root
        (Fn
@@ -1154,16 +1149,19 @@ of `expr`.")
   (hidden insert-delete-at-last-use)
   (sig insert-delete-at-last-use
        (Fn
-         [(Ref SpecializedExpr) (Ref CoreRef) (Ref MonoType) (Ref String)]
+         [(Ref SpecializedExpr)
+          (Ref CoreRef)
+          (Ref (Array CoreRef))
+          (Ref MonoType)
+          (Ref String)]
          SpecializedExpr))
   (doc insert-delete-at-last-use "puts the delete of `binder` right after the
-form in `expr` that last uses it, instead of at scope exit. It is only used when
-`Ownership.delete-movable?` allows it and nothing after that form mentions the
-binder.")
-  (defn insert-delete-at-last-use [expr binder value-type symbol]
+form in `expr` that last uses one of `holders`, instead of at scope exit. The
+holders are those `Ownership.holders-of` returns.")
+  (defn insert-delete-at-last-use [expr binder holders value-type symbol]
     (match-ref expr
       (SpecializedExpr.Let id type inner-binder value body)
-      (if (Ownership.live-past-here? binder (Box.peek body))
+      (if (Ownership.live-past-here? holders (Box.peek body))
         ;; still needed deeper in the chain: keep descending
         (SpecializedExpr.Let @id
                              (Box.init (MonoType.copy (Box.peek type)))
@@ -1172,6 +1170,7 @@ binder.")
                              (Box.init
                                (insert-delete-at-last-use (Box.peek body)
                                                           binder
+                                                          holders
                                                           value-type
                                                           symbol)))
         ;; dead from here on: free it between this declaration and the rest
@@ -1621,9 +1620,24 @@ it the `break` would skip the delete at the end of the scope and leak the value.
         @(Pair.a &walked))
       scope))
 
+  (private place-delete)
+  (hidden place-delete)
+  (doc place-delete "puts the delete of `binder` into `scope`, the body it is in
+scope of: after the last use of its value if nothing can hold a borrow of it
+longer, and otherwise on each exit that does not move it.")
+  (defn place-delete [scope binder value-type symbol types]
+    (drop-on-leaving
+      (match (Ownership.holders-of binder scope types)
+        (Maybe.Just holders)
+          (insert-delete-at-last-use scope binder &holders value-type symbol)
+        (Maybe.Nothing) (insert-path-cleanup scope binder value-type symbol))
+      binder
+      value-type
+      symbol))
+
   (doc map-recurse "inserts cleanup into each element of `es`, where no
 element's value is discarded, such as call arguments.")
-  (defn map-recurse [es body-deletes delete-symbols constructors]
+  (defn map-recurse [es body-deletes types]
     (let-do [result (the (Array (Box SpecializedExpr)) [])
              n (Array.length es)]
       (for [i 0 n]
@@ -1633,38 +1647,23 @@ element's value is discarded, such as call arguments.")
                                  (insert-cleanup (Box.peek (Array.unsafe-nth es
                                                                              i))
                                                  body-deletes
-                                                 delete-symbols
-                                                 constructors)))))
+                                                 types)))))
       result))
 
-  (defn insert-cleanup [expr body-deletes delete-symbols constructors]
+  (defn insert-cleanup [expr body-deletes types]
     (match-ref expr
       (SpecializedExpr.Let id type binder value body)
-        (let [new-value (insert-cleanup (Box.peek value)
-                                        body-deletes
-                                        delete-symbols
-                                        constructors)
-              new-body (insert-cleanup (Box.peek body)
-                                       body-deletes
-                                       delete-symbols
-                                       constructors)
+        (let [new-value (insert-cleanup (Box.peek value) body-deletes types)
+              new-body (insert-cleanup (Box.peek body) body-deletes types)
               body-type (tail-expression-type &new-body)]
           (match (cleanup-for binder @id body-deletes)
             (Maybe.Just sd)
               (let [value-type (Specialize.expression-type (Box.peek value))
-                    path-cleaned (drop-on-leaving
-                      (if (Ownership.delete-movable? binder &new-body)
-                        (insert-delete-at-last-use &new-body
-                                                   binder
-                                                   &value-type
-                                                   (ScopeDelete.symbol &sd))
-                        (insert-path-cleanup &new-body
-                                             binder
-                                             &value-type
-                                             (ScopeDelete.symbol &sd)))
-                      binder
-                      &value-type
-                      (ScopeDelete.symbol &sd))]
+                    path-cleaned (place-delete &new-body
+                                               binder
+                                               &value-type
+                                               (ScopeDelete.symbol &sd)
+                                               types)]
                 (SpecializedExpr.Let @id
                                      (Box.init (MonoType.copy &body-type))
                                      (CoreRef.copy binder)
@@ -1682,13 +1681,13 @@ element's value is discarded, such as call arguments.")
           (for [i 0 n]
             (let [cleaned (insert-cleanup (Box.peek (Array.unsafe-nth es i))
                                           body-deletes
-                                          delete-symbols
-                                          constructors)]
+                                          types)]
               (if (Int.< i (Int.dec n))
                 (set! result
                       (Array.push-back result
-                                       (Box.init (rewrite-root &cleaned
-                                                               delete-symbols))))
+                                       (Box.init
+                                         (rewrite-root &cleaned
+                                                       (DeleterTypes.deletes types)))))
                 (set! result (Array.push-back result (Box.init cleaned))))))
           (SpecializedExpr.Do @id
                               (Box.init (MonoType.copy (Box.peek type)))
@@ -1697,33 +1696,18 @@ element's value is discarded, such as call arguments.")
         (SpecializedExpr.If @id
                             (Box.init (MonoType.copy (Box.peek type)))
                             (Box.init
-                              (insert-cleanup (Box.peek c)
-                                              body-deletes
-                                              delete-symbols
-                                              constructors))
+                              (insert-cleanup (Box.peek c) body-deletes types))
                             (Box.init
-                              (insert-cleanup (Box.peek t)
-                                              body-deletes
-                                              delete-symbols
-                                              constructors))
+                              (insert-cleanup (Box.peek t) body-deletes types))
                             (Box.init
-                              (insert-cleanup (Box.peek e)
-                                              body-deletes
-                                              delete-symbols
-                                              constructors)))
+                              (insert-cleanup (Box.peek e) body-deletes types)))
       (SpecializedExpr.While id type c b)
         (SpecializedExpr.While @id
                                (Box.init (MonoType.copy (Box.peek type)))
                                (Box.init
-                                 (insert-cleanup (Box.peek c)
-                                                 body-deletes
-                                                 delete-symbols
-                                                 constructors))
+                                 (insert-cleanup (Box.peek c) body-deletes types))
                                (Box.init
-                                 (insert-cleanup (Box.peek b)
-                                                 body-deletes
-                                                 delete-symbols
-                                                 constructors)))
+                                 (insert-cleanup (Box.peek b) body-deletes types)))
       (SpecializedExpr.Match id type by-reference scrutinee branches)
         (let-do [new-branches (the (Array SpecializedMatchBranch) [])
                  scrutinee-type (Specialize.expression-type (Box.peek scrutinee))
@@ -1732,10 +1716,7 @@ element's value is discarded, such as call arguments.")
             (let-do [branch (Array.unsafe-nth branches i)
                      original-body (Box.peek (SpecializedMatchBranch.body branch))
                      body-id (Specialize.expression-id original-body)
-                     cleaned (insert-cleanup original-body
-                                             body-deletes
-                                             delete-symbols
-                                             constructors)
+                     cleaned (insert-cleanup original-body body-deletes types)
                      path-cleaned cleaned
                      bindings (SpecializedMatchBranch.bindings branch)
                      pattern @(SpecializedMatchBranch.pattern branch)
@@ -1749,19 +1730,11 @@ element's value is discarded, such as call arguments.")
                   (match (cleanup-for b body-id body-deletes)
                     (Maybe.Just sd)
                       (set! path-cleaned
-                            (drop-on-leaving
-                              (if (Ownership.delete-movable? b &path-cleaned)
-                                (insert-delete-at-last-use &path-cleaned
-                                                           b
-                                                           (Box.peek (ScopeDelete.type &sd))
-                                                           (ScopeDelete.symbol &sd))
-                                (insert-path-cleanup &path-cleaned
-                                                     b
-                                                     (Box.peek (ScopeDelete.type &sd))
-                                                     (ScopeDelete.symbol &sd)))
-                              b
-                              (Box.peek (ScopeDelete.type &sd))
-                              (ScopeDelete.symbol &sd)))
+                            (place-delete &path-cleaned
+                                          b
+                                          (Box.peek (ScopeDelete.type &sd))
+                                          (ScopeDelete.symbol &sd)
+                                          types))
                     (Maybe.Nothing) ())))
               ;; unbound (`_`) slots of a by-value match drop owned payloads:
               ;; bind each slot with a deleter to a fresh local and free it
@@ -1770,7 +1743,7 @@ element's value is discarded, such as call arguments.")
               (unless @by-reference
                 (let [slots (PatternTyping.unbound-slot-types (SpecializedMatchBranch.pattern branch)
                                                               &scrutinee-type
-                                                              constructors)]
+                                                              (DeleterTypes.constructors types))]
                   (unless (Int.= 0 (Array.length &slots))
                     (let-do [fresh (the (Array CoreRef) [])
                              symbols (the (Array (Maybe String)) [])
@@ -1779,7 +1752,7 @@ element's value is discarded, such as call arguments.")
                              cursor (the (Array Int) [0])]
                       (for [j 0 (Array.length &slots)]
                         (let-do [slot (Array.unsafe-nth &slots j)
-                                 symbol (match (CAbi.symbol-for-key delete-symbols
+                                 symbol (match (CAbi.symbol-for-key (DeleterTypes.deletes types)
                                                                     &(CAbi.type-key slot))
                                    (Maybe.Just found) (Maybe.Just found)
                                    (Maybe.Nothing)
@@ -1863,14 +1836,10 @@ element's value is discarded, such as call arguments.")
                                  (Box.init
                                    (insert-cleanup (Box.peek scrutinee)
                                                    body-deletes
-                                                   delete-symbols
-                                                   constructors))
+                                                   types))
                                  new-branches))
       (SpecializedExpr.Set id type target value)
-        (let [new-value (insert-cleanup (Box.peek value)
-                                        body-deletes
-                                        delete-symbols
-                                        constructors)]
+        (let [new-value (insert-cleanup (Box.peek value) body-deletes types)]
           (match (cleanup-for target @id body-deletes)
             ;; the plan scheduled a delete of the overwritten value here:
             ;; evaluate the new value first (it may borrow the old one), then
@@ -1908,8 +1877,7 @@ element's value is discarded, such as call arguments.")
                                     (Box.init
                                       (insert-cleanup (Box.peek inner)
                                                       body-deletes
-                                                      delete-symbols
-                                                      constructors))
+                                                      types))
                                     @core-type)
       (SpecializedExpr.Call id type callee args)
         (SpecializedExpr.Call @id
@@ -1917,36 +1885,23 @@ element's value is discarded, such as call arguments.")
                               (Box.init
                                 (insert-cleanup (Box.peek callee)
                                                 body-deletes
-                                                delete-symbols
-                                                constructors))
-                              (map-recurse args
-                                           body-deletes
-                                           delete-symbols
-                                           constructors))
+                                                types))
+                              (map-recurse args body-deletes types))
       (SpecializedExpr.GlobalCall id type callee signature symbol args)
         (SpecializedExpr.GlobalCall @id
                                     (Box.init (MonoType.copy (Box.peek type)))
                                     (CoreRef.copy callee)
                                     @signature
                                     (String.copy symbol)
-                                    (map-recurse args
-                                                 body-deletes
-                                                 delete-symbols
-                                                 constructors))
+                                    (map-recurse args body-deletes types))
       (SpecializedExpr.ArrayLit id type es)
         (SpecializedExpr.ArrayLit @id
                                   (Box.init (MonoType.copy (Box.peek type)))
-                                  (map-recurse es
-                                               body-deletes
-                                               delete-symbols
-                                               constructors))
+                                  (map-recurse es body-deletes types))
       (SpecializedExpr.StaticArrayLit id type es)
         (SpecializedExpr.StaticArrayLit @id
                                         (Box.init (MonoType.copy (Box.peek type)))
-                                        (map-recurse es
-                                                     body-deletes
-                                                     delete-symbols
-                                                     constructors))
+                                        (map-recurse es body-deletes types))
       (SpecializedExpr.Lambda id type params body)
         (SpecializedExpr.Lambda @id
                                 (Box.init (MonoType.copy (Box.peek type)))
@@ -1954,8 +1909,7 @@ element's value is discarded, such as call arguments.")
                                 (Box.init
                                   (insert-cleanup (Box.peek body)
                                                   body-deletes
-                                                  delete-symbols
-                                                  constructors)))
+                                                  types)))
       _ (SpecializedExpr.copy expr)))
 
   (private resolve-cleanup)
@@ -2172,7 +2126,7 @@ literals, deletes their owned locals at their scopes, and echoes or deletes
 their results.")
   (private rewrite-roots-array)
   (hidden rewrite-roots-array)
-  (defn rewrite-roots-array [roots root-deletes delete-symbols echo constructors]
+  (defn rewrite-roots-array [roots root-deletes types echo]
     (let-do [result (the (Array (Box SpecializedExpr)) [])
              n (Array.length roots)]
       (for [i 0 n]
@@ -2184,9 +2138,8 @@ their results.")
                                      &(hoist-array-literals (Box.peek (Array.unsafe-nth roots
                                                                                         i)))
                                      root-deletes
-                                     delete-symbols
-                                     constructors)
-                                   delete-symbols
+                                     types)
+                                   (DeleterTypes.deletes types)
                                    echo)))))
       result))
 
@@ -2235,12 +2188,7 @@ deletes planned in `context`. Deletes of parameters at the body's root happen at
 exit, and the others at their sites. A negative context matches every delete.")
   (private rewrite-cleanup-body)
   (hidden rewrite-cleanup-body)
-  (defn rewrite-cleanup-body [body
-                              parameters
-                              cleanup
-                              context
-                              delete-symbols
-                              constructors]
+  (defn rewrite-cleanup-body [body parameters cleanup context types]
     (let-do [root-id (Specialize.expression-id body)
              range (cleanup-range cleanup context)
              locals (the (Array ScopeDelete) [])
@@ -2253,21 +2201,13 @@ exit, and the others at their sites. A negative context matches every delete.")
             (Array.push-back! &param-deletes @delete)
             (Array.push-back! &locals @delete))))
       (wrap-params
-        (insert-cleanup &(hoist-array-literals body)
-                        &locals
-                        delete-symbols
-                        constructors)
+        (insert-cleanup &(hoist-array-literals body) &locals types)
         &param-deletes)))
 
   (doc rewrite-bodies! "inserts the planned deletes into the bodies and roots of
 `specialized`, in place. `body-contexts` holds the ownership context of each
 body. A lifted callback only matches deletes of the body it came from.")
-  (defn rewrite-bodies! [specialized
-                         body-contexts
-                         ownership
-                         cleanup
-                         delete-symbols
-                         echo]
+  (defn rewrite-bodies! [specialized body-contexts ownership cleanup types echo]
     (let-do [bodies (SpecializationModule.bodies specialized)
              contexts (OwnershipPlan.contexts ownership)]
       (for [i 0 (Array.length bodies)]
@@ -2287,14 +2227,12 @@ body. A lifted callback only matches deletes of the body it came from.")
                                                              (SpecializedBody.parameters body)
                                                              cleanup
                                                              context
-                                                             delete-symbols
-                                                             (SpecializationModule.constructors specialized))))))
+                                                             types)))))
       (let [root-deletes (cleanup-deletes cleanup (roots-context-id ownership))]
         (let [roots (rewrite-roots-array (SpecializationModule.roots specialized)
                                          &root-deletes
-                                         delete-symbols
-                                         echo
-                                         (SpecializationModule.constructors specialized))]
+                                         types
+                                         echo)]
           (SpecializationModule.set-roots! specialized roots)))))
 
   (doc rewrite-closures! "inserts the planned deletes into the bodies of
@@ -2302,7 +2240,7 @@ body. A lifted callback only matches deletes of the body it came from.")
 lifted out of, so two instances of one generic body do not share deletes.")
   (private rewrite-closures!)
   (hidden rewrite-closures!)
-  (defn rewrite-closures! [closures cleanup delete-symbols constructors]
+  (defn rewrite-closures! [closures cleanup types]
     (for [i 0 (Array.length closures)]
       (let [closure-fn (Array.unsafe-nth closures i)]
         (ClosureFunction.set-body! closure-fn
@@ -2312,8 +2250,7 @@ lifted out of, so two instances of one generic body do not share deletes.")
                                        (ClosureFunction.parameters closure-fn)
                                        cleanup
                                        @(ClosureFunction.context closure-fn)
-                                       delete-symbols
-                                       constructors))))))
+                                       types))))))
 
   (doc prepare-cleanup "lifts the lambdas of `specialized` and inserts the
 deletes that `ownership` plans into its bodies, roots and closures.")
@@ -2323,17 +2260,17 @@ deletes that `ownership` plans into its bodies, roots and closures.")
     (if (Int.> (Array.length (OwnershipPlan.contexts ownership)) 0)
       (match (resolve-cleanup (OwnershipPlan.actions ownership) delete-symbols)
         (Result.Success cleanup)
-          (let-do [lifted (lift-lambdas specialized)]
+          (let-do [lifted (lift-lambdas specialized)
+                   types (DeleterTypes.for-module
+                     (SpecializationModule.constructors specialized)
+                     delete-symbols)]
             (rewrite-bodies! (LiftedModule.module &lifted)
                              (LiftedModule.contexts &lifted)
                              ownership
                              &cleanup
-                             delete-symbols
+                             &types
                              echo)
-            (rewrite-closures! (LiftedModule.closures &lifted)
-                               &cleanup
-                               delete-symbols
-                               (SpecializationModule.constructors specialized))
+            (rewrite-closures! (LiftedModule.closures &lifted) &cleanup &types)
             (Result.Success lifted))
         (Result.Error error) (Result.Error error))
       (Result.Error (BackendError.init @"ownership plan has no root context"))))

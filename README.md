@@ -131,6 +131,11 @@ change. `gt.carp` is what a glamorous toolkit session loads.
   expect to fail also fail here, with different text.
 - returning a reference to a by-value parameter is an error. the reference
   accepts it, and the caller reads freed memory.
+- using a reference into a temporary after the branch or loop body that made the
+  temporary is an error, for example `(f (if c (Pair.a &(make)) &other))`. the
+  reference accepts it, and `f` reads the temporary after it is gone.
+- the arguments of a call run from left to right. the reference runs arguments
+  of type `()` after the others.
 - moving a value out of a global is an error, because the global must still
   hold a value afterwards: copy it with `@`. the reference accepts some such
   programs, for example two `match`es on the same global, and they abort at
