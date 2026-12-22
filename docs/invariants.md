@@ -991,3 +991,22 @@ because the value it depends on (`spans`) has been moved or deleted". this
 compiler accepts it. in `bootstrap.carp`'s load graph, fill the value in a
 separate function that returns it, as `ProgramQuery.node-spans` does. the
 reference build in CI is the gate.
+
+### 50. a closure must not call the function it is written in [accident, about the reference compiler]
+
+inside a closure, the reference takes the name of the enclosing function for the
+closure itself, so a recursive call from the closure calls the closure:
+
+```clojure
+(deftype Tree [value Int children (Array (Box Tree))])
+(defn has? [n tree]
+  (if (= n @(Tree.value tree))
+    true
+    (Array.any? &(fn [child] (has? n (Box.peek child))) (Tree.children tree))))
+```
+
+the reference compiles this, and the program crashes, or runs forever if the
+closure and the function take arguments of the same types. this compiler calls
+`has?`. in `bootstrap.carp`'s load graph, put the recursive call in a loop or in
+a function of its own. the `reference` job in CI is the gate, because it builds
+`main.carp` with the compiler the reference built.
