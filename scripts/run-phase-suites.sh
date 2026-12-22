@@ -79,6 +79,7 @@ phase_tasks() {
   emit_task . carp-session/test/carp-session.carp normal
   emit_task . carp-session/test/prepared.carp normal
   emit_task . carp-session/test/core.carp normal
+  emit_task . carp-session/test/cell-build.carp normal
   emit_task . carp-session/test/memory.carp memory
   emit_task . carp-session/test/program.carp normal
   emit_task . carp-session/test/oracle.carp normal

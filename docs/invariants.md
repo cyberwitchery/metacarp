@@ -1014,3 +1014,19 @@ closure and the function take arguments of the same types. this compiler calls
 `has?`. in `bootstrap.carp`'s load graph, put the recursive call in a loop or in
 a function of its own. the `reference` job in CI is the gate, because it builds
 `main.carp` with the compiler the reference built.
+
+## cell builds
+
+### 51. a variable of a c header exists once in a built cell [semantic]
+
+`CellBuilder` puts the functions of the runtime headers into an object file that
+every cell links with, while clang still defines the headers' global variables
+in the cell as well. so `compile-headers` marks each global variable weak, and
+does not split headers that have a `static` variable that can change: the cell
+and the object file would each have a copy, and a program would read one after
+writing the other. nothing fails when that happens, the cell only prints a wrong
+result.
+
+**enforced by.** `a static variable of a header is one variable` and `a cell and
+the runtime share the global variables of a header` in
+`carp-session/test/cell-build.carp`.

@@ -1,0 +1,247 @@
+(load "Test.carp")
+(load "../cell-build.carp")
+(use Test)
+(Project.no-echo)
+
+(doc work "is the directory of this run. Its name has a space and a quote, as a
+user's may.")
+(def work @"")
+
+(defn core-dir []
+  (match (IO.getenv "CARP_DIR")
+    (Maybe.Just root)
+      (if (or (String.ends-with? &root "/core")
+              (String.ends-with? &root "/core/"))
+        root
+        (String.append &root (if (String.ends-with? &root "/") "core" "/core")))
+    (Maybe.Nothing) (String.copy "../../../carp/Carp/core")))
+
+(defn shell [command] (Int.= 0 (System.system command)))
+
+(defn in-work [name] (fmt "%s/%s" &work name))
+
+(defn quoted-in-work [name] (CellBuilder.quote-argument &(in-work name)))
+
+(defn say [diagnostic]
+  (IO.println
+    &(fmt "%s: %s" (Diagnostic.phase diagnostic) (Diagnostic.message diagnostic))))
+
+(doc output-of "builds `source` and returns what the executable prints, after
+`cached ` or `compiled `, which says where the runtime came from. It returns the
+phase of the error if there is no executable.")
+(defn output-of [session builder source]
+  (match (Session.build-cell session
+                             builder
+                             &(SourceInput.init @"cell:build" @source)
+                             &(in-work "cell"))
+    (Result.Error diagnostic)
+      (do (say &diagnostic) (fmt "error in %s" (Diagnostic.phase &diagnostic)))
+    (Result.Success built)
+      (let-do [ran (shell
+                 &(fmt "%s > %s"
+                       &(quoted-in-work "cell")
+                       &(quoted-in-work "printed")))
+               printed (Result.from-success (IO.read-file &(in-work "printed"))
+                                            @"")]
+        (fmt "%s %s%s"
+             (match-ref (CellBuild.runtime &built)
+               (CellRuntimeUse.Cached) "cached"
+               (CellRuntimeUse.Compiled) "compiled")
+             &(String.trim &printed)
+             (if ran "" " and fails")))))
+
+(defn builder-with [cache core optimize log-memory flags]
+  (match (CellBuilder.create &(in-work cache) core optimize log-memory flags)
+    (Result.Success builder) builder
+    (Result.Error diagnostic) (do (say &diagnostic) (System.exit 1))))
+
+(defn session-with [definitions]
+  (match (Session.create &(core-dir))
+    (Result.Error diagnostic) (do (say &diagnostic) (System.exit 1))
+    (Result.Success session)
+      (do
+        (unless (String.empty? definitions)
+          (match (Session.upsert-input &session
+                                       &(SourceInput.init @"input" @definitions))
+            (Result.Success _) ()
+            (Result.Error diagnostic) (say &diagnostic)))
+        session)))
+
+(defn written [content name]
+  (match (IO.write-file content &(in-work name))
+    (Result.Success _) true
+    (Result.Error _) false))
+
+(def map-cell "(let-do [m (the (Map String Int) (Map.create))]
+  (Map.put! &m \"a\" &41)
+  (Int.inc (Map.get &m \"a\")))")
+
+(def stateful-header "static int ticks = 0;
+int shared_ticks = 100;
+static int tick(void) { return ++ticks; }
+int tick_twice(void) { tick(); return tick(); }
+")
+
+(def shared-header "int shared_ticks = 100;
+int shared_tick(void) { return ++shared_ticks; }
+")
+
+(doc results "holds the counts of `expect`.")
+(def results (Test.State.init 0 0))
+
+(defmacro expect [expected actual description]
+  `(set! results (assert-equal &results %expected %actual %description)))
+
+(defn runtimes-are-cached []
+  (let-do [session (session-with "(defn answer [] 1)")
+           core (core-dir)
+           plain (builder-with "cache" &core false false &[])
+           optimized (builder-with "cache" &core true false &[])
+           logged (builder-with "cache" &core false true &[])]
+    (expect true
+            (String.contains-string? (CellBuilder.compiler &plain)
+                                     "clang version")
+            "a builder knows the version of clang")
+    (expect "compiled 3"
+            &(output-of &session &plain "(+ 1 2)")
+            "the first cell compiles the runtime")
+    (expect "cached 42"
+            &(output-of &session &plain map-cell)
+            "a cell that uses other functions of core finds it in the cache")
+    (expect "compiled 42"
+            &(output-of &session &optimized map-cell)
+            "an optimized build does not use the runtime of a plain one")
+    (expect "compiled true"
+            &(output-of &session &logged "(Long.> (Debug.memory-balance) -1l)")
+            "a build that logs memory does not use the runtime of a plain one")
+    (expect "cached 42"
+            &(output-of &session &optimized map-cell)
+            "the runtimes stay in the cache next to each other")
+    (expect "cached 1"
+            &(output-of &session &plain "(answer)")
+            "a cell calls a committed definition")
+    (ignore
+      (Session.upsert &session
+                      &(SourceInput.init @"input" @"(defn answer [] 2)")))
+    (expect "cached 2"
+            &(output-of &session &plain "(answer)")
+            "a cell calls the new definition after a commit replaces it")
+    (expect "error in resolve"
+            &(output-of &session &plain "(missing)")
+            "an error of the compiler keeps its phase")
+    (expect "error in clang"
+            &(output-of &session
+                        &plain
+                        "(register absent (Fn [] Int) \"absent_function\") (absent)")
+            "an error of clang is a diagnostic")
+    (expect true
+            (shell
+              &(fmt
+                "cd %s && test ! -e cell.c && test ! -e cell.o && test ! -e cell.log"
+                &(CellBuilder.quote-argument &work)))
+            "a build removes its intermediate files")
+    (expect "cached 3"
+            &(output-of &session &plain "(+ 1 2)")
+            "a failed build leaves a usable cache")))
+
+(defn changed-headers-are-compiled-again []
+  (let-do [_copied (shell
+             &(fmt "cp -R %s %s"
+                   &(CellBuilder.quote-argument &(core-dir))
+                   &(quoted-in-work "core")))
+           session (session-with "")
+           builder (builder-with "changing" &(in-work "core") false false &[])]
+    (expect "compiled 3"
+            &(output-of &session &builder "(+ 1 2)")
+            "a builder uses the headers in its own core directory")
+    (ignore
+      (shell
+        &(fmt
+          "sed 's/return x + y;/return x + y + 1000;/' %s/carp_int.h > %s/changed && mv %s/changed %s/carp_int.h"
+          &(quoted-in-work "core")
+          &(quoted-in-work "core")
+          &(quoted-in-work "core")
+          &(quoted-in-work "core"))))
+    (expect "compiled 1003"
+            &(output-of &session &builder "(+ 1 2)")
+            "a changed header compiles the runtime again")
+    (expect true
+            (shell
+              &(fmt "test $(ls -d %s/*/ | wc -l) -eq 1"
+                    &(quoted-in-work "changing")))
+            "the new runtime takes the place of the old one")))
+
+(defn private-state-stays-one-variable []
+  (let-do [_header (written stateful-header "stateful.h")
+           flags [(fmt "-I %s" &(CellBuilder.quote-argument &work))]
+           session (session-with "(system-include \"stateful.h\")
+(register tick (Fn [] Int) \"tick\")
+(register tick-twice (Fn [] Int) \"tick_twice\")")
+           plain (builder-with "state" &(core-dir) false false &flags)
+           optimized (builder-with "state" &(core-dir) true false &flags)
+           cell "(let-do [a (tick) b (tick-twice)] (+ (* 10 a) b))"]
+    (expect "compiled 13"
+            &(output-of &session &plain cell)
+            "a static variable of a header is one variable")
+    (expect "compiled 13"
+            &(output-of &session &optimized cell)
+            "a static variable of a header is one variable in an optimized build")
+    (expect "cached 13"
+            &(output-of &session &plain cell)
+            "headers with a static variable are cached too")))
+
+(defn globals-are-shared []
+  (let-do [_header (written shared-header "shared.h")
+           flags [(fmt "-I %s" &(CellBuilder.quote-argument &work))]
+           session (session-with "(system-include \"shared.h\")
+(register shared-ticks Int \"shared_ticks\")
+(register shared-tick (Fn [] Int) \"shared_tick\")")
+           plain (builder-with "state" &(core-dir) false false &flags)
+           optimized (builder-with "state" &(core-dir) true false &flags)
+           cell "(let-do [a (shared-tick) b shared-ticks] (+ a b))"]
+    (expect "compiled 202"
+            &(output-of &session &plain cell)
+            "a cell and the runtime share the global variables of a header")
+    (expect "compiled 202"
+            &(output-of &session &optimized cell)
+            "a cell and the runtime share them in an optimized build")))
+
+(defn ir-globals-are-read []
+  (do (match (CellBuilder.globals-of "@a = global i32 0, align 4
+@b = dso_local constant double 1.0
+@c = external global ptr
+@.str = private unnamed_addr constant [7 x i8] c\"global\\00\"
+@table = internal constant [2 x i8] zeroinitializer
+@llvm.used = appending global [1 x ptr] [ptr @a]
+@d = common global i32 0") (Maybe.Just found)
+        (do
+          (expect &[@"a" @"b" @"d"]
+                  (CellGlobals.names &found)
+                  "globals-of finds the variables that a file defines for others")
+          (expect false
+                  @(CellGlobals.private-state &found)
+                  "constants are not state")) (Maybe.Nothing)
+        (expect true false "globals-of reads LLVM IR")) (expect true
+                                                                (match (CellBuilder.globals-of
+                                                                    "@x = internal thread_local global i32 0")
+                                                                  (Maybe.Just found)
+                                                                    @(CellGlobals.private-state &found)
+                                                                  (Maybe.Nothing)
+                                                                    false)
+                                                                "a static thread-local variable is state")))
+
+(defn main []
+  (do
+    (set! work
+          (fmt "%s/carp cell's build.%d"
+               &(Maybe.from (IO.getenv "TMPDIR") @"/tmp")
+               (compiler-process-id)))
+    (ignore (shell &(fmt "mkdir -p %s" &(CellBuilder.quote-argument &work))))
+    (runtimes-are-cached)
+    (changed-headers-are-compiled-again)
+    (private-state-stays-one-variable)
+    (globals-are-shared)
+    (ir-globals-are-read)
+    (ignore (shell &(fmt "rm -rf %s" &(CellBuilder.quote-argument &work))))
+    (Test.print-test-results &results)
+    @(Test.State.failed &results)))

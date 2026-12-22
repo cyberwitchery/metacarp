@@ -39,6 +39,35 @@ variants stop at the lowered `BackendModule`, for other backends.
 if they add diagnostics, so that editing tools can query a program that has
 errors.
 
+`cell-build.carp` adds `Session.build-cell`, which compiles a cell to an
+executable at a path you choose. most of the time clang spends on a cell goes
+into core's c headers, because they define their functions, so a
+`CellBuilder` compiles the headers once, to a precompiled header and an object
+file, and keeps both in a cache directory. each cell is then compiled with the
+first and linked with the second:
+
+```clojure
+(match (CellBuilder.create "cell-cache" &core-dir false false &[])
+  (Result.Success builder)
+    (Session.build-cell &session &builder &cell "out/cell")
+  (Result.Error diagnostic) (Result.Error diagnostic))
+```
+
+the two booleans are the compiler's `--optimize` and `--log-memory`, and the
+array holds more flags for clang. a compiled runtime is used again only for the
+same compiler version, session api, clang version and target, working directory,
+flags and includes. clang checks the size and modification time of the headers
+itself, and if a build fails with a cached runtime, it is tried once more with a
+new one. a header with `static` variables that can change has to be compiled
+into each cell, since two object files would each get their own copy, so its
+cells only get the precompiled header. the result says whether the runtime was
+cached and how long emission, the runtime, clang and the link took. nothing is
+ever evicted, except that a new runtime replaces the outdated one for the same
+key, so the host decides when to delete the cache directory.
+`emit-cell-parts` returns the includes and the rest of the c separately, for
+hosts that call the c compiler themselves. `test/benchmark.carp` compares
+`build-cell` with compiling the output of `emit-cell` at once.
+
 the llvm host in `carp-llvm-backend/carp-session-jit.carp` adds a native layer:
 one orc lljit and llvm context per session. each cell contributes a module with
 only the symbols not yet published, so compiled globals and their storage
