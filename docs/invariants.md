@@ -568,6 +568,10 @@ so the c name of a nominal application (`CAbi.nominal-name`: `Box__int`,
 layout of a record (flat, its own field names, no union and no tag) are abi,
 not internal choices. a structural key that only has to be unique cannot
 serve, because the templates were written against the reference's spelling.
+a type variable in a template is therefore replaced by position
+(`replace-template-type`): in `Box__$a` it continues an identifier and is
+spelled as in a name, so a box of an `(Array Int)` is `Box__Array__int`, and in
+`$a* p` it is the c type, `Array`.
 sum types keep the tagged union (`data` and `tag`), which no template names.
 the c and llvm layouts must agree here too: the llvm backend links its objects
 against the same `deftemplate` c, and its single-variant struct `{ {fields} }`
