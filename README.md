@@ -14,7 +14,8 @@ listed below.
 
 the [releases](https://github.com/cyberwitchery/metacarp/releases) page has two
 archives each for linux x86-64 and macos arm64, a full install and a partial
-one. both need `clang`.
+one. both need `clang`. the linux archives run on any x86-64 cpu and need glibc
+2.38 or later, for example ubuntu 24.04 or debian 13.
 
 `metacarp-<version>-<os>-<arch>.tar.gz` is the full install. its `bin/metacarp`
 has both backends, the repl and the language server. it needs libedit and the
