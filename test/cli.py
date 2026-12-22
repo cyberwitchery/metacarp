@@ -89,6 +89,26 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(executed.returncode, 0, executed.stderr)
             self.assertEqual(executed.stdout, "compiled through metacarp\n")
 
+    def test_a_c_macro_gets_each_argument_once_and_as_an_lvalue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "macros.h").write_text(
+                "#define TWICE_MAX(a, b) ((a) > (b) ? (a) : (b))\n"
+                "#define THROUGH_ADDRESS(x) (*(int *)&(x))\n"
+            )
+            (root / "program.carp").write_text(
+                '(relative-include "macros.h")\n'
+                '(register twice-max (Fn [Int Int] Int) "TWICE_MAX")\n'
+                '(register through-address (Fn [Int] Int) "THROUGH_ADDRESS")\n'
+                '(defn say [n] (do (IO.println &(Int.str n)) n))\n'
+                '(defn main []\n'
+                '  (do (IO.println &(Int.str (twice-max (say 3) (say 2))))\n'
+                '      (IO.println &(Int.str (through-address (say 7))))))\n'
+            )
+            result = self.invoke("-x", "--core", CORE, "program.carp", cwd=root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split(), ["3", "2", "3", "7", "7"])
+
     def test_compiler_option_errors_do_not_start_a_repl(self):
         result = self.invoke("--unknown")
         self.assertEqual(result.returncode, 2)
