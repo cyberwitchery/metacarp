@@ -1,5 +1,6 @@
 #ifndef METACARP_TEST_FOREIGN_CALLBACK_H
 #define METACARP_TEST_FOREIGN_CALLBACK_H
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -20,6 +21,28 @@ int callback_both(int (*f)(int), bool (*test)(int), int x) {
 }
 double callback_mixed(double (*f)(int, double, float, int64_t), int x) {
   return f(x, 1.5, 2.5f, INT64_C(1) << 40);
+}
+
+/* macros that take a function */
+#define CALLBACK_ALIAS callback_apply
+#define CALLBACK_TWICE(f, x) callback_apply((f), callback_apply((f), (x)))
+
+/* variadic functions, with a callback before and in the variable arguments */
+int callback_sum(int (*f)(int), int count, ...) {
+  va_list values;
+  int sum = 0;
+  va_start(values, count);
+  for (int i = 0; i < count; i++) sum += f(va_arg(values, int));
+  va_end(values);
+  return sum;
+}
+int callback_last(int x, ...) {
+  va_list values;
+  int (*f)(int);
+  va_start(values, x);
+  f = va_arg(values, int (*)(int));
+  va_end(values);
+  return f(x);
 }
 
 /* a callback that C calls after the call that passed it has returned */
