@@ -76,6 +76,90 @@ part of a name, and as a C type everywhere else.")
         (Result.Error _) ()))
     result))
 
+(doc declared-storage-free? "checks whether the declared type `type` is `()` or
+a reference to it. The C declaration of a template has no parameter for an
+argument of such a type.")
+(defn declared-storage-free? [type]
+  (match-ref type
+    (CoreType.Unit) true
+    (CoreType.Reference inner _)
+      (match-ref (Box.peek inner) (CoreType.Unit) true _ false)
+    _ false))
+
+(doc stored-arguments "returns, for each argument of the declared type
+`source-signature` that has a parameter in the C declaration of a template,
+whether its type in `concrete-signature` has storage.")
+(defn stored-arguments [source-signature concrete-signature]
+  (let-do [stored (the (Array Bool) [])]
+    (match-ref source-signature
+      (CoreType.Function sources _)
+        (match-ref concrete-signature
+          (MonoType.Function concretes _)
+            (for [i 0 (Int.min (Array.length sources) (Array.length concretes))]
+              (unless (declared-storage-free? (Box.peek (Array.unsafe-nth sources
+                                                                          i)))
+                (Array.push-back! &stored
+                                  (not
+                                    (unit-type?
+                                      (Box.peek (Array.unsafe-nth concretes i)))))))
+          _ ())
+      _ ())
+    stored))
+
+(doc template-parameters "returns where the parameter list of the C declaration
+`text` of a template starts and ends, and its parameters, or `Nothing` if no
+list follows `$NAME`.")
+(defn template-parameters [text]
+  (let-do [length (String.length text)
+           at (find-template-token text "$NAME" 0)
+           open (if (Int.< at 0) -1 (String.index-of-from text \( (Int.+ at 4)))
+           parameters (the (Array String) [])
+           depth 0
+           start (Int.inc open)
+           end -1]
+    (when (Int.>= open 0)
+      (for [i open length]
+        (let-do [character (String.char-at text i)
+                 closes (Char.= character \))]
+          ; a parameter starts after the spaces that follow a comma
+          (when (and (Int.= i start) (Char.= character \space))
+            (set! start (Int.inc i)))
+          (when closes (set! depth (Int.dec depth)))
+          (when-do (or (and closes (Int.= depth 0))
+                       (and (Char.= character \,) (Int.= depth 1)))
+            (Array.push-back! &parameters (String.byte-slice text start i))
+            (set! start (Int.inc i)))
+          (when-do (and closes (Int.= depth 0)) (set! end i) (break))
+          (when (Char.= character \() (set! depth (Int.inc depth))))))
+    (if (Int.< end 0)
+      (Maybe.Nothing)
+      (Maybe.Just (Pair.init (Pair.init (Int.inc open) end) parameters)))))
+
+(doc elide-template-parameters "removes the parameters without storage from the
+C declaration `text` of a template: those that a type variable makes `()` or a
+reference to it in `concrete-signature`. A call passes no argument for them, and
+C has no parameters of type `void`. The body can not refer to them.")
+(defn elide-template-parameters [text source-signature concrete-signature]
+  (let [stored (stored-arguments source-signature concrete-signature)]
+    (if (Array.all? &(fn [has-storage] @has-storage) &stored)
+      (String.copy text)
+      (match (template-parameters text)
+        (Maybe.Nothing) (String.copy text)
+        (Maybe.Just found)
+          (let [span (Pair.a &found)
+                parameters (Pair.b &found)]
+            ; a declaration that does not match its type is left as written
+            (if (/= (Array.length parameters) (Array.length &stored))
+              (String.copy text)
+              (let-do [kept (the (Array String) [])]
+                (for [i 0 (Array.length parameters)]
+                  (when @(Array.unsafe-nth &stored i)
+                    (Array.push-back! &kept @(Array.unsafe-nth parameters i))))
+                (String.concat
+                  &[(String.byte-slice text 0 @(Pair.a span))
+                    (if (Array.empty? &kept) @"void" (String.join ", " &kept))
+                    (String.byte-slice text @(Pair.b span) (String.length text))]))))))))
+
 (defn source-template-declaration [declaration]
   (match-ref declaration
     (BackendDeclaration.SourceTemplate symbol
@@ -87,7 +171,11 @@ part of a name, and as a C type everywhere else.")
                                         (Box.peek concrete-signature)
                                         &[])
         (Result.Success bindings)
-          (match (instantiate-template-text source-declaration &bindings)
+          (match (instantiate-template-text
+              &(elide-template-parameters source-declaration
+                                          (Box.peek source-signature)
+                                          (Box.peek concrete-signature))
+              &bindings)
             (Result.Success typed-declaration)
               (Result.Success
                 (String.append &(linkage symbol)
@@ -1909,12 +1997,15 @@ Specialization has already chosen its interface dependencies.")
                             (StringBuf.append-str &buffer &data)
                             (StringBuf.append-str &buffer ")[arg1]);
 ")))
-                        (StringBuf.append-str &buffer "  ((")
-                        (StringBuf.append-str &buffer &rendered-element)
-                        (StringBuf.append-str &buffer "*)")
-                        (StringBuf.append-str &buffer &data)
-                        (StringBuf.append-str &buffer ")[arg1] = arg2;
-")
+                        ; an element without storage is not passed or written
+                        (unless-do (unit-type?
+                            (Box.peek (Array.unsafe-nth arguments 2)))
+                          (StringBuf.append-str &buffer "  ((")
+                          (StringBuf.append-str &buffer &rendered-element)
+                          (StringBuf.append-str &buffer "*)")
+                          (StringBuf.append-str &buffer &data)
+                          (StringBuf.append-str &buffer ")[arg1] = arg2;
+"))
                         (unless by-reference
                           (StringBuf.append-str &buffer "  return arg0;
 "))
@@ -1938,32 +2029,40 @@ Specialization has already chosen its interface dependencies.")
                         (match (render-type
                             (Box.peek (Array.unsafe-nth element-arguments 0)))
                           (Result.Success rendered-element)
-                            (let-do [buffer (StringBuf.create)
+                            (let-do [; the predicate gets no argument for an
+                                     ; element without storage
+                                     storage-free (unit-type?
+                                       (Box.peek (Array.unsafe-nth element-arguments
+                                                                   0)))
+                                     with-env (if storage-free
+                                       @"((bool (*)(void*))(*arg0).callback)((*arg0).env)"
+                                       (fmt
+                                         "((bool (*)(void*, %s*))(*arg0).callback)((*arg0).env, &((%s*)arg1.data)[i])"
+                                         &rendered-element
+                                         &rendered-element))
+                                     without-env (if storage-free
+                                       @"((bool (*) (void))(*arg0).callback)()"
+                                       (fmt
+                                         "((bool (*) (%s*))(*arg0).callback)(&((%s*)arg1.data)[i])"
+                                         &rendered-element
+                                         &rendered-element))
+                                     keep (if storage-free
+                                       @"insertIndex++"
+                                       (fmt
+                                         "((%s*)arg1.data)[insertIndex++] = ((%s*)arg1.data)[i]"
+                                         &rendered-element
+                                         &rendered-element))
+                                     buffer (StringBuf.create)
                                      _ignored-head (StringBuf.append-str &buffer
                                                                          &head)]
-                              (StringBuf.append-str &buffer " {
+                              (StringBuf.append-str &buffer &(fmt " {
   int insertIndex = 0;
   for(int i = 0; i < arg1.len; ++i) {
     if((*arg0).env
-       ? ((bool (*)(void*, ")
-                              (StringBuf.append-str &buffer &rendered-element)
-                              (StringBuf.append-str &buffer
-                                                    "*))(*arg0).callback)((*arg0).env, &((")
-                              (StringBuf.append-str &buffer &rendered-element)
-                              (StringBuf.append-str &buffer "*)arg1.data)[i])
-       : ((bool (*) (")
-                              (StringBuf.append-str &buffer &rendered-element)
-                              (StringBuf.append-str &buffer
-                                                    "*))(*arg0).callback)(&((")
-                              (StringBuf.append-str &buffer &rendered-element)
-                              (StringBuf.append-str &buffer "*)arg1.data)[i])) {
-      ((")
-                              (StringBuf.append-str &buffer &rendered-element)
-                              (StringBuf.append-str &buffer
-                                                    "*)arg1.data)[insertIndex++] = ((")
-                              (StringBuf.append-str &buffer &rendered-element)
-                              (StringBuf.append-str &buffer "*)arg1.data)[i];
-    }")
+       ? %s
+       : %s) {
+      %s;
+    }" &with-env &without-env &keep))
                               (when (Int.> (Array.length dependencies) 0)
                                 (let-do [dependency (Array.unsafe-nth dependencies
                                                                       0)]
@@ -2019,8 +2118,10 @@ Specialization has already chosen its interface dependencies.")
                                  _ false)
                                element-access (fmt "((%s*)arg0->data)[i]"
                                                    &rendered-element)
-                               call-arg (if by-ref
-                                 (fmt "&(%s)" &element-access)
+                               ; an element without storage is not passed
+                               call-arg (cond
+                                 (unit-type? &element) @""
+                                 by-ref (fmt "&(%s)" &element-access)
                                  (String.copy &element-access))
                                str-call (fmt "temp = %s(%s);"
                                              &dependency-symbol
@@ -2065,7 +2166,7 @@ Specialization has already chosen its interface dependencies.")
             (if (Int.= 1 (Array.length dependencies))
               (match (template-element-type (Box.peek signature))
                 (Result.Success element)
-                  (match (CBackend.render-type &element)
+                  (match (render-element-type &element)
                     (Result.Success rendered-element)
                       (let [dependency (Array.unsafe-nth dependencies 0)
                             dependency-symbol (sanitize (BackendDependency.symbol dependency))]
@@ -2079,16 +2180,21 @@ Specialization has already chosen its interface dependencies.")
   copy.data = arg0->len == 0 ? NULL : CARP_MALLOC(sizeof(")
                           (StringBuf.append-str &buffer &rendered-element)
                           (StringBuf.append-str &buffer ") * arg0->len);
-  for(size_t i = 0; i < arg0->len; i++) {
+")
+                          ; an element without storage has nothing to copy
+                          (unless-do (unit-type? &element)
+                            (StringBuf.append-str &buffer
+                                                  "  for(size_t i = 0; i < arg0->len; i++) {
     ((")
-                          (StringBuf.append-str &buffer &rendered-element)
-                          (StringBuf.append-str &buffer "*)copy.data)[i] = ")
-                          (StringBuf.append-str &buffer &dependency-symbol)
-                          (StringBuf.append-str &buffer "(&(((")
-                          (StringBuf.append-str &buffer &rendered-element)
-                          (StringBuf.append-str &buffer "*)arg0->data)[i]));
+                            (StringBuf.append-str &buffer &rendered-element)
+                            (StringBuf.append-str &buffer "*)copy.data)[i] = ")
+                            (StringBuf.append-str &buffer &dependency-symbol)
+                            (StringBuf.append-str &buffer "(&(((")
+                            (StringBuf.append-str &buffer &rendered-element)
+                            (StringBuf.append-str &buffer "*)arg0->data)[i]));
   }
-  return copy;
+"))
+                          (StringBuf.append-str &buffer "  return copy;
 }")
                           (Result.Success (StringBuf.into-string buffer))))
                     (Result.Error error) (Result.Error error))
