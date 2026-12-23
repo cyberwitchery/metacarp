@@ -85,6 +85,12 @@ lowering decisions worth knowing:
   `(void*)<symbol>`. a name that is both a function and a macro is called as the
   macro, as in c, and its value is the function, so a variadic one uses its
   fixed-arity function.
+- a registered value that is not a function is read through a getter in the shim,
+  because its c text can be any expression, such as `-1` or `(1 + 2)`, and has no
+  symbol then. the getter is called `<name>_carpvalue`, and `<name>` is the
+  `CAbi.mangle` of the text and the type. so two texts never share a getter, and
+  neither does one text that is registered at two types. an aggregate leaves
+  through an out-pointer. a value of type `()` is not read at all.
 - a registered function or macro takes a function as a plain c function pointer,
   so its wrapper passes on the `callback` of the `Lambda`. the wrapper of a
   template passes the whole `Lambda`. the callback of a function that moves an
