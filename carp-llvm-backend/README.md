@@ -85,6 +85,10 @@ lowering decisions worth knowing:
   `(void*)<symbol>`. a name that is both a function and a macro is called as the
   macro, as in c, and its value is the function, so a variadic one uses its
   fixed-arity function.
+- a registered function or macro takes a function as a plain c function pointer,
+  so its wrapper passes on the `callback` of the `Lambda`. the wrapper of a
+  template passes the whole `Lambda`. the callback of a function that moves an
+  aggregate is its adapter in the shim, which has the c calling convention.
 - ownership-planned code works: plan-inserted deletes arrive as ordinary
   calls (declared on demand from their own call signature — the c backend
   leans on header declarations there), the `ref`/`deref` builtins (ids 5/6)

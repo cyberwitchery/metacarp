@@ -21,6 +21,10 @@ elided, pattern-binding extraction, the parameterized primitive templates
 final translation unit with `carp_init_globals` and `main`. c names come from
 `carp-c-abi`'s mangling.
 
+a function that is passed to a `register`ed c function is rendered as the
+`callback` of its `Lambda`, a plain c function pointer. every other callee takes
+the whole `Lambda`.
+
 cleanup uses one body rewrite for ordinary functions and lifted callbacks,
 preserving context-specific deleters and the distinction between parameter-exit
 and assignment-site deletes. it resolves binding deletes once, then uses a
