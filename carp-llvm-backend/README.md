@@ -58,7 +58,10 @@ lowering decisions worth knowing:
   double. so a variadic function gets a fixed-arity c function in the shim for
   each signature it is used at, `<symbol>_carpfixed_<signature>`, and calls and
   function values use that. other scalar functions are called directly. a name
-  that the headers do not declare, such as a macro, is not variadic.
+  that the headers do not declare, such as a macro, is not variadic. the query
+  also asks the preprocessor for the names of all macros, once for each set of
+  headers. it does not ask about each name, because it also records functions
+  that no cell has registered yet, and these can have a macro of the same name.
 - a jit owns its layout cache within a publication generation. the key includes
   the query source, target, core directory, and c flags. for functions the
   headers take the place of the query source, and what is known about one stays
@@ -72,10 +75,20 @@ lowering decisions worth knowing:
   through an out-pointer — so the c compiler performs all aggregate abi
   coercions on its side. the llvm side spills arguments to entry-block slots
   and calls the wrapper. llvm-to-llvm calls pass aggregates directly.
-- a registered function takes a function as a plain c function pointer, so its
-  wrapper passes on the `callback` of the `Lambda`. the wrapper of a template
-  passes the whole `Lambda`. the callback of a function that moves an aggregate
-  is its adapter in the shim, which has the c calling convention.
+- a name bound with `register` can be a c macro, and a macro has no symbol. most
+  macros are in system headers, so only the preprocessor knows them. a call to a
+  macro goes through a wrapper in the shim, `<symbol>_carpmacro_<signature>`,
+  that uses the pointer protocol above. the macro gets an lvalue as its argument,
+  and a macro that looks at the type of its argument, like `isnan`, can be
+  registered with several signatures. a macro used as a function value is read
+  through `<symbol>_carpmacrovalue`, which returns what the c backend stores,
+  `(void*)<symbol>`. a name that is both a function and a macro is called as the
+  macro, as in c, and its value is the function, so a variadic one uses its
+  fixed-arity function.
+- a registered function or macro takes a function as a plain c function pointer,
+  so its wrapper passes on the `callback` of the `Lambda`. the wrapper of a
+  template passes the whole `Lambda`. the callback of a function that moves an
+  aggregate is its adapter in the shim, which has the c calling convention.
 - ownership-planned code works: plan-inserted deletes arrive as ordinary
   calls (declared on demand from their own call signature — the c backend
   leans on header declarations there), the `ref`/`deref` builtins (ids 5/6)
