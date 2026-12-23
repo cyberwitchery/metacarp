@@ -8,8 +8,9 @@
 #                           through generation 2
 #   run-assurance.sh self   reference suite, fixed point, leaks, expansion,
 #                           library linkage
-#   run-assurance.sh sanitize  the reference suite again, every generated
-#                           program built with AddressSanitizer
+#   run-assurance.sh sanitize  the reference suite and the memory fixtures
+#                           again, every generated program built with
+#                           AddressSanitizer
 #   run-assurance.sh llvm   the LLVM backend's tests and its memory fixtures
 #                           under both backends
 #   run-assurance.sh all    phase and self (not sanitize or llvm, which CI
@@ -200,6 +201,10 @@ run_sanitize() {
   bootstrap
   cd "$repo_root"
   CARP_SELF_SANITIZE=1 "$script_dir/run-carp-suite-self.sh"
+  # leaks fail a fixture through its own memory balance
+  CARP_EXTRA_CFLAGS="${CARP_EXTRA_CFLAGS:-} -fsanitize=address -fno-omit-frame-pointer -O1" \
+    ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}abort_on_error=1:detect_leaks=0" \
+    "$script_dir/check-llvm-memory.sh"
 }
 
 run_llvm() {
