@@ -219,6 +219,7 @@ run_llvm() {
     CARP_DIR="$core_dir" "$compiler" -c "$core_dir" -x test/artifacts.carp
     CARP_DIR="$core_dir" "$compiler" -c "$core_dir" -x test/inspection-layout.carp
     CARP_DIR="$core_dir" "$compiler" -c "$core_dir" -x test/foreign-layout.carp
+    CARP_DIR="$core_dir" "$compiler" -c "$core_dir" -x test/variadic-call.carp
   )
   if CARP_DIR="$core_dir" "$compiler" -c "$core_dir" -x carp-repl/test/native/browse.carp; then
     :
