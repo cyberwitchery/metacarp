@@ -1046,6 +1046,13 @@ of a session can call a registered function that only an earlier cell declares.
 the wrapper is then made from the call, and the function counts as registered
 unless it is a template that a cell published.
 
+this happens at direct calls only. a call through a function value does not know
+its callee and passes the `Lambda`, so a registered function that takes a
+function must not become a value: `Specialize.takes-callback?` rejects it for
+both backends and for sessions, at the concrete type of the use. it also rejects
+the one use that would work, passing such a function to another registered
+function.
+
 a closure with captures loses its environment on the way. its callback takes the
 environment as first argument, so it works only if c passes it there, for
 example as user data obtained with `Function.unsafe-env-ptr`. the call moves the
@@ -1054,7 +1061,9 @@ done with it.
 
 **failure mode.** clang rejects a `Lambda` where the parameter is a function
 pointer. it accepts one for a variadic parameter, and a `.callback` where a
-template reads the environment fails at run time only.
+template reads the environment fails at run time only, like a call through a
+value.
 
 **enforced by.** `foreign-callback.carp` in `carp-llvm-backend/test/memory` under
-both backends, and `carp-llvm-backend/test/incremental-abi.carp` for later cells.
+both backends, `carp-llvm-backend/test/incremental-abi.carp` for later cells, and
+`rejects-callback-functions-as-values?` in the specialize suite.
