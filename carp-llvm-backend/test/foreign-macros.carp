@@ -1,0 +1,138 @@
+(load "../carp-session-jit.carp")
+(load "Test.carp")
+(Project.no-echo)
+(use-all Test)
+
+(defn core-dir []
+  (match (IO.getenv "CARP_DIR")
+    (Maybe.Just root)
+      (if (String.ends-with? &root "/core") root (String.append &root "/core"))
+    (Maybe.Nothing) @"../../../carp/core"))
+
+(def macro-declarations
+  @"(Unsafe.preproc (Unsafe.emit-c \"#define JIT_NEXT(x) ((*(int *)&(x)) + 1)\"))
+(Unsafe.preproc (Unsafe.emit-c \"#define JIT_SIZE(x) ((int)sizeof(x))\"))
+(Unsafe.preproc (Unsafe.emit-c \"#define JIT_ALIAS abs\"))
+(Unsafe.preproc (Unsafe.emit-c \"typedef struct { int x; } JitNarrow; typedef struct { int x; double y[4]; } JitWide;\"))
+(Unsafe.preproc (Unsafe.emit-c \"#define JIT_NARROW(n) ((JitNarrow){ (n) })\"))
+(Unsafe.preproc (Unsafe.emit-c \"#define JIT_WIDE(n) ((JitWide){ (n), { 0 } })\"))
+(Unsafe.preproc (Unsafe.emit-c \"#define JIT_X(v) ((v).x)\"))
+(Unsafe.preproc (Unsafe.emit-c \"#define JIT_COPY(v) (*(v))\"))
+(register-type JitNarrow)
+(register-type JitWide)
+(register narrow (Fn [Int] JitNarrow) \"JIT_NARROW\")
+(register wide (Fn [Int] JitWide) \"JIT_WIDE\")
+(register narrow-x (Fn [JitNarrow] Int) \"JIT_X\")
+(register wide-x (Fn [JitWide] Int) \"JIT_X\")
+(register narrow-copy (Fn [(Ref JitNarrow)] JitNarrow) \"JIT_COPY\")
+(register wide-copy (Fn [(Ref JitWide)] JitWide) \"JIT_COPY\")
+(implements copy narrow-copy)
+(implements copy wide-copy)
+(register jit-next (Fn [Int] Int) \"JIT_NEXT\")
+(register int-size (Fn [Int] Int) \"JIT_SIZE\")
+(register byte-size (Fn [Byte] Int) \"JIT_SIZE\")
+(register jit-alias (Fn [Int] Int) \"JIT_ALIAS\")
+(defn jit-apply [f n] (f n))
+(defn jit-exit [status] (let [s @status] (System.get-exit-status s)))")
+
+(defn names? [cache name] (Set.contains? (ForeignMacroCache.names cache) name))
+
+(defn query-with [backend flags cache]
+  (do
+    (ignore (LLVM.initialize-native-target))
+    (ForeignMacros.query backend
+                         &(LLVM.default-target-triple)
+                         &(core-dir)
+                         flags
+                         "/tmp"
+                         cache)))
+
+(defn query-checks []
+  (let-do [checks (the (Array Bool) [])]
+    (match (CarpCompiler.lower-source
+        "(register c-abs (Fn [Int] Int) \"abs\") (c-abs 1)")
+      (Result.Error error) (IO.errorln &(CompileError.render &error))
+      (Result.Success backend)
+        (match (query-with &backend &[] &(ForeignMacros.empty-cache))
+          (Result.Error error) (IO.errorln &error)
+          (Result.Success cache)
+            (do
+              (Array.push-back! &checks (names? &cache "CARP_MALLOC"))
+              (Array.push-back! &checks (names? &cache "NULL"))
+              (Array.push-back! &checks (not (names? &cache "abs")))
+              (Array.push-back! &checks
+                                (match (query-with &backend
+                                                   &[@"-DFROM_A_FLAG=1"]
+                                                   &cache)
+                                  (Result.Error _) false
+                                  (Result.Success changed)
+                                    (names? &changed "FROM_A_FLAG")))
+              ;; a marker that only the cache holds shows that it was reused
+              (Set.put! (ForeignMacroCache.names &cache) "only cached")
+              (Array.push-back! &checks
+                                (match (query-with &backend &[] &cache)
+                                  (Result.Error _) false
+                                  (Result.Success repeated)
+                                    (names? &repeated "only cached"))))))
+    checks))
+
+(defn run-cell [jit session source]
+  (match (SessionJit.run-cell jit
+                              session
+                              &(SourceInput.init @"macros:cell" @source))
+    (Result.Error error) (do (IO.errorln (Diagnostic.message &error)) -1)
+    (Result.Success value) value))
+
+(defn cell-results []
+  (let-do [results (the (Array Int) [])
+           core (core-dir)]
+    (match (Session.create &core)
+      (Result.Error error) (IO.errorln (Diagnostic.message &error))
+      (Result.Success session)
+        (let-do [jit (SessionJit.create &core "/tmp")
+                 input (SourceInput.init @"macros:declarations"
+                                         @&macro-declarations)]
+          (match (Session.upsert-input &session &input)
+            (Result.Error error) (IO.errorln (Diagnostic.message &error))
+            (Result.Success _)
+              (let-do [cells [@"(let [n 40] (jit-next n))"
+                              @"(let [n 41] (jit-next n))"
+                              @"(int-size 1)"
+                              @"(byte-size 1b)"
+                              @"(jit-alias -5)"
+                              @"(jit-apply jit-alias -6)"
+                              @"(jit-apply jit-alias -7)"
+                              @"(jit-exit &768)"
+                              @"(narrow-x (narrow 8))"
+                              @"(wide-x (wide 9))"
+                              @"(let [w (wide 10)] (wide-x @&w))"
+                              @"(let [w (wide 11) f (fn [] (wide-x @&w))] (f))"]]
+                (for [i 0 (Array.length &cells)]
+                  (Array.push-back! &results
+                                    (run-cell &jit
+                                              &session
+                                              (Array.unsafe-nth &cells i))))
+                (ignore (SessionJit.reset-code! &jit))
+                (Array.push-back! &results
+                                  (run-cell &jit
+                                            &session
+                                            (Array.unsafe-first &cells)))))
+          (SessionJit.dispose &jit)))
+    results))
+
+(deftest test
+  (assert-equal test
+    &(Set.from-array &[@"PLAIN" @"EMPTY" @"CALL"])
+    &(ForeignMacros.defined-names "#define PLAIN 1
+#define EMPTY
+#define CALL(x) (x)
+")
+    "a macro's name ends at a space, a parenthesis or the end of its line")
+  (assert-equal test
+    &[true true true true true]
+    &(query-checks)
+    "a query finds macros of headers and flags, no functions, and is cached")
+  (assert-equal test
+    &[41 42 4 1 5 6 7 3 8 9 10 11 41]
+    &(cell-results)
+    "cells call macros and use them as values, also in later cells and after a reset"))

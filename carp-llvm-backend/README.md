@@ -47,13 +47,15 @@ lowering decisions worth knowing:
   the target clang and the actual c headers. the query emits constants to ir
   without executing target code. registered type declarations survive lowering
   so emission and inspection use the same facts. the cli prepares these facts
-  before emitting; embedding hosts pass them through `emit-module-with-layouts`
-  or `emit-module-incremental-with-layouts`. missing value layouts are errors;
-  incomplete types can still be used behind pointers and references.
-- a jit owns its layout cache within a publication generation. the key includes
-  the query source, target, core directory, and c flags. resetting code also
-  clears layout facts; native header changes require that same reset as cached
-  c support. published inspection environments retain their own layout facts.
+  and the macro names below before emitting; embedding hosts pass both through
+  `emit-module-with-layouts` or `emit-module-incremental-with-layouts`. missing
+  value layouts are errors; incomplete types can still be used behind pointers
+  and references.
+- a jit owns its layout and macro caches within a publication generation. the
+  key includes the query source, target, core directory, and c flags. resetting
+  code also clears these facts; native header changes require that same reset as
+  cached c support. published inspection environments retain their own layout
+  facts.
 - aggregates cross the llvm/c call boundary through generated pointer-only
   wrappers: a c-native callee (template or header-backed registered function)
   whose signature moves an aggregate by value gets a `<symbol>_carpabi`
@@ -61,6 +63,17 @@ lowering decisions worth knowing:
   through an out-pointer — so the c compiler performs all aggregate abi
   coercions on its side. the llvm side spills arguments to entry-block slots
   and calls the wrapper. llvm-to-llvm calls pass aggregates directly.
+- a name bound with `register` can be a c macro, and a macro has no symbol.
+  `ForeignMacros` asks the preprocessor of the target clang which names are
+  macros after the module's headers, because most of them are in system headers.
+  a call to a macro goes through a wrapper in the shim,
+  `<symbol>_carpmacro_<signature>`, that uses the pointer protocol above. the
+  macro gets an lvalue as its argument, and a macro that looks at the type of
+  its argument, like `isnan`, can be registered with several signatures. a macro
+  used as a function value is read through `<symbol>_carpmacrovalue`, which
+  returns what the c backend stores, `(void*)<symbol>`. a name that is both a
+  function and a macro is called as the macro, as in c. other registered
+  functions are called directly, without the cost of a wrapper.
 - ownership-planned code works: plan-inserted deletes arrive as ordinary
   calls (declared on demand from their own call signature — the c backend
   leans on header declarations there), the `ref`/`deref` builtins (ids 5/6)

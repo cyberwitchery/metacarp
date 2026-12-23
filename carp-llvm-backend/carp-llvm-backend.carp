@@ -17,6 +17,7 @@
 (load "artifacts.carp")
 (LLVM.setup)
 (load "foreign-layout.carp")
+(load "foreign-macros.carp")
 ; the JIT finds registered intrinsics in the host process. on linux it only
 ; searches the dynamic symbol table, so the executable exports its symbols.
 (when (= (host-os) "linux") (add-cflag "-rdynamic"))
@@ -96,6 +97,19 @@ does not declare, such as the accessors of registered types.")
 (def *llvm-preproc-syms* (the (Array String) []))
 (doc *llvm-preproc-sigs* "holds the signatures of `*llvm-preproc-syms*`.")
 (def *llvm-preproc-sigs* (the (Array MonoType) []))
+
+(doc *llvm-c-macros* "holds the names that are macros in the C headers of the
+module. Asm macros are not included, because they have thunks.")
+(def *llvm-c-macros* (the (Set String) (Set.create)))
+(doc *llvm-macro-syms* "holds the macros that the module calls. The C support
+defines a wrapper for each. A macro is listed once for each signature it is
+called with.")
+(def *llvm-macro-syms* (the (Array String) []))
+(doc *llvm-macro-sigs* "holds the signatures of `*llvm-macro-syms*`.")
+(def *llvm-macro-sigs* (the (Array MonoType) []))
+(doc *llvm-macro-values* "holds the macros that the module uses as function
+values. The C support defines a getter for each.")
+(def *llvm-macro-values* (the (Array String) []))
 
 (doc *llvm-asm-syms* "holds the asm macros (`Unsafe.C.asm`) whose code names
 local variables. Calls to them go through a thunk in the C support.")
@@ -691,6 +705,35 @@ inline.")
     (String.= symbol "__carp_array_free")
     (PrimitiveRegistry.named-in? reference &*llvm-inlined-primitives*)))
 
+(doc llvm-c-macro? "checks whether `symbol` is a C macro.")
+(hidden llvm-c-macro?)
+(defn llvm-c-macro? [symbol] (Set.contains? &*llvm-c-macros* symbol))
+
+(doc llvm-macro-wrapper "returns the name of the C function that calls the macro
+`symbol` with `signature`. A macro can be registered with several signatures, so
+the name contains the signature.")
+(hidden llvm-macro-wrapper)
+(defn llvm-macro-wrapper [symbol signature]
+  (fmt "%s_carpmacro_%s" symbol &(CAbi.identifier &(CAbi.type-key signature))))
+
+(doc llvm-use-macro! "records that the C support needs a wrapper for the macro
+`symbol` with `signature`, and returns its name.")
+(hidden llvm-use-macro!)
+(defn llvm-use-macro! [symbol signature]
+  (let-do [wrapper (llvm-macro-wrapper symbol signature)
+           known false]
+    (for [i 0 (Array.length &*llvm-macro-syms*)]
+      (when (String.= &wrapper
+                      &(llvm-macro-wrapper (Array.unsafe-nth &*llvm-macro-syms*
+                                                             i)
+                                           (Array.unsafe-nth &*llvm-macro-sigs*
+                                                             i)))
+        (set! known true)))
+    (unless-do known
+      (Array.push-back! &*llvm-macro-syms* (String.copy symbol))
+      (Array.push-back! &*llvm-macro-sigs* (MonoType.copy signature)))
+    wrapper))
+
 (doc llvm-collect-call-boundaries! "records, in `expression`, the calls to C
 functions that the module does not declare, and the LLVM callables used as
 values whose signatures pass aggregates.")
@@ -794,11 +837,14 @@ is not a function.")
     found))
 
 (doc llvm-protocol-target "returns the function that takes the arguments of
-`symbol` by pointer: its `_carpimpl` if it is defined in LLVM, and its
-`_carpabi` wrapper otherwise.")
+`symbol` by pointer: its `_carpimpl` if it is defined in LLVM, its wrapper for
+`signature` if it is a macro, and its `_carpabi` wrapper otherwise.")
 (hidden llvm-protocol-target)
-(defn llvm-protocol-target [symbol]
-  (if (llvm-cimpl? symbol) (fmt "%s_carpimpl" symbol) (fmt "%s_carpabi" symbol)))
+(defn llvm-protocol-target [symbol signature]
+  (cond
+    (llvm-cimpl? symbol) (fmt "%s_carpimpl" symbol)
+    (llvm-c-macro? symbol) (llvm-use-macro! symbol signature)
+    (fmt "%s_carpabi" symbol)))
 
 (doc llvm-cnative? "checks whether `symbol` is implemented in C.")
 (hidden llvm-cnative?)
@@ -808,6 +854,33 @@ is not a function.")
       (when (String.= (Array.unsafe-nth &*llvm-cnative-symbols* i) symbol)
         (set! found true)))
     found))
+
+(doc llvm-pointer-protocol? "checks whether `symbol`, which copies or deletes
+values of `type`, is called with pointers to its arguments and result.")
+(hidden llvm-pointer-protocol?)
+(defn llvm-pointer-protocol? [symbol type]
+  (or (llvm-cimpl? symbol)
+      (or (llvm-c-macro? symbol)
+          (and (llvm-cnative? symbol) (llvm-aggregate-monotype? type)))))
+
+(doc llvm-copy-target "returns the `llvm-protocol-target` of `copier`, the copy
+function of `type`.")
+(hidden llvm-copy-target)
+(defn llvm-copy-target [copier type]
+  (llvm-protocol-target copier
+                        &(Type.function
+                          [(Box.init
+                             (Type.reference (MonoType.copy type)
+                                             (MonoLifetime.Static)))]
+                          (MonoType.copy type))))
+
+(doc llvm-delete-target "returns the `llvm-protocol-target` of `deleter`, the
+delete function of `type`.")
+(hidden llvm-delete-target)
+(defn llvm-delete-target [deleter type]
+  (llvm-protocol-target deleter
+                        &(Type.function [(Box.init (MonoType.copy type))]
+                                        (MonoType.Unit))))
 
 (doc llvm-asm-index "returns the index of the asm macro `symbol`, or -1.")
 (hidden llvm-asm-index)
@@ -1063,8 +1136,9 @@ that pass aggregates by pointer, and by-value match subjects.")
       ;; a wrapper call passes every argument and the return through
       ;; entry-block slots
       (when (or (llvm-cimpl? symbol)
-                (and (llvm-cnative? symbol)
-                     (llvm-needs-wrapper? (Box.peek callee-signature))))
+                (or (llvm-c-macro? symbol)
+                    (and (llvm-cnative? symbol)
+                         (llvm-needs-wrapper? (Box.peek callee-signature)))))
         (match-ref (Box.peek callee-signature)
           (MonoType.Function fargs fret)
             (do
@@ -1991,9 +2065,7 @@ the heap, and the value carries the environment's delete and copy functions.")
                       (match (CAbi.symbol-for-type &*llvm-copy-symbols*
                                                    capture-type)
                         (Maybe.Just copier)
-                          (if (or (llvm-cimpl? &copier)
-                                  (and (llvm-cnative? &copier)
-                                       (llvm-aggregate-monotype? capture-type)))
+                          (if (llvm-pointer-protocol? &copier capture-type)
                             ;; the copier moves an aggregate: pointer protocol
                             ;; through the prescanned ref slot, out into the field
                             (let-do [sp (llvm-argspill-index id
@@ -2018,7 +2090,8 @@ the heap, and the value carries the environment's delete and copy functions.")
                                     (LLVM.build-call builder
                                                      pfnty
                                                      (llvm-runtime-fn mod
-                                                                      &(llvm-protocol-target &copier)
+                                                                      &(llvm-copy-target &copier
+                                                                                         capture-type)
                                                                       pfnty)
                                                      &[refslot
                                                        (LLVM.dup &fieldp)]
@@ -2205,6 +2278,22 @@ through the slots of call `id`.")
         (llvm-emit-error! @"invoke call without function type in llvm backend")
         (llvm-dummy-value ctx))))
 
+(doc llvm-emit-macro-value "returns the address of the C function that the macro
+`symbol` stands for, from its getter in the C support.")
+(hidden llvm-emit-macro-value)
+(defn llvm-emit-macro-value [ctx builder mod symbol]
+  (let-do [fnty (LLVM.function-type
+             (LLVM.pointer-type (LLVM.int8-type ctx) 0)
+             &(the (Array LLVMType) [])
+             false)]
+    (unless (Array.contains? &*llvm-macro-values* symbol)
+      (Array.push-back! &*llvm-macro-values* (String.copy symbol)))
+    (LLVM.build-call builder
+                     fnty
+                     (llvm-runtime-fn mod &(fmt "%s_carpmacrovalue" symbol) fnty)
+                     &(the (Array LLVMValue) [])
+                     (llvm-cstr &@"macrofn"))))
+
 (doc llvm-emit-indirect-call "calls the function value `callee` with
 `arguments`. A signature that passes aggregates goes through the C support.
 Otherwise the callback gets the environment as first argument if there is one.")
@@ -2317,8 +2406,7 @@ nothing.")
 (defn llvm-delete-in-place! [ctx builder mod type place]
   (match (CAbi.symbol-for-type &*llvm-delete-symbols* type)
     (Maybe.Just deleter)
-      (if (or (llvm-cimpl? &deleter)
-              (and (llvm-cnative? &deleter) (llvm-aggregate-monotype? type)))
+      (if (llvm-pointer-protocol? &deleter type)
         (let [pfnty (LLVM.function-type (LLVM.void-type ctx)
                                         &[(LLVM.pointer-type (LLVM.int8-type ctx)
                                                              0)]
@@ -2327,7 +2415,7 @@ nothing.")
             (LLVM.build-call builder
                              pfnty
                              (llvm-runtime-fn mod
-                                              &(llvm-protocol-target &deleter)
+                                              &(llvm-delete-target &deleter type)
                                               pfnty)
                              &[place]
                              (llvm-cstr &@""))))
@@ -2440,11 +2528,14 @@ value.")
 
                    (let-do [found (LLVM.get-named-function mod
                                                            (llvm-cstr symbol))
-                            fnv (if (LLVM.value-null? found)
-                              (LLVM.add-function mod
-                                                 (llvm-cstr symbol)
-                                                 (llvm-lower-function-type ctx
-                                                                           (Box.peek value-type)))
+                            fnv (cond
+                              (llvm-c-macro? symbol)
+                                (llvm-emit-macro-value ctx builder mod symbol)
+                              (LLVM.value-null? found)
+                                (LLVM.add-function mod
+                                                   (llvm-cstr symbol)
+                                                   (llvm-lower-function-type ctx
+                                                                             (Box.peek value-type)))
                               found)]
                      (LLVM.build-insert-value builder
                                               (LLVM.const-null (llvm-lambda-type ctx))
@@ -3077,8 +3168,8 @@ to an asm macro goes through its thunk.")
             (llvm-dummy-value ctx)))))))
 
 (doc llvm-emit-global-call-dispatch "calls the global `symbol` with `arguments`.
-A `_carpimpl` function, or a C function that passes aggregates, is called
-through its pointer wrapper. Other functions are called directly.")
+A `_carpimpl` function, a C macro, or a C function that passes aggregates is
+called through its pointer wrapper. Other functions are called directly.")
 (hidden llvm-emit-global-call-dispatch)
 (defn llvm-emit-global-call-dispatch [ctx
                                       builder
@@ -3097,6 +3188,16 @@ through its pointer wrapper. Other functions are called directly.")
                               id
                               callee-signature
                               &(fmt "%s_carpimpl" symbol)
+                              arguments)
+    (llvm-c-macro? symbol)
+      (llvm-emit-wrapper-call ctx
+                              builder
+                              mod
+                              func
+                              id
+                              callee-signature
+                              &(llvm-use-macro! symbol
+                                                (Box.peek callee-signature))
                               arguments)
     (and (llvm-cnative? symbol)
          (llvm-needs-wrapper? (Box.peek callee-signature)))
@@ -4127,8 +4228,7 @@ through the copy function of `type` if it has one.")
 (defn llvm-copy-field! [ctx builder mod type source destination]
   (match (CAbi.symbol-for-type &*llvm-copy-symbols* type)
     (Maybe.Just copier)
-      (if (or (llvm-cimpl? &copier)
-              (and (llvm-cnative? &copier) (llvm-aggregate-monotype? type)))
+      (if (llvm-pointer-protocol? &copier type)
         (let-do [pointer (LLVM.pointer-type (LLVM.int8-type ctx) 0)
                  slot (LLVM.build-alloca builder
                                          pointer
@@ -4141,7 +4241,7 @@ through the copy function of `type` if it has one.")
             (LLVM.build-call builder
                              signature
                              (llvm-runtime-fn mod
-                                              &(llvm-protocol-target &copier)
+                                              &(llvm-copy-target &copier type)
                                               signature)
                              &[slot (LLVM.dup destination)]
                              (llvm-cstr &@""))))
@@ -4392,11 +4492,11 @@ runs `roots` and returns the value of the last root of type `Int`, or 0.")
             (when (llvm-integer-root? (Box.peek root)) (set! result value)))))
       (ignore (LLVM.build-ret builder result)))))
 
-(doc llvm-append-wrapper! "appends to `buffer` the C wrapper `<symbol>_carpabi`
-of the C function `symbol`. The wrapper takes every argument by pointer and
-writes a non-void result through `carp_out`.")
-(hidden llvm-append-wrapper!)
-(defn llvm-append-wrapper! [buffer entities symbol signature]
+(doc llvm-append-named-wrapper! "appends to `buffer` the C function `wrapper`,
+which calls the C function or macro `symbol`. It takes every argument by pointer
+and writes a non-void result through `carp_out`.")
+(hidden llvm-append-named-wrapper!)
+(defn llvm-append-named-wrapper! [buffer entities wrapper symbol signature]
   (let-do [fragment (StringBuf.create)]
     (match-ref signature
       (MonoType.Function fargs fret)
@@ -4415,22 +4515,38 @@ writes a non-void result through `carp_out`.")
                 (Result.Error _) (set! ok false))))
           (let [ret-unit (unit-type? (Box.peek fret))]
             (when ok (if ret-unit (StringBuf.append-str &fragment &(fmt "
-void %s_carpabi(%s) { %s(%s); }
-" symbol &(String.join ", " &params) symbol &(String.join ", " &args))) (match (CAbi.render-type (Box.peek fret))
+void %s(%s) { %s(%s); }
+" wrapper &(String.join ", " &params) symbol &(String.join ", " &args))) (match (CAbi.render-type (Box.peek fret))
                   (Result.Success rendered-ret)
                     (do
                       (Array.push-back! &params
                                         (fmt "%s* carp_out" &rendered-ret))
                       (StringBuf.append-str &fragment &(fmt "
-void %s_carpabi(%s) { *carp_out = %s(%s); }
-" symbol &(String.join ", " &params) symbol &(String.join ", " &args))))
+void %s(%s) { *carp_out = %s(%s); }
+" wrapper &(String.join ", " &params) symbol &(String.join ", " &args))))
                   (Result.Error _) ())))))
       _ ())
     (CArtifacts.append! buffer
                         entities
-                        &(fmt "%s_carpabi" symbol)
+                        wrapper
                         &[(String.copy symbol)]
                         &(StringBuf.into-string fragment))))
+
+(doc llvm-needs-carpabi? "checks whether calls of the C function `symbol` with
+`signature` go through its `_carpabi` wrapper. A macro has other wrappers.")
+(hidden llvm-needs-carpabi?)
+(defn llvm-needs-carpabi? [symbol signature]
+  (and (llvm-needs-wrapper? signature) (not (llvm-c-macro? symbol))))
+
+(doc llvm-append-wrapper! "appends to `buffer` the wrapper `<symbol>_carpabi` of
+the C function `symbol`.")
+(hidden llvm-append-wrapper!)
+(defn llvm-append-wrapper! [buffer entities symbol signature]
+  (llvm-append-named-wrapper! buffer
+                              entities
+                              &(fmt "%s_carpabi" symbol)
+                              symbol
+                              signature))
 
 (doc llvm-append-asm-thunk! "appends to `buffer` the thunk of asm macro `ai`.
 The thunk binds the macro's operand names to its parameters, outputs by pointer
@@ -4709,7 +4825,9 @@ type `name` of `backend`, under `td`.")
                                                                i)))
                             (the (Maybe String) (Maybe.Nothing)))))
       (for [i 0 (Array.length &*llvm-preproc-syms*)]
-        (when (llvm-needs-wrapper? (Array.unsafe-nth &*llvm-preproc-sigs* i))
+        (when (llvm-needs-carpabi?
+            (Array.unsafe-nth &*llvm-preproc-syms* i)
+            (Array.unsafe-nth &*llvm-preproc-sigs* i))
           (Array.push-back! &filtered
                             (BackendDeclaration.Intrinsic
                               (fmt "%s_carpsig"
@@ -4717,6 +4835,16 @@ type `name` of `backend`, under `td`.")
                               (Box.init
                                 (MonoType.copy
                                   (Array.unsafe-nth &*llvm-preproc-sigs* i)))
+                              (the (Maybe String) (Maybe.Nothing))))))
+      (for [i 0 (Array.length &*llvm-macro-syms*)]
+        (let [signature (Array.unsafe-nth &*llvm-macro-sigs* i)]
+          (Array.push-back! &filtered
+                            (BackendDeclaration.Intrinsic
+                              (fmt "%s_carpsig"
+                                   &(llvm-macro-wrapper (Array.unsafe-nth &*llvm-macro-syms*
+                                                                          i)
+                                                        signature))
+                              (Box.init (MonoType.copy signature))
                               (the (Maybe String) (Maybe.Nothing))))))
       ; Native templates published by an earlier cell are absent from the
       ; specialization delta. New ABI adapters still need their declarations.
@@ -4845,7 +4973,7 @@ void* carp_llvm_malloc(size_t n) { return CARP_MALLOC(n); }
                     (Maybe.Nothing) false)
                   (match-ref (Box.peek signature)
                     (MonoType.Function _ _)
-                      (when (llvm-needs-wrapper? (Box.peek signature))
+                      (when (llvm-needs-carpabi? symbol (Box.peek signature))
                         (llvm-append-wrapper! &buffer
                                               &entities
                                               symbol
@@ -4895,12 +5023,31 @@ void %s_carpvalue(%s* carp_out) { *carp_out = %s; }
                                                (Box.peek signature)))
                 _ ()))
             (for [i 0 (Array.length &*llvm-preproc-syms*)]
-              (when (llvm-needs-wrapper?
+              (when (llvm-needs-carpabi?
+                  (Array.unsafe-nth &*llvm-preproc-syms* i)
                   (Array.unsafe-nth &*llvm-preproc-sigs* i))
                 (llvm-append-wrapper! &buffer
                                       &entities
                                       (Array.unsafe-nth &*llvm-preproc-syms* i)
                                       (Array.unsafe-nth &*llvm-preproc-sigs* i))))
+            (for [i 0 (Array.length &*llvm-macro-syms*)]
+              (let [symbol (Array.unsafe-nth &*llvm-macro-syms* i)
+                    signature (Array.unsafe-nth &*llvm-macro-sigs* i)]
+                (llvm-append-named-wrapper! &buffer
+                                            &entities
+                                            &(llvm-macro-wrapper symbol
+                                                                 signature)
+                                            symbol
+                                            signature)))
+            (for [i 0 (Array.length &*llvm-macro-values*)]
+              (let [symbol (Array.unsafe-nth &*llvm-macro-values* i)]
+                (CArtifacts.append! &buffer
+                                    &entities
+                                    &(fmt "%s_carpmacrovalue" symbol)
+                                    &[]
+                                    &(fmt "
+void* %s_carpmacrovalue(void) { return (void*)%s; }
+" symbol symbol))))
             ;; aggregate-moving closures: the C-ABI callback adapter under the
             ;; plain symbol, forwarding by pointer to the LLVM-side impl
             (let [closures (BackendModule.closure-functions backend)]
@@ -4991,6 +5138,7 @@ before emitting, and only when the C support is linked.")
                           td
                           backend
                           foreign-layouts
+                          macros
                           predefined
                           persistent
                           roots-name
@@ -4998,6 +5146,7 @@ before emitting, and only when the C support is linked.")
     (do
       (LLVMArtifacts.begin!)
       (set! *llvm-foreign-layouts* (Array.copy foreign-layouts))
+      (set! *llvm-c-macros* (Set.copy macros))
       (set! *llvm-backend-errors* [])
       (set! *llvm-predefined-symbols* (Array.copy predefined))
       (llvm-debug-begin! ctx mod (BackendModule.line-map backend))
@@ -5036,6 +5185,9 @@ before emitting, and only when the C support is linked.")
       (set! *llvm-invoke-sigs* [])
       (set! *llvm-preproc-syms* [])
       (set! *llvm-preproc-sigs* [])
+      (set! *llvm-macro-syms* [])
+      (set! *llvm-macro-sigs* [])
+      (set! *llvm-macro-values* [])
       (set! *llvm-asm-syms* [])
       (set! *llvm-asm-outs* [])
       (set! *llvm-asm-ins* [])
@@ -5045,6 +5197,8 @@ before emitting, and only when the C support is linked.")
       (set! *llvm-asm-call-outs* [])
       (set! *llvm-asm-call-ins* [])
       (llvm-scan-asm-defines! (BackendModule.system-includes backend))
+      (for [i 0 (Array.length &*llvm-asm-syms*)]
+        (Set.remove! &*llvm-c-macros* (Array.unsafe-nth &*llvm-asm-syms* i)))
 
       (set! *llvm-closures*
             (Array.copy (BackendModule.closure-functions backend)))
@@ -5212,19 +5366,22 @@ functions.")
                       td
                       backend
                       &(the (Array ForeignTypeLayout) [])
+                      &(the (Set String) (Set.create))
                       predefined
                       true
                       roots-name
                       init-name))
 
   (doc emit-module-incremental-with-layouts "emits a cell as
-`emit-module-incremental` does, with the C type layouts `layouts`.")
+`emit-module-incremental` does, with the C type layouts `layouts` and the names
+of C macros `macros`.")
   (defn emit-module-incremental-with-layouts [ctx
                                               builder
                                               mod
                                               td
                                               backend
                                               layouts
+                                              macros
                                               predefined
                                               roots-name
                                               init-name]
@@ -5234,6 +5391,7 @@ functions.")
                       td
                       backend
                       layouts
+                      macros
                       predefined
                       true
                       roots-name
@@ -5248,20 +5406,22 @@ function `roots-symbol`. It returns the emission errors, if there are any.")
                       td
                       backend
                       &(the (Array ForeignTypeLayout) [])
+                      &(the (Set String) (Set.create))
                       &(the (Array String) [])
                       false
                       &(roots-symbol)
                       &(init-symbol)))
 
   (doc emit-module-with-layouts "emits a module as `emit-module` does, with the
-C type layouts `layouts`.")
-  (defn emit-module-with-layouts [ctx builder mod td backend layouts]
+C type layouts `layouts` and the names of C macros `macros`.")
+  (defn emit-module-with-layouts [ctx builder mod td backend layouts macros]
     (emit-module-with ctx
                       builder
                       mod
                       td
                       backend
                       layouts
+                      macros
                       &(the (Array String) [])
                       false
                       &(roots-symbol)
