@@ -115,10 +115,11 @@ carp -b test/core.carp
 out/Untitled '(Debug.memory-logged (println "ok"))'
 ```
 
-for a quick no-argument smoke check, `carp -x test/core.carp` expands the
-default probe `(println "ok")`.
+without an argument, as in `carp -x test/core.carp`, it checks what a few macros
+of core expand to. it exits with a code other than 0 if a check or a phase
+fails.
 
-it prints the expanded final form using `SurfaceNode.str`; spans and internal
+with an argument, it prints the expanded final form using `SurfaceNode.str`; spans and internal
 ast wrappers are omitted. compile-time closures retain stable frame ids and
 bindings live in shared cells, avoiding whole-environment copies at each
 definition and call.
