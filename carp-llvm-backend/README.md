@@ -61,6 +61,10 @@ lowering decisions worth knowing:
   through an out-pointer — so the c compiler performs all aggregate abi
   coercions on its side. the llvm side spills arguments to entry-block slots
   and calls the wrapper. llvm-to-llvm calls pass aggregates directly.
+- a registered function takes a function as a plain c function pointer, so its
+  wrapper passes on the `callback` of the `Lambda`. the wrapper of a template
+  passes the whole `Lambda`. the callback of a function that moves an aggregate
+  is its adapter in the shim, which has the c calling convention.
 - ownership-planned code works: plan-inserted deletes arrive as ordinary
   calls (declared on demand from their own call signature — the c backend
   leans on header declarations there), the `ref`/`deref` builtins (ids 5/6)
