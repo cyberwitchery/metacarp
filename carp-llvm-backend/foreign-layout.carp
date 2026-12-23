@@ -17,8 +17,8 @@ whether it is `variadic`.")
 (doc ForeignLayoutCache "holds what the C headers say about types and functions,
 and what it was computed from. `source` is the probe source of the types,
 `target` the target triple, `core` the Core directory, `flags` the C flags and
-`headers` the includes. `layouts` holds the type layouts and `functions` the
-functions.")
+`headers` the includes. `layouts` holds the type layouts, `functions` the
+functions and `macros` the names of all macros.")
 (deftype ForeignLayoutCache
   [source String
    target String
@@ -26,13 +26,15 @@ functions.")
    flags (Array String)
    layouts (Array ForeignTypeLayout)
    headers String
-   functions (Array ForeignFunction)])
+   functions (Array ForeignFunction)
+   macros (Set String)])
 
 (doc ForeignLayouts "computes the layouts of C types for the target, and finds
-out which C functions are variadic.")
+out which C functions are variadic and which C names are macros.")
 (defmodule ForeignLayouts
   (doc empty-cache "returns an empty layout cache.")
-  (defn empty-cache [] (ForeignLayoutCache.init @"" @"" @"" [] [] @"" []))
+  (defn empty-cache []
+    (ForeignLayoutCache.init @"" @"" @"" [] [] @"" [] (Set.create)))
 
   (doc compiler "expands to the path of the clang from the LLVM installation in
 use, found with Homebrew on macOS and `llvm-config` elsewhere.")
@@ -492,25 +494,25 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
       (LLVM.context-dispose ctx)
       result))
 
+  ;; compiles `source` with clang to `probe.out` in `directory`. errors are in
+  ;; `probe.log`. -w keeps -Werror from making a name's line an error, and the
+  ;; build of the C support shows the warnings anyway.
   (private run-clang)
   (hidden run-clang)
-  (defn run-clang [source target core flags directory]
+  (defn run-clang [source target core arguments directory]
     (let [c-path (String.append directory "/probe.c")]
       (match (IO.write-file source &c-path)
         (Result.Error error) (Result.Error error)
         (Result.Success _)
           (if (Int./= 0
                       (System.system
-                        ;; sanitizers instrument storage without changing
-                        ;; layout, and their padded globals hide the constants.
-                        ;; -w keeps -Werror from making a name's line an error
                         &(fmt
-                          "%s -x c -S -emit-llvm -O0 -target %s -I . -I %s %s -fno-sanitize=all -w -ferror-limit=0 -fno-color-diagnostics -o %s %s 2>%s"
+                          "%s -x c -target %s -I . -I %s %s -w -ferror-limit=0 -fno-color-diagnostics -o %s %s 2>%s"
                           (compiler)
                           &(shell-quote target)
                           &(shell-quote core)
-                          &(String.join " " flags)
-                          &(shell-quote &(String.append directory "/probe.ll"))
+                          arguments
+                          &(shell-quote &(String.append directory "/probe.out"))
                           &(shell-quote &c-path)
                           &(shell-quote &(String.append directory "/probe.log")))))
             (Result.Error @"C compiler rejected foreign layout query")
@@ -523,49 +525,101 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
       (IO.read-file &(String.append directory "/probe.log"))
       @""))
 
-  (private compile-probe)
-  (hidden compile-probe)
-  (defn compile-probe [backend types source names target core flags scratch]
+  ;; returns what `read` makes of the path of the output if clang succeeded, and
+  ;; shows its diagnostics otherwise
+  (private read-output)
+  (hidden read-output)
+  (defn read-output [compiled directory read]
+    (match compiled
+      (Result.Error error)
+        (do (IO.errorln &(diagnostics directory)) (Result.Error error))
+      (Result.Success _) (~read &(String.append directory "/probe.out"))))
+
+  ;; runs `work` with the path of a new directory in `scratch`, and removes the
+  ;; directory and the files of `run-clang`
+  (private in-directory)
+  (hidden in-directory)
+  (defn in-directory [scratch work]
     (let [directory (fmt "%s/carp-layout-XXXXXX" scratch)]
       (if (Pointer.eq
           (temporary-directory (String.cstr &directory))
           (the (Ptr CChar) NULL))
         (Result.Error @"cannot create C layout query directory")
-        (let-do [asked (Array.copy names)
-                 compiled (run-clang
-                   &(String.append source &(function-source &asked))
-                   target
-                   core
-                   flags
-                   &directory)]
-          (when (and (Result.error? &compiled)
-                     (reject-names! &(diagnostics &directory) &asked))
-            (set! compiled
-                  (run-clang
-                    &(String.append source &(function-source &asked))
-                    target
-                    core
-                    flags
-                    &directory)))
-          (let-do [result (match compiled
-                     (Result.Error error)
-                       (do
-                         (IO.errorln &(diagnostics &directory))
-                         (Result.Error error))
-                     (Result.Success _)
-                       (read-probe backend
-                                   types
-                                   names
-                                   &(String.append &directory "/probe.ll")))]
-            (ignore
-              (remove-file (String.cstr &(String.append &directory "/probe.c"))))
-            (ignore
-              (remove-file (String.cstr &(String.append &directory "/probe.ll"))))
+        (let-do [result (~work &directory)
+                 files [@"/probe.c" @"/probe.out" @"/probe.log"]]
+          (for [i 0 (Array.length &files)]
             (ignore
               (remove-file
-                (String.cstr &(String.append &directory "/probe.log"))))
-            (ignore (remove-directory (String.cstr &directory)))
-            result)))))
+                (String.cstr
+                  &(String.append &directory (Array.unsafe-nth &files i))))))
+          (ignore (remove-directory (String.cstr &directory)))
+          result))))
+
+  (private compile-probe)
+  (hidden compile-probe)
+  (defn compile-probe [backend types source names target core flags scratch]
+    ;; sanitizers instrument storage without changing layout, and their padded
+    ;; globals hide the constants
+    (let [arguments (fmt "-S -emit-llvm -O0 %s -fno-sanitize=all"
+                         &(String.join " " flags))]
+      (in-directory scratch
+                    &(fn [directory]
+                      (let-do [asked (Array.copy names)
+                               compiled (run-clang
+                                 &(String.append source
+                                                 &(function-source &asked))
+                                 target
+                                 core
+                                 &arguments
+                                 directory)]
+                        (when (and (Result.error? &compiled)
+                                   (reject-names! &(diagnostics directory)
+                                                  &asked))
+                          (set! compiled
+                                (run-clang
+                                  &(String.append source
+                                                  &(function-source &asked))
+                                  target
+                                  core
+                                  &arguments
+                                  directory)))
+                        (read-output compiled
+                                     directory
+                                     &(fn [path]
+                                       (read-probe backend types names path))))))))
+
+  (doc macro-names "returns the names that `definitions`, the output of
+`clang -dM`, defines. Each definition is one line.")
+  (defn macro-names [definitions]
+    (let-do [names (the (Set String) (Set.create))
+             lines (String.lines definitions)]
+      (for [i 0 (Array.length &lines)]
+        (let [line (Array.unsafe-nth &lines i)]
+          (when (String.starts-with? line "#define ")
+            (let [end (String.index-of-any-from line &[\space \(] 8)]
+              (Set.put! &names
+                        &(String.byte-slice line
+                                            8
+                                            (if (Int.< end 0)
+                                              (String.length line)
+                                              end)))))))
+      names))
+
+  ;; the names of all macros that `headers` define. the probe cannot ask for them
+  ;; by name: it also records functions that no cell has registered yet, and a
+  ;; header can define a macro with the name of one of these.
+  (private query-macros)
+  (hidden query-macros)
+  (defn query-macros [headers target core flags scratch]
+    (let [arguments (fmt "-E -dM %s" &(String.join " " flags))]
+      (in-directory scratch
+                    &(fn [directory]
+                      (Result.map
+                        (read-output
+                          (run-clang headers target core &arguments directory)
+                          directory
+                          &IO.read-file)
+                        &(fn [definitions] (macro-names &definitions)))))))
 
   (private known-function?)
   (hidden known-function?)
@@ -587,7 +641,14 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
           (and (= core (ForeignLayoutCache.core cache))
                (= flags (ForeignLayoutCache.flags cache)))))
       @cache
-      (ForeignLayoutCache.init @"" @target @core @flags [] @headers [])))
+      (ForeignLayoutCache.init @""
+                               @target
+                               @core
+                               @flags
+                               []
+                               @headers
+                               []
+                               (Set.create))))
 
   ;; the functions to ask about: those `backend` registers and those `cache`
   ;; has, without the ones in `facts`. a JIT cell does not register a function
@@ -609,11 +670,11 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
               (Array.push-back! &names @name)))))
       names))
 
-  (doc query "returns the layouts of the C types that `backend` uses, and which
-of the C functions it registers are variadic, for `target`, with the headers in
-`core` and the C flags `flags`. It compiles a probe in `scratch` but runs no
-target code. What `cache` has from the same inputs is not computed again.")
-  (defn query [backend target core flags scratch cache]
+  ;; the layouts of the C types that `backend` uses, and which of the C functions
+  ;; it registers are variadic
+  (private query-declarations)
+  (hidden query-declarations)
+  (defn query-declarations [backend target core flags scratch cache]
     (match (CBackend.system-includes backend)
       (Result.Error error) (Result.Error @(BackendError.message &error))
       (Result.Success headers)
@@ -649,7 +710,30 @@ target code. What `cache` has from the same inputs is not computed again.")
                         (ForeignLayoutCache.set-source! &facts source)
                         (ForeignLayoutCache.set-layouts! &facts
                                                          @(Pair.a &answer)))
-                      (Result.Success facts)))))))))
+                      (Result.Success facts))))))))
+
+  (doc query "returns the layouts of the C types that `backend` uses, which of
+the C functions it registers are variadic, and the macros that its headers
+define, for `target`, with the headers in `core` and the C flags `flags`. It
+compiles a probe in `scratch` but runs no target code. What `cache` has from the
+same inputs is not computed again.")
+  (defn query [backend target core flags scratch cache]
+    ;; clang defines macros of its own, so without names it was not asked yet
+    (match (query-declarations backend target core flags scratch cache)
+      (Result.Error error) (Result.Error error)
+      (Result.Success facts)
+        (if (not (Set.empty? (ForeignLayoutCache.macros &facts)))
+          (Result.Success facts)
+          (match (query-macros (ForeignLayoutCache.headers &facts)
+                               target
+                               core
+                               flags
+                               scratch)
+            (Result.Error error) (Result.Error error)
+            (Result.Success macros)
+              (do
+                (ForeignLayoutCache.set-macros! &facts macros)
+                (Result.Success facts)))))))
 
 (defmodule ForeignLayouts
   (doc index "returns the index of the layout with the ABI key `key` in
