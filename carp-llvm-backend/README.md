@@ -18,15 +18,16 @@ backend's convention); string and pattern literals (borrowed static storage); `i
 `do`, `set!`, `while`, and `break`; direct global calls; `def` globals with
 runtime initializers, global reads (`Reference`/`GlobalValue`, including the
 `NULL` builtin), and global `set!`; concrete sum types with constructors and
-by-value `match` (nested patterns included); registered intrinsics (declared
-in the module, resolved by the jit from the process symbol table or by the
-linker); and `deftemplate` c sources through the shim below. top-level
+by-value `match` (nested patterns included; a match on a type that is not a
+named type arrives as a `let`, see `carp-specialize`); registered intrinsics
+(declared in the module, resolved by the jit from the process symbol table or by
+the linker); and `deftemplate` c sources through the shim below. top-level
 expressions collect into one synthesized function (`LLVMBackend.roots-symbol`)
 which first calls the synthesized global-initializer function
 (`LLVMBackend.init-symbol`, this backend's `carp_init_globals`; jit clients
 calling individual functions must call it once themselves). every construct
-beyond this records an emission error naming itself — `emit-module` returns
-them joined — rather than mis-lowering.
+beyond this records an emission error naming itself — `emit-module` returns them
+joined — rather than mis-lowering.
 
 lowering decisions worth knowing:
 
