@@ -1067,3 +1067,40 @@ result.
 **enforced by.** `a static variable of a header is one variable` and `a cell and
 the runtime share the global variables of a header` in
 `carp-session/test/cell-build.carp`.
+
+---
+
+## calling c
+
+### 52. a registered c function takes a function pointer, every other callee a `Lambda` [semantic]
+
+a function is a `Lambda` struct, and c functions know only its `callback`. so a
+function argument of a `register`ed function is passed as `.callback`, as in the
+reference, while templates and functions defined in carp get the struct. each
+backend decides this in a place of its own: `passes-callback?` for the call in
+c, and `llvm-append-wrapper!` for the wrapper in the llvm backend's shim. a cell
+of a session can call a registered function that only an earlier cell declares.
+the wrapper is then made from the call, and the function counts as registered
+unless it is a template that a cell published.
+
+this happens at direct calls only. a call through a function value does not know
+its callee and passes the `Lambda`, so a registered function that takes a
+function must not become a value: `Specialize.takes-callback?` rejects it for
+both backends and for sessions, at the concrete type of the use. it also rejects
+the one use that would work, passing such a function to another registered
+function.
+
+a closure with captures loses its environment on the way. its callback takes the
+environment as first argument, so it works only if c passes it there, for
+example as user data obtained with `Function.unsafe-env-ptr`. the call moves the
+closure, and carp never deletes its environment, because nothing says when c is
+done with it.
+
+**failure mode.** clang rejects a `Lambda` where the parameter is a function
+pointer. it accepts one for a variadic parameter, and a `.callback` where a
+template reads the environment fails at run time only, like a call through a
+value.
+
+**enforced by.** `foreign-callback.carp` in `carp-llvm-backend/test/memory` under
+both backends, `carp-llvm-backend/test/incremental-abi.carp` for later cells, and
+`rejects-callback-functions-as-values?` in the specialize suite.

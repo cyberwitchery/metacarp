@@ -19,6 +19,9 @@ contribute body dependencies. a builtin whose calls the backends compile inline
 has no body to refer to, so where it is used as a value, it is wrapped in a
 function that calls it.
 
+a `register`ed c function that takes a function is an error where it is used as
+a value. c expects a plain function pointer, and only a direct call passes one.
+
 `Specialize.part-with-context` specializes a module that contains only part of
 a program's definitions. a program uses it to specialize what an edit changed
 without assembling all its definitions into one module. a use of a definition

@@ -124,6 +124,33 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.split(), ["2", "true"])
 
+    def test_a_c_function_that_takes_a_function_is_not_a_value(self):
+        uses = {
+            "let": "(defn main [] (let [f System.signal] (f 15 handler)))",
+            "argument": "(defn use [f] (f 15 handler))\n(defn main [] (use System.signal))",
+            "result": "(defn pick [] System.signal)\n(defn main [] ((pick) 15 handler))",
+            "array": "(defn main [] (println* (Array.length &[System.signal])))",
+            "def": "(def install System.signal)\n(defn main [] (install 15 handler))",
+            "uncalled": "(defn never [] (let [f System.signal] (f 15 handler)))\n(defn main [] ())",
+        }
+        for backend in ([], ["--emit", "llvm"]):
+            for name, program in uses.items():
+                with self.subTest(backend=backend, use=name), \
+                        tempfile.TemporaryDirectory() as directory:
+                    source = "(defn handler [_] ())\n" + program + "\n"
+                    (Path(directory) / "program.carp").write_text(source)
+                    result = self.invoke(
+                        *backend, "-x", "--core", CORE, "program.carp", cwd=directory)
+                    before = source[:source.index("System.signal")]
+                    line = before.count("\n") + 1
+                    column = len(before) - before.rfind("\n")
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(
+                        result.stderr,
+                        f"program.carp:{line}:{column}: specialize: `System.signal` is a C "
+                        "function that takes a function, so it can only be called directly; "
+                        "to use it as a value, wrap the call in a function\n")
+
     def test_compiler_option_errors_do_not_start_a_repl(self):
         result = self.invoke("--unknown")
         self.assertEqual(result.returncode, 2)
