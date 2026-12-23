@@ -22,11 +22,6 @@ ownership-tooling entry points of `CarpCompiler` all go through it.
 `CompilerFrontend.phase-mark!` prints the name of a phase to stderr if
 `CARP_DEBUG_PHASES` is set.
 
-`CompilerFrontend.derive-module` validates a resolved module and adds its
-derived definitions, and `CompilerFrontend.infer-derived` infers the result.
-both stop at the first error. a program does not use them, because it goes on
-after errors and keeps the derived definitions of each type with the type.
-
 see [the architecture](../docs/compiler-architecture.md) for the preparation,
 planning, and emission boundaries.
 
