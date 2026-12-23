@@ -149,9 +149,13 @@ emitted.")
 (doc *llvm-variadic-symbols* "holds the C functions that the headers declare
 variadic.")
 (def *llvm-variadic-symbols* (the (Array String) []))
-(doc *llvm-variadic-uses* "holds the variadic functions that the module being
-emitted uses, each with a signature it is used at.")
-(def *llvm-variadic-uses* (the (Array (Pair String MonoType)) []))
+(doc *llvm-prototypes* "maps the C functions that the headers declare to the
+types that clang gives them, as in `ForeignFunction`.")
+(def *llvm-prototypes* (the (Map String (Array String)) (Map.create)))
+(doc *llvm-fixed-uses* "holds the C functions that the module being emitted uses
+through a function of the C support, because they are variadic or have another
+prototype, each with a signature it is used at.")
+(def *llvm-fixed-uses* (the (Array (Pair String MonoType)) []))
 
 (doc *llvm-argspill-pending-ids* "holds the call ids of the argument slots the
 current function needs. A slot is identified by the call id, the position (-1
@@ -1390,35 +1394,6 @@ aggregate.")
 (hidden llvm-variadic?)
 (defn llvm-variadic? [symbol] (Array.contains? &*llvm-variadic-symbols* symbol))
 
-(doc llvm-fixed-arity-name "returns the name of the C function that calls the
-variadic function `symbol` with the arguments of `signature`.")
-(hidden llvm-fixed-arity-name)
-(defn llvm-fixed-arity-name [symbol signature]
-  (fmt "%s_carpfixed_%s" symbol &(CAbi.identifier &(CAbi.type-key signature))))
-
-(doc llvm-callee-symbol! "returns the function to use for `symbol` at
-`signature`. A `register` form does not say that a function is variadic, and a
-variadic call can pass its arguments elsewhere than a call of a function with
-that signature. So a variadic function is used through a C function that has the
-signature, which the C support then defines.")
-(hidden llvm-callee-symbol!)
-(defn llvm-callee-symbol! [symbol signature]
-  (if (not (llvm-variadic? symbol))
-    (String.copy symbol)
-    (let-do [name (llvm-fixed-arity-name symbol signature)
-             known false]
-      (for [i 0 (Array.length &*llvm-variadic-uses*)]
-        (let [entry (Array.unsafe-nth &*llvm-variadic-uses* i)]
-          (when (String.= &name
-                          &(llvm-fixed-arity-name (Pair.a entry) (Pair.b entry)))
-            (set! known true))))
-      (unless-do known
-        (LLVMArtifacts.own! &name symbol)
-        (Array.push-back! &*llvm-variadic-uses*
-                          (Pair.init (String.copy symbol)
-                                     (MonoType.copy signature))))
-      name)))
-
 ;; llvm-lower-type <-> llvm-sum-type-for <-> llvm-build-sum-type <->
 ;; llvm-variant-struct are mutually recursive (a variant field can be another
 ;; sum type).
@@ -1730,6 +1705,140 @@ Unit parameters are left out.")
         (LLVM.function-type (LLVM.int32-type ctx)
                             &(the (Array LLVMType) [])
                             false))))
+
+(doc llvm-extension "returns the attribute with which C passes an argument of
+`type`, or the empty string. C callers extend arguments that are smaller than an
+`int`, and a C function can rely on it.")
+(hidden llvm-extension)
+(defn llvm-extension [type]
+  (match-ref type
+    (MonoType.Boolean) @"zeroext"
+    (MonoType.Named name _)
+      (cond
+        (String.= name "Byte") @"zeroext"
+        (String.= name "Uint8") @"zeroext"
+        (String.= name "Uint16") @"zeroext"
+        (String.= name "Int8") @"signext"
+        (String.= name "Int16") @"signext"
+        (String.= name "CChar")
+          (if (llvm-c-macro? "__CHAR_UNSIGNED__") @"zeroext" @"signext")
+        @"")
+    _ @""))
+
+(hidden llvm-add-call-attribute)
+(register llvm-add-call-attribute
+  (Fn [LLVMValue Int LLVMAttribute] ())
+  "LLVMAddCallSiteAttribute")
+
+(doc llvm-extend-arguments! "makes `call`, whose arguments have the types
+`arguments` after `skipped` others, extend small arguments as C callers do. It
+returns `call`.")
+(hidden llvm-extend-arguments!)
+(defn llvm-extend-arguments! [ctx call arguments skipped]
+  (let-do [index skipped]
+    (for [i 0 (Array.length arguments)]
+      (let [type (Box.peek (Array.unsafe-nth arguments i))]
+        (unless-do (unit-type? type)
+          (set! index (Int.inc index))
+          (let [extension (llvm-extension type)]
+            (unless (String.empty? &extension)
+              (llvm-add-call-attribute (LLVM.dup &call)
+                                       index
+                                       (LLVM.create-enum-attribute ctx
+                                                                   (LLVM.enum-attribute-kind (String.cstr &extension))
+                                                                   0l)))))))
+    call))
+
+(doc llvm-pointer-as-integer "returns `text`, the text of an LLVM type, or that
+of the integer with the size of a pointer if it is a pointer type.")
+(hidden llvm-pointer-as-integer)
+(defn llvm-pointer-as-integer [ctx text]
+  (if (= text "ptr")
+    (fmt "i%d"
+         (Int.* 8
+                (Long.to-int
+                  (LLVM.abi-size-of-type (llvm-target-data)
+                                         (LLVM.pointer-type (LLVM.int8-type ctx)
+                                                            0)))))
+    @text))
+
+(doc llvm-c-type-text "returns the LLVM type that clang gives `type`, as text. A
+`_Bool` is an `i1` there. A pointer is written as the integer of its size,
+because both are passed in the same way.")
+(hidden llvm-c-type-text)
+(defn llvm-c-type-text [ctx type]
+  (match-ref type
+    (MonoType.Boolean) @"i1"
+    _
+      (llvm-pointer-as-integer ctx
+                               &(ForeignLayouts.type-text (llvm-lower-type ctx
+                                                                           type)))))
+
+(doc llvm-prototype-matches? "checks whether a C function with `types`, as in
+`ForeignFunction`, can be called with `signature` as it is. If not, C converts an
+argument or the result.")
+(hidden llvm-prototype-matches?)
+(defn llvm-prototype-matches? [ctx types signature]
+  (match-ref signature
+    (MonoType.Function arguments result)
+      (let-do [position 1
+               matches (=
+                 &(llvm-c-type-text ctx (Box.peek result))
+                 &(llvm-pointer-as-integer ctx (Array.unsafe-nth types 0)))]
+        (for [i 0 (Array.length arguments)]
+          (let [type (Box.peek (Array.unsafe-nth arguments i))]
+            (unless-do (unit-type? type)
+              (when (and matches (Int.< position (Array.length types)))
+                (let [actual (llvm-pointer-as-integer ctx
+                                                      (Array.unsafe-nth types
+                                                                        position))
+                      expected (llvm-c-type-text ctx type)]
+                  ;; not every target has C callers extend small arguments
+                  (set! matches
+                        (or (= &actual &expected)
+                            (= &actual
+                               &(fmt "%s %s" &expected &(llvm-extension type)))))))
+              (set! position (Int.inc position)))))
+        (and matches (Int.= position (Array.length types))))
+    _ true))
+
+(doc llvm-converted? "checks whether the C function `symbol` has to be used
+through C at `signature`, because it is variadic or the headers declare it with
+other types. A `register` form does not say so.")
+(hidden llvm-converted?)
+(defn llvm-converted? [ctx symbol signature]
+  (or (llvm-variadic? symbol)
+      (match (Map.get-maybe &*llvm-prototypes* symbol)
+        (Maybe.Nothing) false
+        (Maybe.Just types) (not (llvm-prototype-matches? ctx &types signature)))))
+
+(doc llvm-fixed-name "returns the name of the C function that calls the C
+function `symbol` with the types of `signature`.")
+(hidden llvm-fixed-name)
+(defn llvm-fixed-name [symbol signature]
+  (fmt "%s_carpfixed_%s" symbol &(CAbi.identifier &(CAbi.type-key signature))))
+
+(doc llvm-callee-symbol! "returns the function to use for `symbol` at
+`signature`. A variadic call can pass its arguments elsewhere than a call of a
+function with that signature, and C converts arguments and results to the types
+of the prototype. So a C function that is `llvm-converted?` is used through a
+function that has the signature, which the C support then defines.")
+(hidden llvm-callee-symbol!)
+(defn llvm-callee-symbol! [ctx symbol signature]
+  (if (not (llvm-converted? ctx symbol signature))
+    (String.copy symbol)
+    (let-do [name (llvm-fixed-name symbol signature)
+             known false]
+      (for [i 0 (Array.length &*llvm-fixed-uses*)]
+        (let [entry (Array.unsafe-nth &*llvm-fixed-uses* i)]
+          (when (String.= &name &(llvm-fixed-name (Pair.a entry) (Pair.b entry)))
+            (set! known true))))
+      (unless-do known
+        (LLVMArtifacts.own! &name symbol)
+        (Array.push-back! &*llvm-fixed-uses*
+                          (Pair.init (String.copy symbol)
+                                     (MonoType.copy signature))))
+      name)))
 
 (doc llvm-impl-fn-type "returns the type of a `_carpimpl` function of
 `signature`. Every non-unit argument is a pointer, a non-unit result is written
@@ -2438,32 +2547,30 @@ nothing.")
             (ignore (LLVM.build-cond-br builder flag env-block plain-block))
             (LLVM.position-at-end builder env-block)
             (let-do [env-fnty (LLVM.function-type ret-ty &env-types false)
-                     env-value (if ret-unit
-                       (LLVM.build-call builder
-                                        env-fnty
-                                        cb
-                                        &env-args
-                                        (llvm-cstr &@""))
-                       (LLVM.build-call builder
-                                        env-fnty
-                                        cb
-                                        &env-args
-                                        (llvm-cstr &@"cenv")))
+                     env-value (llvm-extend-arguments! ctx
+                                                       (LLVM.build-call builder
+                                                                        env-fnty
+                                                                        cb
+                                                                        &env-args
+                                                                        (llvm-cstr &(if ret-unit
+                                                                                     @""
+                                                                                     @"cenv")))
+                                                       &fargs
+                                                       1)
                      env-end (LLVM.get-insert-block builder)]
               (ignore (LLVM.build-br builder merge-block))
               (LLVM.position-at-end builder plain-block)
               (let-do [plain-fnty (LLVM.function-type ret-ty &plain-types false)
-                       plain-value (if ret-unit
-                         (LLVM.build-call builder
-                                          plain-fnty
-                                          cb
-                                          &argument-values
-                                          (llvm-cstr &@""))
-                         (LLVM.build-call builder
-                                          plain-fnty
-                                          cb
-                                          &argument-values
-                                          (llvm-cstr &@"cplain")))
+                       plain-value (llvm-extend-arguments! ctx
+                                                           (LLVM.build-call builder
+                                                                            plain-fnty
+                                                                            cb
+                                                                            &argument-values
+                                                                            (llvm-cstr &(if ret-unit
+                                                                                         @""
+                                                                                         @"cplain")))
+                                                           &fargs
+                                                           0)
                        plain-end (LLVM.get-insert-block builder)]
                 (ignore (LLVM.build-br builder merge-block))
                 (LLVM.position-at-end builder merge-block)
@@ -2614,15 +2721,16 @@ value.")
                                         g
                                         (llvm-cstr &@"glambda"))))
 
-                   (let-do [callee (llvm-callee-symbol! symbol
+                   (let-do [callee (llvm-callee-symbol! ctx
+                                                        symbol
                                                         (Box.peek value-type))
                             found (LLVM.get-named-function mod
                                                            (llvm-cstr &callee))
                             fnv (cond
-                              ;; the fixed-arity function already names a
-                              ;; variadic function that is a macro too
+                              ;; the C support already names the function if
+                              ;; it converts one that is a macro too
                               (and (llvm-c-macro? symbol)
-                                   (not (llvm-variadic? symbol)))
+                                   (String.= &callee symbol))
                               (llvm-emit-macro-value ctx builder mod symbol)
                               (LLVM.value-null? found)
                               (LLVM.add-function mod
@@ -3316,8 +3424,8 @@ called through its pointer wrapper. Other functions are called directly.")
 
 (doc llvm-emit-plain-call "calls the function `symbol` directly with
 `arguments`, and declares it with `callee-signature` if it is not declared. A
-variadic function is called through its fixed-arity function. Unit arguments pass
-nothing.")
+C function that is `llvm-converted?` is called through the C support. Unit
+arguments pass nothing.")
 (defn llvm-emit-plain-call [ctx
                             builder
                             mod
@@ -3339,7 +3447,7 @@ nothing.")
               (Box.peek (Array.unsafe-nth arguments i))))
           (Array.push-back! &argument-values value))))
     (let [fnty (llvm-lower-function-type ctx (Box.peek callee-signature))
-          name (llvm-callee-symbol! symbol (Box.peek callee-signature))
+          name (llvm-callee-symbol! ctx symbol (Box.peek callee-signature))
           found (LLVM.get-named-function mod (llvm-cstr &name))
           ;; a plan-inserted call (e.g. a deleter) can name a symbol no
           ;; declaration covers — the C backend leans on header declarations
@@ -3348,13 +3456,17 @@ nothing.")
             (LLVM.add-function mod (llvm-cstr &name) fnty)
             found)]
       ;; a void call must stay unnamed — LLVM refuses names on void values
-      (if (llvm-returns-unit? (Box.peek callee-signature))
-        (LLVM.build-call builder fnty callee &argument-values (llvm-cstr &@""))
-        (LLVM.build-call builder
-                         fnty
-                         callee
-                         &argument-values
-                         (llvm-cstr &@"call"))))))
+      (let [call (LLVM.build-call builder
+                                  fnty
+                                  callee
+                                  &argument-values
+                                  (llvm-cstr
+                                    &(if (llvm-returns-unit? (Box.peek callee-signature))
+                                      @""
+                                      @"call")))]
+        (match-ref (Box.peek callee-signature)
+          (MonoType.Function fargs _) (llvm-extend-arguments! ctx call fargs 0)
+          _ call)))))
 
 (doc llvm-emit-array-allocate "returns an array with as many uninitialized
 elements as the first of `arguments` says, of the element type of `result-type`.")
@@ -3848,8 +3960,8 @@ binders get pointers to the matched parts.")
     (BackendDeclaration.Intrinsic symbol signature external)
     (match-ref (Box.peek signature)
       (MonoType.Function _ _)
-      ;; only the C support calls a variadic function
-      (unless (llvm-variadic? symbol)
+      ;; only the C support calls a function that it converts
+      (unless (llvm-converted? ctx symbol (Box.peek signature))
         (ignore
           (LLVM.add-function mod
                              (llvm-cstr symbol)
@@ -4670,14 +4782,14 @@ the C function `symbol`, which is `registered` or a template.")
                               signature
                               registered))
 
-(doc llvm-append-fixed-arity! "appends to `buffer` the C function that calls the
-variadic function `symbol` with the arguments of `signature`. The C compiler
-passes them as the function's prototype asks for.")
-(hidden llvm-append-fixed-arity!)
-(defn llvm-append-fixed-arity! [buffer entities symbol signature]
+(doc llvm-append-fixed! "appends to `buffer` the C function that calls the C
+function `symbol` with the types of `signature`. The C compiler converts and
+passes them as the prototype of `symbol` asks for.")
+(hidden llvm-append-fixed!)
+(defn llvm-append-fixed! [buffer entities symbol signature]
   (match-ref signature
     (MonoType.Function fargs fret)
-      (let-do [name (llvm-fixed-arity-name symbol signature)
+      (let-do [name (llvm-fixed-name symbol signature)
                ok true
                params (the (Array String) [])
                args (the (Array String) [])]
@@ -5016,13 +5128,13 @@ type `name` of `backend`, under `td`.")
                                                         signature))
                               (Box.init (MonoType.copy signature))
                               (the (Maybe String) (Maybe.Nothing))))))
-      (for [i 0 (Array.length &*llvm-variadic-uses*)]
-        (let [entry (Array.unsafe-nth &*llvm-variadic-uses* i)]
+      (for [i 0 (Array.length &*llvm-fixed-uses*)]
+        (let [entry (Array.unsafe-nth &*llvm-fixed-uses* i)]
           (Array.push-back! &filtered
                             (BackendDeclaration.Intrinsic
                               (fmt "%s_carpsig"
-                                   &(llvm-fixed-arity-name (Pair.a entry)
-                                                           (Pair.b entry)))
+                                   &(llvm-fixed-name (Pair.a entry)
+                                                     (Pair.b entry)))
                               (Box.init (MonoType.copy (Pair.b entry)))
                               (the (Maybe String) (Maybe.Nothing))))))
       ; Native templates published by an earlier cell are absent from the
@@ -5235,12 +5347,12 @@ void %s_carpvalue(%s* carp_out) { *carp_out = %s; }
                                     &(fmt "
 void* %s_carpmacrovalue(void) { return (void*)%s; }
 " symbol symbol))))
-            (for [i 0 (Array.length &*llvm-variadic-uses*)]
-              (let [entry (Array.unsafe-nth &*llvm-variadic-uses* i)]
-                (llvm-append-fixed-arity! &buffer
-                                          &entities
-                                          (Pair.a entry)
-                                          (Pair.b entry))))
+            (for [i 0 (Array.length &*llvm-fixed-uses*)]
+              (let [entry (Array.unsafe-nth &*llvm-fixed-uses* i)]
+                (llvm-append-fixed! &buffer
+                                    &entities
+                                    (Pair.a entry)
+                                    (Pair.b entry))))
             ;; aggregate-moving closures: the C-ABI callback adapter under the
             ;; plain symbol, forwarding by pointer to the LLVM-side impl
             (let [closures (BackendModule.closure-functions backend)]
@@ -5340,7 +5452,8 @@ before emitting, and only when the C support is linked.")
       (set! *llvm-foreign-layouts*
             (Array.copy (ForeignLayoutCache.layouts foreign)))
       (set! *llvm-variadic-symbols* (ForeignLayouts.variadic-functions foreign))
-      (set! *llvm-variadic-uses* [])
+      (set! *llvm-prototypes* (ForeignLayouts.prototypes foreign))
+      (set! *llvm-fixed-uses* [])
       (set! *llvm-c-macros* (Set.copy (ForeignLayoutCache.macros foreign)))
       (set! *llvm-backend-errors* [])
       (set! *llvm-predefined-symbols* (Array.copy predefined))

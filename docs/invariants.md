@@ -1113,3 +1113,30 @@ value.
 **enforced by.** `foreign-callback.carp` in `carp-llvm-backend/test/memory` under
 both backends, `carp-llvm-backend/test/incremental-abi.carp` for later cells, and
 `rejects-callback-functions-as-values?` in the specialize suite.
+
+### 53. llvm code passes c functions what their prototypes ask for [semantic]
+
+a `register` form gives the types that carp uses, and the c prototype can have
+others. a c compiler converts between them. llvm does not, and does not report
+anything. so the llvm backend compares the two and calls a function directly only
+if they agree. otherwise the call and the function value go through c:
+`llvm-converted?` and `llvm-callee-symbol!` decide for a signature without
+aggregates, and wrappers (`_carpabi`, `_carpmacro_`) are c already. a new way to
+call a c function from llvm code has to ask too.
+
+the types come from `ForeignLayouts.query`, so a function is only checked if its
+header is included. c rejects some pairs, for example a `void` function that is
+registered with a result, and then the shim does not compile, as with the c
+backend.
+
+even if the types agree, a c function can rely on its caller to extend an
+argument that is smaller than an `int`. `llvm-extend-arguments!` marks these at
+calls of symbols and of function values.
+
+**failure mode.** the program prints a wrong number: the upper half of a `long` is
+whatever the register held, and a double is read from a register that nothing
+wrote. an argument that is not extended is only wrong if the c side is optimized.
+
+**enforced by.** `converted-arguments.carp` in `carp-llvm-backend/test/memory` and
+`carp-llvm-backend/test/converted-call.carp`, which also covers cells and function
+values.

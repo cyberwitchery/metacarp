@@ -1,0 +1,194 @@
+(load "../carp-session-jit.carp")
+(load "Test.carp")
+(Project.no-echo)
+(use-all Test)
+
+(defn core-dir []
+  (match (IO.getenv "CARP_DIR")
+    (Maybe.Just root)
+      (if (String.ends-with? &root "/core") root (String.append &root "/core"))
+    (Maybe.Nothing) @"../../../carp/core"))
+
+(def declarations @"(register same (Fn [Long] Long) \"converted_long\")
+(register long-of-int (Fn [Int] Long) \"converted_long\")
+(register long-of-double (Fn [Double] Double) \"converted_long\")
+(register int-of-long (Fn [Long] Long) \"converted_int\")
+(register double-of-float (Fn [Float] Float) \"converted_double\")
+(register negative (Fn [] Long) \"converted_negative\")
+(register old (Fn [] Int) \"converted_old\")
+(register both (Fn [Int] Long) \"converted_both\")
+(register from-byte (Fn [Byte] Int) \"converted_from_byte\")
+(register find-byte (Fn [Long Int Long] (Ptr Int)) \"memchr\")
+(register missing (Fn [Int] Long) \"converted_missing\")
+")
+
+(def uses @"(same 1l)
+(long-of-int 1)
+(int-of-long 1l)
+(negative)
+(old)
+(both 1)
+(from-byte 1b)
+(find-byte 0l 1 0l)
+(missing 1)
+((let [f double-of-float] f) 1.0f)")
+
+(defn header []
+  (Result.from-success (IO.read-file "test/memory/converted-arguments.h") @""))
+
+(defn query [backend cache]
+  (let [target (LLVM.default-target-triple)]
+    (ForeignLayouts.query backend &target &(core-dir) &[] "/tmp" cache)))
+
+(defn types [cache name]
+  (Map.get-with-default &(ForeignLayouts.prototypes cache) name &[]))
+
+; the ir of `backend`, or the emission errors
+(defn emitted [backend cache]
+  (let-do [_init (ignore (LLVM.initialize-native-target))
+           ctx (LLVM.context-create)
+           builder (LLVM.builder-create ctx)
+           mod (LLVM.module-create (String.cstr &@"converted") ctx)
+           triple (LLVM.default-target-triple)
+           machine (LLVM.create-target-machine
+             (LLVM.target-from-triple (String.cstr &triple))
+             (String.cstr &triple)
+             (String.cstr &@"")
+             (String.cstr &@"")
+             LLVM.codegen-level-default
+             LLVM.reloc-pic
+             LLVM.codemodel-default)
+           result (match (LLVMBackend.emit-module-with-layouts ctx
+                                                               builder
+                                                               mod
+                                                               (LLVM.create-target-data-layout machine)
+                                                               backend
+                                                               cache)
+             (Result.Error error) error
+             (Result.Success _) (LLVM.print-module mod))]
+    (LLVM.builder-dispose builder)
+    (LLVM.module-dispose mod)
+    (LLVM.context-dispose ctx)
+    (LLVM.dispose-target-machine machine)
+    result))
+
+(defn check-emission [backend cache checks]
+  (let-do [ir (emitted backend cache)
+           has? (fn [text] (String.contains-string? &ir text))]
+    (Array.push-back! checks
+                      (and
+                        (= &(types cache "converted_long") &[@"i64" @"i64"])
+                        (= &(types cache "converted_negative") &[@"i32"])))
+    ; not every target has the caller extend
+    (Array.push-back! checks
+                      (or
+                        (= &(types cache "converted_from_byte")
+                           &[@"i32" @"i8 zeroext"])
+                        (= &(types cache "converted_from_byte") &[@"i32" @"i8"])))
+    (Array.push-back! checks
+                      (and
+                        (= &(types cache "converted_missing") &[])
+                        (has? "call i64 @converted_missing(i32 ")))
+    (Array.push-back! checks (has? "call i64 @converted_long(i64 "))
+    (Array.push-back! checks
+                      (and
+                        (has? "call i64 @converted_long_carpfixed_")
+                        (not (has? "@converted_int("))))
+    (Array.push-back! checks (has? "call i64 @converted_negative_carpfixed_"))
+    (Array.push-back! checks (has? "call i32 @converted_old()"))
+    (Array.push-back! checks (has? "call ptr @memchr(i64 "))
+    (Array.push-back! checks (has? "call i32 @converted_from_byte(i8 zeroext "))
+    (Array.push-back! checks
+                      (and (has? "@converted_double_carpfixed_")
+                           (not (has? "@converted_double("))))))
+
+(defn emission-scenario []
+  (let-do [checks (the (Array Bool) [])]
+    (match (CarpCompiler.lower-source &(String.append &declarations &uses))
+      (Result.Error error) (IO.errorln &(CompileError.render &error))
+      (Result.Success backend)
+        (do
+          (Array.push-back! (BackendModule.system-includes &backend) (header))
+          (match (query &backend &(ForeignLayouts.empty-cache))
+            (Result.Error error) (IO.errorln &error)
+            (Result.Success cache) (check-emission &backend &cache &checks))))
+    checks))
+
+(defn run-cell [jit session id source]
+  (match (SessionJit.run-cell jit session &(SourceInput.init @id @source))
+    (Result.Error error) (do (IO.errorln (Diagnostic.message &error)) -1)
+    (Result.Success value) value))
+
+(defn jit-scenario []
+  (let-do [results (the (Array Int) [])
+           dir (core-dir)
+           ; an `Int` would hide the upper half of a wrong result
+           cells [@"(= -5l (long-of-int -5))"
+                  ; published by the cell before
+                  @"(= -6l (long-of-int -6))"
+                  @"(= -7.0 (long-of-double -7.5))"
+                  @"(= -8l (same -8l))"
+                  @"(= -7l (negative))"
+                  @"(= -9l (call-it long-of-int -9))"
+                  ; a call uses the macro and a value the function
+                  @"(= 101l (both 1))"
+                  @"(= -10l (call-it both -10))"
+                  @"(= 200 (from-byte 200b))"]]
+    (match (Session.create &dir)
+      (Result.Error error) (IO.errorln (Diagnostic.message &error))
+      (Result.Success session)
+        (let-do [jit (SessionJit.create &dir "/tmp")
+                 literal (Surface.render
+                   &(SurfaceNode.init
+                     (SurfaceSpan.init (Info.init 0 1 1)
+                                       (Info.init 0 1 1)
+                                       (no-source)
+                                       (Maybe.Nothing))
+                     (SurfaceForm.StringLit (header))))
+                 source (fmt "(Unsafe.preproc (Unsafe.emit-c %s))
+%s
+(defn call-it [f x] (f x))" &literal &declarations)]
+          (match (Session.upsert-input &session
+                                       &(SourceInput.init @"converted:declarations"
+                                                          source))
+            (Result.Error error) (IO.errorln (Diagnostic.message &error))
+            (Result.Success _) ())
+          (for [i 0 (Array.length &cells)]
+            (Array.push-back! &results
+                              (run-cell &jit
+                                        &session
+                                        &(fmt "converted:%d" i)
+                                        &(fmt "(if %s 1 0)"
+                                              (Array.unsafe-nth &cells i)))))
+          (SessionJit.dispose &jit)))
+    results))
+
+(def emission-checks (emission-scenario))
+(defn check [i]
+  (and
+    (Int.< i (Array.length &emission-checks))
+    @(Array.unsafe-nth &emission-checks i)))
+(def jit-results (jit-scenario))
+
+(deftest test
+  (assert-equal test 10 (Array.length &emission-checks) "all cases ran")
+  (assert-true test (check 0) "the types of a prototype are recorded")
+  (assert-true test (check 1) "the extension of a small argument is recorded")
+  (assert-true test
+    (check 2)
+    "a function without a prototype is called with the registered types")
+  (assert-true test
+    (check 3)
+    "a function with the registered types is called directly")
+  (assert-true test (check 4) "arguments of other types are converted by c")
+  (assert-true test (check 5) "a result of another type is converted by c")
+  (assert-true test (check 6) "a function without parameters is not variadic")
+  (assert-true test
+    (check 7)
+    "pointers and integers of their size need no conversion")
+  (assert-true test (check 8) "a small argument is extended")
+  (assert-true test (check 9) "a function value is converted by c")
+  (assert-equal test
+    &[1 1 1 1 1 1 1 1 1]
+    &jit-results
+    "cells convert arguments and results in calls and in function values"))

@@ -52,16 +52,24 @@ lowering decisions worth knowing:
   value layouts are errors; incomplete types can still be used behind pointers
   and references.
 - the same query asks clang for the c type of each registered function, because
-  a `register` form does not say that a function is variadic. a variadic call
-  can pass its arguments elsewhere than a call of a function with the registered
-  signature: arm64 macos puts them on the stack, and c promotes a float to a
-  double. so a variadic function gets a fixed-arity c function in the shim for
-  each signature it is used at, `<symbol>_carpfixed_<signature>`, and calls and
-  function values use that. other scalar functions are called directly. a name
-  that the headers do not declare, such as a macro, is not variadic. the query
-  also asks the preprocessor for the names of all macros, once for each set of
-  headers. it does not ask about each name, because it also records functions
-  that no cell has registered yet, and these can have a macro of the same name.
+  a `register` form can differ from the prototype. a c compiler that has seen the
+  prototype converts the arguments and the result, for example an `Int` that is
+  passed to a `long`, but llvm code passes what it is given. the form also does
+  not say that a function is variadic, and a variadic call can pass its arguments
+  elsewhere: arm64 macos puts them on the stack, and c promotes a float to a
+  double. so a function that is variadic or has other types gets a c function
+  with the registered types in the shim, `<symbol>_carpfixed_<signature>`, for
+  each signature it is used at, and calls and function values use that
+  (`llvm-converted?`). types are compared as clang lowers them, so signs matter
+  only for types smaller than an `int`, and a pointer and an integer of its size
+  are the same. a function with the registered types is called directly, and so is
+  a name that the headers do not declare. the query also asks the preprocessor
+  for the names of all macros, once for each set of headers. it does not ask about
+  each name, because it also records functions that no cell has registered yet,
+  and these can have a macro of the same name.
+- a c caller extends an argument that is smaller than an `int`, and clang relies
+  on it when it optimizes a function. so calls from llvm code carry the same
+  `zeroext` and `signext` attributes (`llvm-extend-arguments!`).
 - a jit owns its layout cache within a publication generation. the key includes
   the query source, target, core directory, and c flags. for functions the
   headers take the place of the query source, and what is known about one stays
@@ -83,8 +91,8 @@ lowering decisions worth knowing:
   registered with several signatures. a macro used as a function value is read
   through `<symbol>_carpmacrovalue`, which returns what the c backend stores,
   `(void*)<symbol>`. a name that is both a function and a macro is called as the
-  macro, as in c, and its value is the function, so a variadic one uses its
-  fixed-arity function.
+  macro, as in c, and its value is the function, or its `_carpfixed_` function
+  if it has one.
 - a registered function or macro takes a function as a plain c function pointer,
   so its wrapper passes on the `callback` of the `Lambda`. the wrapper of a
   template passes the whole `Lambda`. the callback of a function that moves an
