@@ -545,15 +545,37 @@ sites always take the arm. editing one without the other makes value-position
 and call-site lengths differ for `String` and `Pattern`, which is the failure of
 entry 23 at a smaller scale. only the two comments enforce it.
 
-### 25. arm-only primitives have prototypes and no bodies; using one as a value must keep being rejected [implementation]
+### 25. arm-only primitives have prototypes and no bodies; nothing may refer to their symbols [implementation]
 
-`prototype` in `carp-c-declarations.carp` emits a declaration for plain
-intrinsics, and nothing defines them. a reference to one in value position is
-rejected in the backend today. if a change lets such a reference reach
-emission, the result is a link error, which the suites that assert on emitted
-strings cannot see. `never-silently-defers-primitive-value-lowering?` encodes
-the rule: reject, or emit a definition. to make `&Array.unsafe-nth` work,
-follow the `length` pattern (22), not an exemption.
+**invariant.** `prototype` in `carp-c-declarations.carp` emits a declaration
+for plain intrinsics, and nothing defines them. `PrimitiveRegistry.bodiless?`
+says which primitives these are. every use of one is compiled inline, wrapped
+or rejected:
+
+- a call has an arm in both backends. where no arm fits, the backend reports
+  an error instead of calling the symbol.
+- a value is wrapped by specialization in a function that calls the primitive,
+  if the primitive is one of `PrimitiveRegistry.*inlined-functions*`
+  (`inlined-function-value`).
+- any other value, such as `deref`, is an error of specialization.
+
+**failure mode.** a reference that reaches emission is a link error, or a
+symbol the jit does not find. the suites that assert on emitted strings cannot
+see either.
+
+**enforced by.** `never-silently-defers-primitive-value-lowering?`,
+`rejects-special-form-as-a-value?` and
+`rejects-call-of-builtin-without-body?` in the integration suite,
+`undeclared-root-names` in the carp-primitives suite, and `bare-names.carp`
+among the memory fixtures, which links and runs under both backends.
+
+**before adding a primitive.** give it a template, or an arm in both backends.
+if a program can use it as a function, an arm alone is not enough: add its name
+to `*inlined-functions*`. name a member of a module with its module only. a
+registry name is a top-level global of every program, and it wins over the
+members of all modules, so a bare `unsafe-nth` there hides
+`StaticArray.unsafe-nth` from code that leaves the module out, under an id that
+no arm knows.
 
 ---
 
