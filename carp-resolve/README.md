@@ -30,6 +30,12 @@ directives without runtime meaning here (`doc`, `private`, `hidden`,
 type syntax: scalar and `Unit` types, type variables, `Named` types with
 arguments, `Ref`/`ref` reference types with lifetimes, and `Fn` function types.
 
+a bare name is looked up in the order of the reference: the locals, the
+enclosing module and the top level, the `use`d modules, and then the members of
+all modules. if several members are left, the name becomes an overload of them
+(`CoreOverload`), and inference picks one by type. at the head of a call, only
+members that take as many arguments as the call has count.
+
 ```bash
 carp -x test/carp-resolve.carp
 ```
