@@ -70,12 +70,14 @@ the output has to match exactly, and it reports the runtime of both.
 
 ## where things are
 
-source goes through these phases. each has its own directory, tests and
-readme:
+source goes through these phases, and `carp-program` runs them up to inference.
+each has its own directory and readme, and all but `carp-derive` have their own
+tests:
 
 ```
-carp-module      loading: load order and git references
+carp-program     follows loads, runs the phases and keeps their results
 carp-surface     parsing that loses nothing of the source text
+carp-module      load forms: which file a load names
 carp-expand      macro expansion, with carp-ct-env and carp-ct-eval
                  running compile-time code
 carp-resolve     name resolution into the core representation (carp-ir)
@@ -87,11 +89,19 @@ carp-backend     lowering, and c emission (carp-c-abi for names)
 carp-llvm-backend  llvm emission and the session jit
 ```
 
-`carp-frontend` runs expansion through inference as one step, and
-`carp-session` keeps its result in memory for editors and notebooks.
-`carp-repl` is the terminal repl, and `carp-views` is the view model it shares
-with glamorous toolkit. `carp-source`, `carp-graph` and `carp-primitives` are
-small shared libraries.
+the batch compiler, sessions, the repl and the language server all work on a
+`Program` from `carp-program`. `Program.derive` builds one from its inputs, and
+`Program.with-inputs` returns a new version after an edit and reuses what the
+edit cannot affect. `Program.with-instances` also specializes a program and
+checks its ownership, for the language server. `driver-load.carp` reads the
+files that loads refer to, and resolves git references. `carp-frontend` defines
+the compile error, the source map and the typed module that lowering starts
+from.
+
+`carp-session` keeps a program in memory for editors and notebooks, and
+`carp-lsp` is the language server. `carp-repl` is the terminal repl, and
+`carp-views` is the view model it shares with glamorous toolkit. `carp-source`,
+`carp-graph` and `carp-primitives` are small shared libraries.
 
 `carp-ct-types` and `carp-ct-infer` are experiments in typing compile-time
 code. nothing in the compiler calls them.
