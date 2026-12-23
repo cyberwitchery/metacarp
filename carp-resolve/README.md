@@ -1,10 +1,12 @@
 # carp-resolve
 
 `carp-resolve` lowers expanded `SurfaceModule` syntax into `carp-ir`. it
-collects top-level declarations first, assigns stable ids (globals positive and
-sequential, locals lexical), resolves references, and rejects unknown names
-with a `SurfaceSpan`. unsupported syntax is a phase-tagged error rather than
-something passed on to later phases.
+collects top-level declarations first, assigns ids, resolves references, and
+rejects unknown names with a `SurfaceSpan`. ids are unique within the process:
+locals and expressions get new ones (`CoreIR.fresh-id!`), and a global keeps
+the id it had in an earlier version of the program (`CoreIR.global-id`).
+unsupported syntax is a phase-tagged error rather than something passed on to
+later phases.
 
 ## resolved surface
 

@@ -52,12 +52,14 @@ interface dispatch results. it releases that work before ownership planning.
 the trace types that inference returns are already fully substituted, so
 specialization uses them as they are.
 
-call and expression ids repeat across owners. expression positions are rebuilt
-per owner; indexed hits still check the complete reference identity. dispatch
-keys retain lifetimes and variable identities, which `Type.render` omits.
-the legacy naming setters change defaults for future contexts; prepared
-contexts retain their own snapshots. other compiler services still require
-serialized invocations.
+call and expression ids do not repeat across definitions, but the instances of
+one definition share them, so the type at an expression position still gets the
+instance's substitution. expression positions are rebuilt per owner, to index
+one definition at a time; indexed hits still check the complete reference
+identity. dispatch keys retain lifetimes and variable identities, which
+`Type.render` omits. the legacy naming setters change defaults for future
+contexts; prepared contexts retain their own snapshots. other compiler services
+still require serialized invocations.
 
 the pattern-slot entry points remain as compatibility facades over
 `PatternTyping` in `carp-types/pattern-typing.carp`. that library owns typing

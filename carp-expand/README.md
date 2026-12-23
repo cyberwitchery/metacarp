@@ -78,9 +78,8 @@ the project configuration it records.
 core bootstrap preserves runtime declarations such as `defn`, `def`,
 `implements`, and `register` while registering compile-time definitions. this
 avoids requiring the compile-time evaluator to execute the entire runtime
-standard library merely to make core macros available. a later declaration
-lowering phase can expand the preserved runtime bodies once its compiler
-callbacks are available.
+standard library merely to make core macros available. macro calls in the
+bodies of `defn` and `def` are expanded in the same pass, as in any other code.
 
 top-level compile-time function calls are resolved through the same frame
 store, evaluated for effect, and omitted from emitted runtime syntax.
