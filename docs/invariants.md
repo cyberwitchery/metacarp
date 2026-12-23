@@ -421,10 +421,16 @@ id and an exact spelling of the call type, and the key must tell apart every
 pair of types unification does. `Type.render` cannot serve: it drops lifetimes
 and renames variables by order of appearance.
 
-do not memoize `normalize-call` by `CallSite.id`. expression and call ids
-repeat across owners, which is why the work record's trace positions are
-rebuilt per owner, so an id-keyed memo returns one function's type for
-another's call. the specialize suites catch it.
+do not memoize `concrete-call`, or anything else that depends on the type of a
+call, by `CallSite.id`. ids do not repeat across definitions, but the instances
+of one definition share the ids of its calls, and `dependencies-for` gives each
+instance's calls their own types. the calls that specialization makes itself,
+such as those of `copy-callsite`, all have the id -1. so an id-keyed memo
+returns one instance's type for another's call, and the instance calls the
+wrong implementation without an error. the trace positions can be keyed by id
+because they hold no types: `expression-type-for` applies the instance's
+substitution at each lookup. `copies-every-instance-of-a-generic-sum?` in
+`test/metacarp.carp` catches such a memo; the specialize suites do not.
 
 the worklist also records each new instance's dependencies, in instance order,
 and materialization reads them back by position instead of calling
@@ -650,7 +656,7 @@ each definition.
 `(deftype (Box a) [data (Ptr a)])` derives `Box.init` from the field, and core
 then defines a value-taking `Box.init` over it. the reference lets the later
 definition win the name while the type keeps its constructor. here that is two
-different lookups: `global-by-name` (the last of a name, so `derived-binding`
+different lookups: `global-by-name` (the last of a name, so `derived-binding!`
 re-asserts the definition after the derived entry) and `constructor-binding`
 (the constructor's own entry among the bindings the type declarations
 produced), which is what a generated accessor or deleter body destructures
@@ -691,15 +697,16 @@ second input declares a type and the type in its module again` in
 
 ### 30. `ExpandConfig.init [@"Dynamic"]` is required at every driver that loads core [implementation]
 
-the sites are the `ExpandConfig.init` calls in `driver.carp` and
-`driver-llvm.carp`, and `Session.create` in carp-session. marking `Dynamic` a
-prelude is what lets the helpers of quasiquote (`reduce`, `map`,
-`collect-into`, which live in core's `List` and `Dynamic` modules) resolve bare
-inside macro expansions. a new driver that forgets it fails with "unknown
-binding `reduce`", only for macros that use a backtick, far from the omission.
-`loads-real-core-gensym?` in `test/metacarp.carp` and the expand suites
-enforce it for the existing drivers. a new driver has no guard until it copies
-the configuration.
+the sites are the `ExpandConfig.init` calls in `load-program` in
+`driver-load.carp`, which both drivers use, `Session.create` in carp-session,
+`ReplPrelude.create-session` in carp-repl and `LspServer.serve` in carp-lsp.
+marking `Dynamic` a prelude is what lets the helpers of quasiquote (`reduce`,
+`map`, `collect-into`, which live in core's `List` and `Dynamic` modules)
+resolve bare inside macro expansions. a new driver that forgets it fails with
+"unknown binding `reduce`", only for macros that use a backtick, far from the
+omission. `loads-real-core-gensym?` in `test/metacarp.carp` and the expand
+suites enforce it for the existing drivers. a new driver has no guard until it
+copies the configuration.
 
 ### 31. there are two compile-time file stacks, and they are not interchangeable [implementation]
 
@@ -738,7 +745,7 @@ copy path, or those tests fail.
 compiled compile-time code is shared between copies, not copied: closures and
 macros hold it through `Rc`. its only mutable state is its inline caches, and a
 cache entry is valid only for the frame and environment epoch it was filled for
-(see 33).
+(see 35).
 
 ### 34. compile-time arithmetic is the reference's [semantic]
 
@@ -857,7 +864,7 @@ cases next to it.
 
 ### 39. the gensym counter is not recorded as a read or a change [semantic]
 
-core's `gensym-with` reads and writes `*gensym-counter*`, so by the rules of 36
+core's `gensym-with` reads and writes `*gensym-counter*`, so by the rules of 38
 every macro that generates a name would depend on every macro expanded before
 it. the expander therefore treats the counter like the id allocator: each unit
 starts from the highest value the counter has had in the process
@@ -932,7 +939,7 @@ of it, a later commit could see a cell that was never committed.
 
 ### 44. `add-c` and `relative-include` are redefined after core loads [implementation]
 
-in `load-with-core` in `driver-load.carp`: core's `Dynamic.carp` defines
+in `boot-text` in `driver-load.carp`: core's `Dynamic.carp` defines
 `add-c` through a `Project` `cmod` setting this compiler does not track. the
 compiler's own definitions have to come after `(load "Core.carp")`, or core's
 version wins and programs that use `add-c` fail obscurely. only construction

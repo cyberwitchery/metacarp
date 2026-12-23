@@ -29,7 +29,9 @@ signatures, and in both cases no further error is reported for the code that
 uses them. `Infer.module` does the same without outside schemes and fails at
 the first error.
 
-ownership constraints and full carp type syntax remain later gates.
+ownership is not checked here: `carp-ownership` plans and checks it after
+specialization, on concrete types. type syntax is resolved to `CoreType` before
+inference, by `carp-resolve`.
 
 ```bash
 carp -x test/carp-infer.carp
