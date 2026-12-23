@@ -47,13 +47,24 @@ lowering decisions worth knowing:
   the target clang and the actual c headers. the query emits constants to ir
   without executing target code. registered type declarations survive lowering
   so emission and inspection use the same facts. the cli prepares these facts
-  before emitting; embedding hosts pass them through `emit-module-with-layouts`
-  or `emit-module-incremental-with-layouts`. missing value layouts are errors;
-  incomplete types can still be used behind pointers and references.
+  before emitting; embedding hosts pass what `ForeignLayouts.query` returns to
+  `emit-module-with-layouts` or `emit-module-incremental-with-layouts`. missing
+  value layouts are errors; incomplete types can still be used behind pointers
+  and references.
+- the same query asks clang for the c type of each registered function, because
+  a `register` form does not say that a function is variadic. a variadic call
+  can pass its arguments elsewhere than a call of a function with the registered
+  signature: arm64 macos puts them on the stack, and c promotes a float to a
+  double. so a variadic function gets a fixed-arity c function in the shim for
+  each signature it is used at, `<symbol>_carpfixed_<signature>`, and calls and
+  function values use that. other scalar functions are called directly. a name
+  that the headers do not declare, such as a macro, is not variadic.
 - a jit owns its layout cache within a publication generation. the key includes
-  the query source, target, core directory, and c flags. resetting code also
-  clears layout facts; native header changes require that same reset as cached
-  c support. published inspection environments retain their own layout facts.
+  the query source, target, core directory, and c flags. for functions the
+  headers take the place of the query source, and what is known about one stays
+  while they are the same. resetting code also clears layout facts; native
+  header changes require that same reset as cached c support. published
+  inspection environments retain their own layout facts.
 - aggregates cross the llvm/c call boundary through generated pointer-only
   wrappers: a c-native callee (template or header-backed registered function)
   whose signature moves an aggregate by value gets a `<symbol>_carpabi`
@@ -112,7 +123,8 @@ concrete specializations are cached across successful cells, so a later cell
 materializes and lowers only newly reached definitions. template
 specializations live in one shim dylib compiled on the first cell and reused
 until a cell introduces a new specialization; a warm cell pays no clang at
-all. `run-cell` returns the cell's last integer-typed top-level value;
+all, unless it is the first to use a c function that core's headers do not
+define. `run-cell` returns the cell's last integer-typed top-level value;
 `run-cell-echoed` prints the result the way a driver-built binary would.
 measured on an apple arm64 host against the real core: first cell 1.07 s
 (includes the one shim clang), warm cells 62.8 ms, and the emit-c → clang → run

@@ -1,0 +1,212 @@
+(load "../carp-session-jit.carp")
+(load "Test.carp")
+(Project.no-echo)
+(use-all Test)
+
+(defn core-dir []
+  (match (IO.getenv "CARP_DIR")
+    (Maybe.Just root)
+      (if (String.ends-with? &root "/core") root (String.append &root "/core"))
+    (Maybe.Nothing) @"../../../carp/core"))
+
+(def declarations
+  @"(register sum-floats (Fn [Int Float Float] Double) \"variadic_sum\")
+(register sum-doubles (Fn [Int Double] Double) \"variadic_sum\")
+(register sum-alias (Fn [Int Double] Double) \"variadic_alias\")
+(register not-variadic (Fn [Int] Int) \"variadic_not\")
+(register macro (Fn [Int] Int) \"VARIADIC_MACRO\")
+")
+
+(def uses @"(sum-floats 2 1.5f 2.5f)
+(sum-doubles 1 1.0)
+(sum-alias 1 1.0)
+(not-variadic 1)
+(macro 1)")
+
+(defn header []
+  (Result.from-success (IO.read-file "test/memory/variadic-call.h") @""))
+
+(defn query [backend flags cache]
+  (let [target (LLVM.default-target-triple)]
+    (ForeignLayouts.query backend &target &(core-dir) flags "/tmp" cache)))
+
+(defn knows? [cache name]
+  (let-do [found false
+           functions (ForeignLayoutCache.functions cache)]
+    (for [i 0 (Array.length functions)]
+      (when (= name (ForeignFunction.name (Array.unsafe-nth functions i)))
+        (set! found true)))
+    found))
+
+(defn variadic? [cache name]
+  (Array.contains? &(ForeignLayouts.variadic-functions cache) name))
+
+; the ir of `backend`, or the emission errors
+(defn emitted [backend cache]
+  (let-do [_init (ignore (LLVM.initialize-native-target))
+           ctx (LLVM.context-create)
+           builder (LLVM.builder-create ctx)
+           mod (LLVM.module-create (String.cstr &@"variadic") ctx)
+           triple (LLVM.default-target-triple)
+           machine (LLVM.create-target-machine
+             (LLVM.target-from-triple (String.cstr &triple))
+             (String.cstr &triple)
+             (String.cstr &@"")
+             (String.cstr &@"")
+             LLVM.codegen-level-default
+             LLVM.reloc-pic
+             LLVM.codemodel-default)
+           result (match (LLVMBackend.emit-module-with-layouts ctx
+                                                               builder
+                                                               mod
+                                                               (LLVM.create-target-data-layout machine)
+                                                               backend
+                                                               cache)
+             (Result.Error error) error
+             (Result.Success _) (LLVM.print-module mod))]
+    (LLVM.builder-dispose builder)
+    (LLVM.module-dispose mod)
+    (LLVM.context-dispose ctx)
+    (LLVM.dispose-target-machine machine)
+    result))
+
+; what a later cell that registers nothing learns when the headers have changed
+(defn changed-headers [cache]
+  (match (CarpCompiler.lower-source "1")
+    (Result.Error error)
+      (do
+        (IO.errorln &(CompileError.render &error))
+        (ForeignLayouts.empty-cache))
+    (Result.Success backend)
+      (do
+        (Array.push-back! (BackendModule.system-includes &backend)
+                          (String.append &(header) "\nextern int variadic_new;"))
+        (Result.from-success (query &backend &[] cache)
+                             (ForeignLayouts.empty-cache)))))
+
+(defn check-query [backend cache checks]
+  (let-do [ir (emitted backend cache)]
+    (Array.push-back! checks
+                      (and (variadic? cache "variadic_sum")
+                           (variadic? cache "variadic_alias")))
+    (Array.push-back! checks
+                      (and (knows? cache "variadic_not")
+                           (not (variadic? cache "variadic_not"))))
+    (Array.push-back! checks
+                      (and (knows? cache "VARIADIC_MACRO")
+                           (not (variadic? cache "VARIADIC_MACRO"))))
+    ; no one registers this one, but the header defines it
+    (Array.push-back! checks (variadic? cache "variadic_weigh"))
+    (Array.push-back! checks
+                      (and
+                        (not (String.contains-string? &ir "@variadic_sum("))
+                        (String.contains-string? &ir
+                                                 "call double @variadic_sum_carpfixed_")))
+    (Array.push-back! checks
+                      (String.contains-string? &ir "call i32 @variadic_not("))
+    ; a directory that does not exist, so a query would fail
+    (Array.push-back! checks
+                      (match (ForeignLayouts.query backend
+                                                   &(LLVM.default-target-triple)
+                                                   &(core-dir)
+                                                   &[]
+                                                   "/nonexistent"
+                                                   cache)
+                        (Result.Error _) false
+                        (Result.Success repeated)
+                          (variadic? &repeated "variadic_sum")))
+    ; a warning must not make a name look undeclared
+    (Array.push-back! checks
+                      (match (query backend &[@"-Weverything -Werror"] cache)
+                        (Result.Error _) false
+                        (Result.Success strict)
+                          (variadic? &strict "variadic_sum")))
+    (Array.push-back! checks
+                      (variadic? &(changed-headers cache) "variadic_alias"))))
+
+(defn query-scenario []
+  (let-do [checks (the (Array Bool) [])]
+    (match (CarpCompiler.lower-source &(String.append &declarations &uses))
+      (Result.Error error) (IO.errorln &(CompileError.render &error))
+      (Result.Success backend)
+        (do
+          (Array.push-back! (BackendModule.system-includes &backend) (header))
+          (match (query &backend &[] &(ForeignLayouts.empty-cache))
+            (Result.Error error) (IO.errorln &error)
+            (Result.Success cache) (check-query &backend &cache &checks))))
+    checks))
+
+(defn run-cell [jit session id source]
+  (match (SessionJit.run-cell jit session &(SourceInput.init @id @source))
+    (Result.Error error) (do (IO.errorln (Diagnostic.message &error)) -1)
+    (Result.Success value) value))
+
+(defn jit-scenario []
+  (let-do [results (the (Array Int) [])
+           dir (core-dir)]
+    (match (Session.create &dir)
+      (Result.Error error) (IO.errorln (Diagnostic.message &error))
+      (Result.Success session)
+        (let-do [jit (SessionJit.create &dir "/tmp")
+                 literal (Surface.render
+                   &(SurfaceNode.init
+                     (SurfaceSpan.init (Info.init 0 1 1)
+                                       (Info.init 0 1 1)
+                                       (no-source)
+                                       (Maybe.Nothing))
+                     (SurfaceForm.StringLit (header))))
+                 source (fmt "(Unsafe.preproc (Unsafe.emit-c %s))
+%s
+(defn call-it [f] (Double.to-int (f 2 1.5f 2.5f)))" &literal &declarations)]
+          (match (Session.upsert-input &session
+                                       &(SourceInput.init @"variadic:declarations"
+                                                          source))
+            (Result.Error error) (IO.errorln (Diagnostic.message &error))
+            (Result.Success _) ())
+          (Array.push-back! &results
+                            (run-cell &jit
+                                      &session
+                                      "variadic:call"
+                                      "(Double.to-int (sum-floats 2 1.5f 2.5f))"))
+          ; the function is published, so this cell does not declare it
+          (Array.push-back! &results
+                            (run-cell &jit
+                                      &session
+                                      "variadic:again"
+                                      "(Double.to-int (sum-floats 2 3.5f 2.5f))"))
+          (Array.push-back! &results
+                            (run-cell &jit
+                                      &session
+                                      "variadic:other-signature"
+                                      "(Double.to-int (sum-doubles 1 7.0))"))
+          (Array.push-back! &results
+                            (run-cell &jit
+                                      &session
+                                      "variadic:value"
+                                      "(call-it sum-floats)"))
+          (SessionJit.dispose &jit)))
+    results))
+
+(def query-checks (query-scenario))
+(defn check [i]
+  (and (Int.< i (Array.length &query-checks))
+       @(Array.unsafe-nth &query-checks i)))
+(def jit-results (jit-scenario))
+
+(deftest test
+  (assert-equal test 9 (Array.length &query-checks) "all query cases ran")
+  (assert-true test (check 0) "a variadic function and an alias of it are found")
+  (assert-true test (check 1) "a function with fixed parameters is not variadic")
+  (assert-true test (check 2) "a macro is not a variadic function")
+  (assert-true test (check 3) "functions that a header defines are recorded")
+  (assert-true test
+    (check 4)
+    "a variadic function is called through its fixed-arity function")
+  (assert-true test (check 5) "other functions are called directly")
+  (assert-true test (check 6) "known functions are not looked up again")
+  (assert-true test (check 7) "warnings do not hide a variadic function")
+  (assert-true test (check 8) "changed headers are asked about known functions")
+  (assert-equal test
+    &[4 6 7 4]
+    &jit-results
+    "cells call variadic functions, reuse them and pass them as values"))
