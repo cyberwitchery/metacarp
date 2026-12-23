@@ -2258,3 +2258,171 @@ source template of `module`.")
     (Result.Success emission)
       (Result.Success @(CTranslationUnit.source &emission))
     (Result.Error error) (Result.Error error)))
+
+(sig foreign-values-of-all!
+     (Fn
+       [(Ref (Array (Box SpecializedExpr)))
+        (Ref (Set String))
+        (Ref (Array (Pair String MonoType)))]
+       ()))
+(sig foreign-values!
+     (Fn
+       [(Ref SpecializedExpr)
+        (Ref (Set String))
+        (Ref (Array (Pair String MonoType)))]
+       ()))
+(defn foreign-values-of-all! [expressions foreign acc]
+  (for [i 0 (Array.length expressions)]
+    (foreign-values! (Box.peek (Array.unsafe-nth expressions i)) foreign acc)))
+
+(doc foreign-values! "adds to `acc` every function of `foreign` that
+`expression` uses as a value, with the type of that use.")
+(defn foreign-values! [expression foreign acc]
+  (match-ref expression
+    (SpecializedExpr.GlobalValue _ type _ _ symbol _)
+      (when (Set.contains? foreign symbol)
+        (match-ref (Box.peek type)
+          (MonoType.Function _ _)
+            (Array.push-back! acc
+                              (Pair.init (String.copy symbol)
+                                         (MonoType.copy (Box.peek type))))
+          _ ()))
+    (SpecializedExpr.ArrayLit _ _ expressions)
+      (foreign-values-of-all! expressions foreign acc)
+    (SpecializedExpr.StaticArrayLit _ _ expressions)
+      (foreign-values-of-all! expressions foreign acc)
+    (SpecializedExpr.Call _ _ callee arguments)
+      (do
+        (foreign-values! (Box.peek callee) foreign acc)
+        (foreign-values-of-all! arguments foreign acc))
+    (SpecializedExpr.GlobalCall _ _ _ _ _ arguments)
+      (foreign-values-of-all! arguments foreign acc)
+    (SpecializedExpr.Do _ _ expressions)
+      (foreign-values-of-all! expressions foreign acc)
+    (SpecializedExpr.If _ _ condition then-branch else-branch)
+      (do
+        (foreign-values! (Box.peek condition) foreign acc)
+        (foreign-values! (Box.peek then-branch) foreign acc)
+        (foreign-values! (Box.peek else-branch) foreign acc))
+    (SpecializedExpr.Let _ _ _ value body)
+      (do
+        (foreign-values! (Box.peek value) foreign acc)
+        (foreign-values! (Box.peek body) foreign acc))
+    (SpecializedExpr.Set _ _ _ value)
+      (foreign-values! (Box.peek value) foreign acc)
+    (SpecializedExpr.While _ _ condition body)
+      (do
+        (foreign-values! (Box.peek condition) foreign acc)
+        (foreign-values! (Box.peek body) foreign acc))
+    (SpecializedExpr.Match _ _ _ scrutinee branches)
+      (do
+        (foreign-values! (Box.peek scrutinee) foreign acc)
+        (for [i 0 (Array.length branches)]
+          (foreign-values!
+            (Box.peek
+              (SpecializedMatchBranch.body (Array.unsafe-nth branches i)))
+            foreign
+            acc)))
+    (SpecializedExpr.Lambda _ _ _ body)
+      (foreign-values! (Box.peek body) foreign acc)
+    (SpecializedExpr.Annotation _ _ inner _)
+      (foreign-values! (Box.peek inner) foreign acc)
+    _ ()))
+
+(doc foreign-values "returns the registered C functions that `module` uses as
+values, with the type of each use.")
+(defn foreign-values [module]
+  (let-do [foreign (the (Set String) (Set.create))
+           values (the (Array (Pair String MonoType)) [])
+           declarations (BackendModule.declarations module)
+           closures (BackendModule.closure-functions module)]
+    (for [i 0 (Array.length declarations)]
+      (match-ref (Array.unsafe-nth declarations i)
+        (BackendDeclaration.Intrinsic symbol _ external)
+          (when (Maybe.just? external) (Set.put! &foreign symbol))
+        _ ()))
+    (unless-do (Set.empty? &foreign)
+      (for [i 0 (Array.length declarations)]
+        (match-ref (Array.unsafe-nth declarations i)
+          (BackendDeclaration.Function _ _ _ body)
+            (foreign-values! (Box.peek body) &foreign &values)
+          (BackendDeclaration.Global _ _ body)
+            (foreign-values! (Box.peek body) &foreign &values)
+          _ ()))
+      (for [i 0 (Array.length closures)]
+        (foreign-values!
+          (Box.peek (ClosureFunction.body (Array.unsafe-nth closures i)))
+          &foreign
+          &values))
+      (foreign-values-of-all! (BackendModule.roots module) &foreign &values))
+    values))
+
+(doc foreign-caller-definition "renders the C function `name`. It has the type
+`signature` and calls the C function `symbol`.")
+(defn foreign-caller-definition [name symbol signature]
+  (match-ref signature
+    (MonoType.Function arguments return-type)
+      (match (do
+          (CBackend.begin-function! true)
+          (callable-prototype-with "static " name signature &[]))
+        (Result.Success rendered)
+          (let-do [passed (the (Array String) [])]
+            (for [i 0 (Array.length arguments)]
+              (unless (unit-type? (Box.peek (Array.unsafe-nth arguments i)))
+                (Array.push-back! &passed (fmt "arg%d" i))))
+            (Result.Success
+              (fmt
+                "%s { %sCARP_FOREIGN_CALLEE(%s, %s)(%s); }"
+                &(String.byte-slice &rendered
+                                    0
+                                    (Int.dec (String.length &rendered)))
+                (if (unit-type? (Box.peek return-type)) "" "return ")
+                &(sanitize symbol)
+                name
+                &(String.join ", " &passed))))
+        (Result.Error error) (Result.Error error))
+    _
+      (Result.Error
+        (BackendError.init @"registered function has a non-function signature"))))
+
+(doc foreign-callers "renders a C function for every registered C function that
+`module` uses as a value. It has the registered type and calls the C function by
+name, so the C compiler converts and promotes the arguments as the function's own
+prototype asks for, as in a direct call.
+
+`CARP_FOREIGN_CALLBACK` picks what a value points to. That is the C name itself
+if it has the registered type, and if it is only an address, such as `NULL` or
+`SIG_IGN`: C compares such an address and never calls it. `CARP_FOREIGN_CALLEE`
+gives a name without a function type the registered one, so that its caller
+compiles.")
+(defn foreign-callers [module]
+  (let-do [result (the (Result Unit BackendError) (Result.Success ()))
+           buffer (StringBuf.create)
+           defined (the (Set String) (Set.create))
+           values (foreign-values module)]
+    (unless (Array.empty? &values)
+      (StringBuf.append-str &buffer
+                            "#define CARP_FOREIGN_CALLBACK(name, caller) _Generic((name), \\
+  __typeof__(&caller): (void*)(name), void*: (void*)(name), int: (void*)(name), \\
+  default: __builtin_choose_expr(__builtin_constant_p(name), (void*)(name), (void*)caller))
+#define CARP_FOREIGN_CALLEE(name, caller) _Generic((name), \\
+  void*: (__typeof__(&caller))(name), int: (__typeof__(&caller))(name), default: (name))"))
+    (for [i 0 (Array.length &values)]
+      (let [value (Array.unsafe-nth &values i)
+            name (foreign-caller (Pair.a value) (Pair.b value))]
+        (match-ref &result
+          (Result.Success _)
+            (unless-do (Set.contains? &defined &name)
+              (Set.put! &defined &name)
+              (match (foreign-caller-definition &name
+                                                (Pair.a value)
+                                                (Pair.b value))
+                (Result.Success rendered)
+                  (do
+                    (StringBuf.append-char &buffer \newline)
+                    (StringBuf.append-str &buffer &rendered))
+                (Result.Error error) (set! result (Result.Error error))))
+          (Result.Error _) ())))
+    (match result
+      (Result.Success _) (Result.Success (StringBuf.into-string buffer))
+      (Result.Error error) (Result.Error error))))

@@ -25,6 +25,15 @@ a function that is passed to a `register`ed c function is rendered as the
 `callback` of its `Lambda`, a plain c function pointer. every other callee takes
 the whole `Lambda`.
 
+a `register`ed c function that is used as a value is called at its registered
+type, which its prototype need not have: it can be variadic, or take a `double`
+where the program says `Float`. so the unit defines a c function of the
+registered type for each such use (`foreign-callers`), which calls the other one
+by name and leaves the conversions to clang. clang also picks what the `Lambda`
+points to. a name that has the registered type stands for itself, and so does
+one that is only an address, such as `NULL` or `SIG_IGN`. clang emits no code for
+a function it does not pick.
+
 cleanup uses one body rewrite for ordinary functions and lifted callbacks,
 preserving context-specific deleters and the distinction between parameter-exit
 and assignment-site deletes. it resolves binding deletes once, then uses a
