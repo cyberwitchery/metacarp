@@ -109,6 +109,21 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.split(), ["3", "2", "3", "7", "7"])
 
+    def test_a_map_with_unit_values_can_be_written_in_place(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "program.carp").write_text(
+                '(defn main []\n'
+                '  (let-do [m (the (Map Int ()) {})]\n'
+                '    (Map.put! &m &1 &())\n'
+                '    (Map.put! &m &2 &())\n'
+                '    (Map.put! &m &1 &())\n'
+                '    (println* (Map.length &m) " " (Map.contains? &m &2))))\n'
+            )
+            result = self.invoke("-x", "--core", CORE, "program.carp", cwd=root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.split(), ["2", "true"])
+
     def test_a_c_function_that_takes_a_function_is_not_a_value(self):
         uses = {
             "let": "(defn main [] (let [f System.signal] (f 15 handler)))",
