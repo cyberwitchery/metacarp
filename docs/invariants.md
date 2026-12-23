@@ -1087,10 +1087,10 @@ a function is a `Lambda` struct, and c functions know only its `callback`. so a
 function argument of a `register`ed function is passed as `.callback`, as in the
 reference, while templates and functions defined in carp get the struct. each
 backend decides this in a place of its own: `passes-callback?` for the call in
-c, and `llvm-append-wrapper!` for the wrapper in the llvm backend's shim. a cell
-of a session can call a registered function that only an earlier cell declares.
-the wrapper is then made from the call, and the function counts as registered
-unless it is a template that a cell published.
+c, and `llvm-append-named-wrapper!` for the wrapper in the llvm backend's shim.
+a cell of a session can call a registered function that only an earlier cell
+declares. the wrapper is then made from the call, and the function counts as
+registered unless it is a template (`*llvm-template-symbols*`).
 
 this happens at direct calls only. a call through a function value does not know
 its callee and passes the `Lambda`, so a registered function that takes a

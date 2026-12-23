@@ -56,6 +56,10 @@ module being emitted.")
 implemented in C: templates, source templates and intrinsics.")
 (def *llvm-cnative-symbols* (the (Array String) []))
 
+(doc *llvm-template-symbols* "holds those of `*llvm-cnative-symbols*` that are
+templates.")
+(def *llvm-template-symbols* (the (Array String) []))
+
 (doc *llvm-value-intrinsics* "holds the registered C values that are not
 functions, such as `errno`. They are read through a getter in the C support.")
 (def *llvm-value-intrinsics* (the (Array String) []))
@@ -96,6 +100,14 @@ does not declare, such as the accessors of registered types.")
 (def *llvm-preproc-syms* (the (Array String) []))
 (doc *llvm-preproc-sigs* "holds the signatures of `*llvm-preproc-syms*`.")
 (def *llvm-preproc-sigs* (the (Array MonoType) []))
+
+(doc *llvm-wrapper-names* "holds the names of the wrappers that the C support
+defines for registered C functions. A function has one wrapper for each
+signature it is registered or called with.")
+(def *llvm-wrapper-names* (the (Array String) []))
+(doc *llvm-wrapper-uses* "holds the function and the signature of each of
+`*llvm-wrapper-names*`.")
+(def *llvm-wrapper-uses* (the (Array (Pair String MonoType)) []))
 
 (doc *llvm-c-macros* "holds the names that are macros in the C headers of the
 module. Asm macros are not included, because they have thunks.")
@@ -738,6 +750,25 @@ the name contains the signature.")
       (Array.push-back! &*llvm-macro-sigs* (MonoType.copy signature)))
     wrapper))
 
+(doc llvm-use-wrapper! "returns the name of the C function that calls `symbol`
+with `signature` and passes aggregates by pointer. A template has one signature,
+and its declaration makes the wrapper. A C function can be registered under
+several names and with several signatures, so the name of its wrapper contains
+the signature, and the C support then defines that wrapper once.")
+(hidden llvm-use-wrapper!)
+(defn llvm-use-wrapper! [symbol signature]
+  (if (Array.contains? &*llvm-template-symbols* symbol)
+    (fmt "%s_carpabi" symbol)
+    (let-do [name (fmt "%s_carpabi_%s"
+                       symbol
+                       &(CAbi.identifier &(CAbi.type-key signature)))]
+      (unless-do (Array.contains? &*llvm-wrapper-names* &name)
+        (Array.push-back! &*llvm-wrapper-names* (String.copy &name))
+        (Array.push-back! &*llvm-wrapper-uses*
+                          (Pair.init (String.copy symbol)
+                                     (MonoType.copy signature))))
+      name)))
+
 (doc llvm-collect-call-boundaries! "records, in `expression`, the calls to C
 functions that the module does not declare, and the LLVM callables used as
 values whose signatures pass aggregates.")
@@ -841,14 +872,14 @@ is not a function.")
     found))
 
 (doc llvm-protocol-target "returns the function that takes the arguments of
-`symbol` by pointer: its `_carpimpl` if it is defined in LLVM, its wrapper for
-`signature` if it is a macro, and its `_carpabi` wrapper otherwise.")
+`symbol` by pointer: its `_carpimpl` if it is defined in LLVM, and its wrapper
+for `signature` otherwise.")
 (hidden llvm-protocol-target)
 (defn llvm-protocol-target [symbol signature]
   (cond
     (llvm-cimpl? symbol) (fmt "%s_carpimpl" symbol)
     (llvm-c-macro? symbol) (llvm-use-macro! symbol signature)
-    (fmt "%s_carpabi" symbol)))
+    (llvm-use-wrapper! symbol signature)))
 
 (doc llvm-cnative? "checks whether `symbol` is implemented in C.")
 (hidden llvm-cnative?)
@@ -3310,7 +3341,8 @@ called through its pointer wrapper. Other functions are called directly.")
                               func
                               id
                               callee-signature
-                              &(fmt "%s_carpabi" symbol)
+                              &(llvm-use-wrapper! symbol
+                                                  (Box.peek callee-signature))
                               arguments)
     (llvm-emit-plain-call ctx builder mod func callee-signature symbol arguments)))
 
@@ -3848,12 +3880,14 @@ binders get pointers to the matched parts.")
     (BackendDeclaration.Intrinsic symbol signature external)
     (match-ref (Box.peek signature)
       (MonoType.Function _ _)
-      ;; only the C support calls a variadic function
+      ;; only the C support calls a variadic function. a function that is
+      ;; registered twice is declared once: LLVM would rename the second
+      ;; declaration
       (unless (llvm-variadic? symbol)
         (ignore
-          (LLVM.add-function mod
-                             (llvm-cstr symbol)
-                             (llvm-lower-function-type ctx (Box.peek signature)))))
+          (llvm-runtime-fn mod
+                           symbol
+                           (llvm-lower-function-type ctx (Box.peek signature)))))
       ;; a non-function intrinsic is a registered C constant: a header-backed
       ;; one reads through a shim getter, a builtin one is inlined at use
       _
@@ -4654,21 +4688,21 @@ void %s(%s) { *carp_out = %s(%s); }
                         &(StringBuf.into-string fragment))))
 
 (doc llvm-needs-carpabi? "checks whether calls of the C function `symbol` with
-`signature` go through its `_carpabi` wrapper. A macro has other wrappers.")
+`signature` go through a `_carpabi` wrapper. A macro has other wrappers.")
 (hidden llvm-needs-carpabi?)
 (defn llvm-needs-carpabi? [symbol signature]
   (and (llvm-needs-wrapper? signature) (not (llvm-c-macro? symbol))))
 
 (doc llvm-append-wrapper! "appends to `buffer` the wrapper `<symbol>_carpabi` of
-the C function `symbol`, which is `registered` or a template.")
+the template `symbol`.")
 (hidden llvm-append-wrapper!)
-(defn llvm-append-wrapper! [buffer entities symbol signature registered]
+(defn llvm-append-wrapper! [buffer entities symbol signature]
   (llvm-append-named-wrapper! buffer
                               entities
                               &(fmt "%s_carpabi" symbol)
                               symbol
                               signature
-                              registered))
+                              false))
 
 (doc llvm-append-fixed-arity! "appends to `buffer` the C function that calls the
 variadic function `symbol` with the arguments of `signature`. The C compiler
@@ -4974,12 +5008,17 @@ type `name` of `backend`, under `td`.")
               (Array.push-back! &filtered @(Array.unsafe-nth declarations i)))
           _ ()))
       ;; a header-backed intrinsic must NOT get our prototype (const-qualifier
-      ;; conflicts with the header's own declaration)
+      ;; conflicts with the header's own declaration). a function gets its
+      ;; wrapper even if the module does not call it: a later cell can
       (for [i 0 (Array.length declarations)]
         (match-ref (Array.unsafe-nth declarations i)
-          (BackendDeclaration.Intrinsic symbol _ external)
-            (when (match-ref external (Maybe.Just _) true (Maybe.Nothing) false)
-              (Array.push-back! &template-symbols (String.copy symbol)))
+          (BackendDeclaration.Intrinsic symbol signature external)
+            (when-do (match-ref external
+                (Maybe.Just _) true
+                (Maybe.Nothing) false)
+              (Array.push-back! &template-symbols (String.copy symbol))
+              (when (llvm-needs-carpabi? symbol (Box.peek signature))
+                (ignore (llvm-use-wrapper! symbol (Box.peek signature)))))
           _ ()))
       ;; the adapters, wrappers, and invoke helpers appended below reference
       ;; types by their C names: carry their signatures as declaration-only
@@ -4994,18 +5033,16 @@ type `name` of `backend`, under `td`.")
                               (MonoType.copy (Array.unsafe-nth &*llvm-invoke-sigs*
                                                                i)))
                             (the (Maybe String) (Maybe.Nothing)))))
-      (for [i 0 (Array.length &*llvm-preproc-syms*)]
-        (when (llvm-needs-carpabi?
-            (Array.unsafe-nth &*llvm-preproc-syms* i)
-            (Array.unsafe-nth &*llvm-preproc-sigs* i))
-          (Array.push-back! &filtered
-                            (BackendDeclaration.Intrinsic
-                              (fmt "%s_carpsig"
-                                   (Array.unsafe-nth &*llvm-preproc-syms* i))
-                              (Box.init
-                                (MonoType.copy
-                                  (Array.unsafe-nth &*llvm-preproc-sigs* i)))
-                              (the (Maybe String) (Maybe.Nothing))))))
+      (for [i 0 (Array.length &*llvm-wrapper-names*)]
+        (Array.push-back! &filtered
+                          (BackendDeclaration.Intrinsic
+                            (fmt "%s_carpsig"
+                                 (Array.unsafe-nth &*llvm-wrapper-names* i))
+                            (Box.init
+                              (MonoType.copy
+                                (Pair.b
+                                  (Array.unsafe-nth &*llvm-wrapper-uses* i))))
+                            (the (Maybe String) (Maybe.Nothing)))))
       (for [i 0 (Array.length &*llvm-macro-syms*)]
         (let [signature (Array.unsafe-nth &*llvm-macro-sigs* i)]
           (Array.push-back! &filtered
@@ -5135,31 +5172,23 @@ void* carp_llvm_malloc(size_t n) { return CARP_MALLOC(n); }
                   (llvm-append-wrapper! &buffer
                                         &entities
                                         symbol
-                                        (Box.peek signature)
-                                        false))
+                                        (Box.peek signature)))
                 (BackendDeclaration.SourceTemplate symbol signature _ _ _)
                 (when (llvm-needs-wrapper? (Box.peek signature))
                   (llvm-append-wrapper! &buffer
                                         &entities
                                         symbol
-                                        (Box.peek signature)
-                                        false))
-                ;; only header-backed registered functions (Just) get a
-                ;; wrapper; a Nothing intrinsic is a builtin the emitter
-                ;; special-cases inline and never calls. A header-backed
-                ;; non-function intrinsic (a C constant) gets a value getter.
+                                        (Box.peek signature)))
+                ;; a header-backed non-function intrinsic (Just), a C constant,
+                ;; gets a value getter; a Nothing intrinsic is a builtin the
+                ;; emitter special-cases inline. the wrappers of registered
+                ;; functions are appended below.
                 (BackendDeclaration.Intrinsic symbol signature external)
                 (when (match-ref external
                     (Maybe.Just _) true
                     (Maybe.Nothing) false)
                   (match-ref (Box.peek signature)
-                    (MonoType.Function _ _)
-                      (when (llvm-needs-carpabi? symbol (Box.peek signature))
-                        (llvm-append-wrapper! &buffer
-                                              &entities
-                                              symbol
-                                              (Box.peek signature)
-                                              true))
+                    (MonoType.Function _ _) ()
                     _
                       (let-do [dup false]
                         (for [k 0 (Array.length &emitted-getters)]
@@ -5204,18 +5233,17 @@ void %s_carpvalue(%s* carp_out) { *carp_out = %s; }
                                                symbol
                                                (Box.peek signature)))
                 _ ()))
-            ;; a C function that an earlier cell declared is a registered one,
-            ;; unless it is a template that the cell published
-            (for [i 0 (Array.length &*llvm-preproc-syms*)]
-              (let [symbol (Array.unsafe-nth &*llvm-preproc-syms* i)
-                    signature (Array.unsafe-nth &*llvm-preproc-sigs* i)]
-                (when (llvm-needs-carpabi? symbol signature)
-                  (llvm-append-wrapper! &buffer
-                                        &entities
-                                        symbol
-                                        signature
-                                        (not (Array.contains? materialized
-                                                              symbol))))))
+            ;; a call can use a function that only an earlier cell declares, so
+            ;; the wrappers do not come from the declarations alone
+            (for [i 0 (Array.length &*llvm-wrapper-names*)]
+              (let [use (Array.unsafe-nth &*llvm-wrapper-uses* i)]
+                (llvm-append-named-wrapper! &buffer
+                                            &entities
+                                            (Array.unsafe-nth &*llvm-wrapper-names*
+                                                              i)
+                                            (Pair.a use)
+                                            (Pair.b use)
+                                            true)))
             (for [i 0 (Array.length &*llvm-macro-syms*)]
               (let [symbol (Array.unsafe-nth &*llvm-macro-syms* i)
                     signature (Array.unsafe-nth &*llvm-macro-sigs* i)]
@@ -5351,6 +5379,7 @@ before emitting, and only when the C support is linked.")
       (set! *llvm-sum-types* [])
       (set! *llvm-target-data* [td])
       (set! *llvm-cnative-symbols* [])
+      (set! *llvm-template-symbols* [])
       (set! *llvm-value-intrinsics* [])
 
       (set! *llvm-cimpl-symbols* [])
@@ -5363,11 +5392,16 @@ before emitting, and only when the C support is linked.")
                               (String.byte-slice symbol
                                                  0
                                                  (Int.- (String.length symbol) 9))))
-          (when (String.ends-with? symbol "_carpabi")
-            (Array.push-back! &*llvm-cnative-symbols*
-                              (String.byte-slice symbol
+          (when-do (String.ends-with? symbol "_carpabi")
+            (let-do [template (String.byte-slice symbol
                                                  0
-                                                 (Int.- (String.length symbol) 8))))
+                                                 (Int.- (String.length symbol) 8))]
+              (Array.push-back! &*llvm-template-symbols* @&template)
+              (Array.push-back! &*llvm-cnative-symbols* template)))
+          (let [wrapped (String.index-of-string symbol "_carpabi_")]
+            (when (Int.> wrapped 0)
+              (Array.push-back! &*llvm-cnative-symbols*
+                                (String.byte-slice symbol 0 wrapped))))
           (when (String.ends-with? symbol "_carpvalue")
             (Array.push-back! &*llvm-value-intrinsics*
                               (String.byte-slice symbol
@@ -5380,6 +5414,8 @@ before emitting, and only when the C support is linked.")
       (set! *llvm-invoke-sigs* [])
       (set! *llvm-preproc-syms* [])
       (set! *llvm-preproc-sigs* [])
+      (set! *llvm-wrapper-names* [])
+      (set! *llvm-wrapper-uses* [])
       (set! *llvm-macro-syms* [])
       (set! *llvm-macro-sigs* [])
       (set! *llvm-macro-values* [])
@@ -5406,9 +5442,13 @@ before emitting, and only when the C support is linked.")
         (for [i 0 n]
           (match-ref (Array.unsafe-nth declarations i)
             (BackendDeclaration.Template symbol _ _ _)
-              (Array.push-back! &*llvm-cnative-symbols* (String.copy symbol))
+              (do
+                (Array.push-back! &*llvm-template-symbols* (String.copy symbol))
+                (Array.push-back! &*llvm-cnative-symbols* (String.copy symbol)))
             (BackendDeclaration.SourceTemplate symbol _ _ _ _)
-              (Array.push-back! &*llvm-cnative-symbols* (String.copy symbol))
+              (do
+                (Array.push-back! &*llvm-template-symbols* (String.copy symbol))
+                (Array.push-back! &*llvm-cnative-symbols* (String.copy symbol)))
             (BackendDeclaration.Intrinsic symbol _ external)
               (when (match-ref external
                   (Maybe.Just _) true

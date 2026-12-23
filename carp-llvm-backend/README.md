@@ -70,11 +70,15 @@ lowering decisions worth knowing:
   inspection environments retain their own layout facts.
 - aggregates cross the llvm/c call boundary through generated pointer-only
   wrappers: a c-native callee (template or header-backed registered function)
-  whose signature moves an aggregate by value gets a `<symbol>_carpabi`
-  wrapper in the shim — every parameter arrives by pointer, results leave
-  through an out-pointer — so the c compiler performs all aggregate abi
-  coercions on its side. the llvm side spills arguments to entry-block slots
-  and calls the wrapper. llvm-to-llvm calls pass aggregates directly.
+  whose signature moves an aggregate by value gets a wrapper in the shim —
+  every parameter arrives by pointer, results leave through an out-pointer — so
+  the c compiler performs all aggregate abi coercions on its side. the llvm side
+  spills arguments to entry-block slots and calls the wrapper. llvm-to-llvm calls
+  pass aggregates directly.
+- the wrapper of a template is `<symbol>_carpabi`. a c function can be registered
+  under several names, also with different signatures, so its wrappers are
+  `<symbol>_carpabi_<signature>`. names with the same signature share one, and a
+  later cell of a session uses the one that an earlier cell published.
 - a name bound with `register` can be a c macro, and a macro has no symbol. most
   macros are in system headers, so only the preprocessor knows them. a call to a
   macro goes through a wrapper in the shim, `<symbol>_carpmacro_<signature>`,
