@@ -501,7 +501,7 @@ once, and no test of behaviour notices.
 **enforced by.** `kept-borrow.carp` and `early-delete.carp` in
 `carp-llvm-backend/test/memory`. the first allocates a value of the same size
 before each read, and the second reads the memory balance inside the scope. the
-sanitizer job covers the reference corpus.
+sanitizer job covers these fixtures and the reference corpus.
 
 **before changing.** `type-keeps-borrow-in?`, `stores-borrow?`, `holders-of` and
 `insert-delete-at-last-use`. a no about a type is only remembered once the
@@ -525,13 +525,28 @@ what calling the template means.
 overrides the deep template for the array field of every derived deleter.
 there is no diagnostic. it shows only as leaked memory (see 15).
 
+**elements without storage.** `()` and a reference to it have no c value
+(`CAbi.storage-free?`), so a primitive on an array of them must not read, write
+or pass on an element. the operands still run, the length still changes, and an
+element takes one byte of the buffer, as `sizeof(void)` does in gnu c, so
+allocations and memory manifests are those of any other array. no c template has
+a parameter for such an argument: `append-parameters!` and
+`elide-template-parameters` leave it out, as calls do. the rest is decided in
+each place: `render-element-store` for literals, `*element-primitives*` for the
+`cond`, `storage-free-body-for` for the templates of `template-c-for`, and the
+arms of `template-definition` for `PrimitiveTemplate`. only the array itself
+decides. the element that is added to an `(Array (Array ()))` is an array of
+`()` too, but it has storage.
+
 **enforced by.** nothing mechanical. partial guards are
 `never-silently-defers-primitive-value-lowering?` and the codegen check in
-`bench/nbody-codegen.sh`. treat the `cond` as a second registry.
+`bench/nbody-codegen.sh`. treat the `cond` as a second registry. for elements
+without storage, `unit-elements.carp` in `carp-llvm-backend/test/memory` runs
+the primitives with both backends.
 
 **before adding or changing a primitive.** the ids the `cond` matches, the
-names `template-c-for` knows in carp-primitives, and the `PrimitiveTemplate`
-descriptors.
+names `template-c-for` and `storage-free-body-for` know in carp-primitives, and
+the `PrimitiveTemplate` descriptors.
 
 ### 24. the dispatch for `length` is written twice and must stay identical [implementation]
 

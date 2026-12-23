@@ -49,8 +49,8 @@ strict c99 and runs a program that generation 2 compiled.
 - `self` runs the reference compiler's test suite through metacarp, then the
   fixed point, a leak check on generation 2, a comparison of macro expansion
   against the reference, and the linkage test for `--library`.
-- `sanitize` runs the reference's suite again with every generated program
-  built under addresssanitizer.
+- `sanitize` runs the reference's suite and the memory fixtures again with every
+  generated program built under addresssanitizer.
 - `llvm` runs the llvm backend's tests, and requires its memory fixtures to
   balance under both backends.
 
