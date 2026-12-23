@@ -47,15 +47,27 @@ lowering decisions worth knowing:
   the target clang and the actual c headers. the query emits constants to ir
   without executing target code. registered type declarations survive lowering
   so emission and inspection use the same facts. the cli prepares these facts
-  and the macro names below before emitting; embedding hosts pass both through
+  before emitting; embedding hosts pass what `ForeignLayouts.query` returns to
   `emit-module-with-layouts` or `emit-module-incremental-with-layouts`. missing
   value layouts are errors; incomplete types can still be used behind pointers
   and references.
-- a jit owns its layout and macro caches within a publication generation. the
-  key includes the query source, target, core directory, and c flags. resetting
-  code also clears these facts; native header changes require that same reset as
-  cached c support. published inspection environments retain their own layout
-  facts.
+- the same query asks clang for the c type of each registered function, because
+  a `register` form does not say that a function is variadic. a variadic call
+  can pass its arguments elsewhere than a call of a function with the registered
+  signature: arm64 macos puts them on the stack, and c promotes a float to a
+  double. so a variadic function gets a fixed-arity c function in the shim for
+  each signature it is used at, `<symbol>_carpfixed_<signature>`, and calls and
+  function values use that. other scalar functions are called directly. a name
+  that the headers do not declare, such as a macro, is not variadic. the query
+  also asks the preprocessor for the names of all macros, once for each set of
+  headers. it does not ask about each name, because it also records functions
+  that no cell has registered yet, and these can have a macro of the same name.
+- a jit owns its layout cache within a publication generation. the key includes
+  the query source, target, core directory, and c flags. for functions the
+  headers take the place of the query source, and what is known about one stays
+  while they are the same. resetting code also clears layout facts; native
+  header changes require that same reset as cached c support. published
+  inspection environments retain their own layout facts.
 - aggregates cross the llvm/c call boundary through generated pointer-only
   wrappers: a c-native callee (template or header-backed registered function)
   whose signature moves an aggregate by value gets a `<symbol>_carpabi`
@@ -63,17 +75,16 @@ lowering decisions worth knowing:
   through an out-pointer — so the c compiler performs all aggregate abi
   coercions on its side. the llvm side spills arguments to entry-block slots
   and calls the wrapper. llvm-to-llvm calls pass aggregates directly.
-- a name bound with `register` can be a c macro, and a macro has no symbol.
-  `ForeignMacros` asks the preprocessor of the target clang which names are
-  macros after the module's headers, because most of them are in system headers.
-  a call to a macro goes through a wrapper in the shim,
-  `<symbol>_carpmacro_<signature>`, that uses the pointer protocol above. the
-  macro gets an lvalue as its argument, and a macro that looks at the type of
-  its argument, like `isnan`, can be registered with several signatures. a macro
-  used as a function value is read through `<symbol>_carpmacrovalue`, which
-  returns what the c backend stores, `(void*)<symbol>`. a name that is both a
-  function and a macro is called as the macro, as in c. other registered
-  functions are called directly, without the cost of a wrapper.
+- a name bound with `register` can be a c macro, and a macro has no symbol. most
+  macros are in system headers, so only the preprocessor knows them. a call to a
+  macro goes through a wrapper in the shim, `<symbol>_carpmacro_<signature>`,
+  that uses the pointer protocol above. the macro gets an lvalue as its argument,
+  and a macro that looks at the type of its argument, like `isnan`, can be
+  registered with several signatures. a macro used as a function value is read
+  through `<symbol>_carpmacrovalue`, which returns what the c backend stores,
+  `(void*)<symbol>`. a name that is both a function and a macro is called as the
+  macro, as in c, and its value is the function, so a variadic one uses its
+  fixed-arity function.
 - ownership-planned code works: plan-inserted deletes arrive as ordinary
   calls (declared on demand from their own call signature — the c backend
   leans on header declarations there), the `ref`/`deref` builtins (ids 5/6)
@@ -125,7 +136,8 @@ concrete specializations are cached across successful cells, so a later cell
 materializes and lowers only newly reached definitions. template
 specializations live in one shim dylib compiled on the first cell and reused
 until a cell introduces a new specialization; a warm cell pays no clang at
-all. `run-cell` returns the cell's last integer-typed top-level value;
+all, unless it is the first to use a c function that core's headers do not
+define. `run-cell` returns the cell's last integer-typed top-level value;
 `run-cell-echoed` prints the result the way a driver-built binary would.
 measured on an apple arm64 host against the real core: first cell 1.07 s
 (includes the one shim clang), warm cells 62.8 ms, and the emit-c → clang → run

@@ -17,7 +17,6 @@
 (load "artifacts.carp")
 (LLVM.setup)
 (load "foreign-layout.carp")
-(load "foreign-macros.carp")
 ; the JIT finds registered intrinsics in the host process. on linux it only
 ; searches the dynamic symbol table, so the executable exports its symbols.
 (when (= (host-os) "linux") (add-cflag "-rdynamic"))
@@ -146,6 +145,13 @@ the pre-scan, innermost last.")
 (doc *llvm-foreign-layouts* "holds the C type layouts of the module being
 emitted.")
 (def *llvm-foreign-layouts* (the (Array ForeignTypeLayout) []))
+
+(doc *llvm-variadic-symbols* "holds the C functions that the headers declare
+variadic.")
+(def *llvm-variadic-symbols* (the (Array String) []))
+(doc *llvm-variadic-uses* "holds the variadic functions that the module being
+emitted uses, each with a signature it is used at.")
+(def *llvm-variadic-uses* (the (Array (Pair String MonoType)) []))
 
 (doc *llvm-argspill-pending-ids* "holds the call ids of the argument slots the
 current function needs. A slot is identified by the call id, the position (-1
@@ -682,9 +688,7 @@ inline.")
    @"StaticArray.length"
    @"Array.unsafe-nth"
    @"StaticArray.unsafe-nth"
-   @"allocate"
    @"Array.allocate"
-   @"aset-uninitialized!"
    @"Array.aset-uninitialized!"
    @"StaticArray.aset-uninitialized!"
    @"StaticArray.aset!"
@@ -693,7 +697,7 @@ inline.")
    @"add-cflag"
    @"add-lib"
    @"add-pkg"
-   @"unsafe-raw"
+   @"Array.unsafe-raw"
    @"Array.raw"])
 
 (doc llvm-intercepted-builtin? "checks whether the call of `reference`, named
@@ -1382,6 +1386,39 @@ aggregate.")
         needs)
     _ false))
 
+(doc llvm-variadic? "checks whether `symbol` is a variadic C function.")
+(hidden llvm-variadic?)
+(defn llvm-variadic? [symbol] (Array.contains? &*llvm-variadic-symbols* symbol))
+
+(doc llvm-fixed-arity-name "returns the name of the C function that calls the
+variadic function `symbol` with the arguments of `signature`.")
+(hidden llvm-fixed-arity-name)
+(defn llvm-fixed-arity-name [symbol signature]
+  (fmt "%s_carpfixed_%s" symbol &(CAbi.identifier &(CAbi.type-key signature))))
+
+(doc llvm-callee-symbol! "returns the function to use for `symbol` at
+`signature`. A `register` form does not say that a function is variadic, and a
+variadic call can pass its arguments elsewhere than a call of a function with
+that signature. So a variadic function is used through a C function that has the
+signature, which the C support then defines.")
+(hidden llvm-callee-symbol!)
+(defn llvm-callee-symbol! [symbol signature]
+  (if (not (llvm-variadic? symbol))
+    (String.copy symbol)
+    (let-do [name (llvm-fixed-arity-name symbol signature)
+             known false]
+      (for [i 0 (Array.length &*llvm-variadic-uses*)]
+        (let [entry (Array.unsafe-nth &*llvm-variadic-uses* i)]
+          (when (String.= &name
+                          &(llvm-fixed-arity-name (Pair.a entry) (Pair.b entry)))
+            (set! known true))))
+      (unless-do known
+        (LLVMArtifacts.own! &name symbol)
+        (Array.push-back! &*llvm-variadic-uses*
+                          (Pair.init (String.copy symbol)
+                                     (MonoType.copy signature))))
+      name)))
+
 ;; llvm-lower-type <-> llvm-sum-type-for <-> llvm-build-sum-type <->
 ;; llvm-variant-struct are mutually recursive (a variant field can be another
 ;; sum type).
@@ -1676,9 +1713,13 @@ Unit parameters are left out.")
                               (llvm-lower-type ctx
                                                (Box.peek (Array.unsafe-nth arguments
                                                                            i))))))
-        (LLVM.function-type (llvm-lower-type ctx (Box.peek ret))
-                            &parameter-types
-                            false))
+        ;; a reference to unit is returned like unit: as nothing
+        (LLVM.function-type
+          (if (unit-type? (Box.peek ret))
+            (LLVM.void-type ctx)
+            (llvm-lower-type ctx (Box.peek ret)))
+          &parameter-types
+          false))
     _
       (do
         (llvm-emit-error! @"declaration without a function type in llvm backend")
@@ -2526,16 +2567,21 @@ value.")
                                         g
                                         (llvm-cstr &@"glambda"))))
 
-                   (let-do [found (LLVM.get-named-function mod
-                                                           (llvm-cstr symbol))
+                   (let-do [callee (llvm-callee-symbol! symbol
+                                                        (Box.peek value-type))
+                            found (LLVM.get-named-function mod
+                                                           (llvm-cstr &callee))
                             fnv (cond
-                              (llvm-c-macro? symbol)
-                                (llvm-emit-macro-value ctx builder mod symbol)
+                              ;; the fixed-arity function already names a
+                              ;; variadic function that is a macro too
+                              (and (llvm-c-macro? symbol)
+                                   (not (llvm-variadic? symbol)))
+                              (llvm-emit-macro-value ctx builder mod symbol)
                               (LLVM.value-null? found)
-                                (LLVM.add-function mod
-                                                   (llvm-cstr symbol)
-                                                   (llvm-lower-function-type ctx
-                                                                             (Box.peek value-type)))
+                              (LLVM.add-function mod
+                                                 (llvm-cstr &callee)
+                                                 (llvm-lower-function-type ctx
+                                                                           (Box.peek value-type)))
                               found)]
                      (LLVM.build-insert-value builder
                                               (LLVM.const-null (llvm-lambda-type ctx))
@@ -2701,11 +2747,9 @@ value.")
                                                  @id
                                                  symbol
                                                  arguments)
-                 ;; allocate: uninitialized Array storage
+                 ;; Array.allocate: uninitialized Array storage
                  (and
-                   (or
-                     (PrimitiveRegistry.named? reference "allocate")
-                     (PrimitiveRegistry.named? reference "Array.allocate"))
+                   (PrimitiveRegistry.named? reference "Array.allocate")
                    (Int.= 1 (Array.length arguments)))
                  (llvm-emit-array-allocate ctx
                                            builder
@@ -2717,14 +2761,12 @@ value.")
                  ;; a plain store through the array reference, like the C backend
                  (and
                    (or
-                     (PrimitiveRegistry.named? reference "aset-uninitialized!")
+                     (PrimitiveRegistry.named? reference
+                                               "Array.aset-uninitialized!")
                      (or
                        (PrimitiveRegistry.named? reference
-                                                 "Array.aset-uninitialized!")
-                       (or
-                         (PrimitiveRegistry.named? reference
-                                                   "StaticArray.aset-uninitialized!")
-                         (PrimitiveRegistry.named? reference "StaticArray.aset!"))))
+                                                 "StaticArray.aset-uninitialized!")
+                       (PrimitiveRegistry.named? reference "StaticArray.aset!")))
                    (Int.= 3 (Array.length arguments)))
                  (llvm-emit-array-aset ctx builder mod func arguments)
                  ;; get-tag: the stored tag, or constant zero for a
@@ -2831,9 +2873,9 @@ value.")
                                                       (llvm-cstr &@"len"))
                                      (LLVM.int32-type ctx)
                                      (llvm-cstr &@"leni")))
-                 ;; unsafe-raw: a borrowed array's backing pointer
+                 ;; Array.unsafe-raw: a borrowed array's backing pointer
                  (and
-                   (PrimitiveRegistry.named? reference "unsafe-raw")
+                   (PrimitiveRegistry.named? reference "Array.unsafe-raw")
                    (Int.= 1 (Array.length arguments)))
                  (let [aref (llvm-emit-expr ctx
                                             builder
@@ -2907,6 +2949,12 @@ value.")
                                    data
                                    &[index]
                                    (llvm-cstr &@"elem")))
+                 ;; no arm above compiled it, and no module defines its symbol
+                 (PrimitiveRegistry.bodiless? reference)
+                 (do
+                   (llvm-emit-error!
+                     (PrimitiveRegistry.bodiless-message reference))
+                   (llvm-dummy-value ctx))
                  (llvm-emit-global-call ctx
                                         builder
                                         mod
@@ -3212,8 +3260,9 @@ called through its pointer wrapper. Other functions are called directly.")
     (llvm-emit-plain-call ctx builder mod func callee-signature symbol arguments)))
 
 (doc llvm-emit-plain-call "calls the function `symbol` directly with
-`arguments`, and declares it with `callee-signature` if it is not declared. Unit
-arguments pass nothing.")
+`arguments`, and declares it with `callee-signature` if it is not declared. A
+variadic function is called through its fixed-arity function. Unit arguments pass
+nothing.")
 (defn llvm-emit-plain-call [ctx
                             builder
                             mod
@@ -3235,12 +3284,13 @@ arguments pass nothing.")
               (Box.peek (Array.unsafe-nth arguments i))))
           (Array.push-back! &argument-values value))))
     (let [fnty (llvm-lower-function-type ctx (Box.peek callee-signature))
-          found (LLVM.get-named-function mod (llvm-cstr symbol))
+          name (llvm-callee-symbol! symbol (Box.peek callee-signature))
+          found (LLVM.get-named-function mod (llvm-cstr &name))
           ;; a plan-inserted call (e.g. a deleter) can name a symbol no
           ;; declaration covers — the C backend leans on header declarations
           ;; there, so declare it here from the call's own signature
           callee (if (LLVM.value-null? found)
-            (LLVM.add-function mod (llvm-cstr symbol) fnty)
+            (LLVM.add-function mod (llvm-cstr &name) fnty)
             found)]
       ;; a void call must stay unnamed — LLVM refuses names on void values
       (if (llvm-returns-unit? (Box.peek callee-signature))
@@ -3743,10 +3793,12 @@ binders get pointers to the matched parts.")
     (BackendDeclaration.Intrinsic symbol signature external)
     (match-ref (Box.peek signature)
       (MonoType.Function _ _)
-      (ignore
-        (LLVM.add-function mod
-                           (llvm-cstr symbol)
-                           (llvm-lower-function-type ctx (Box.peek signature))))
+      ;; only the C support calls a variadic function
+      (unless (llvm-variadic? symbol)
+        (ignore
+          (LLVM.add-function mod
+                             (llvm-cstr symbol)
+                             (llvm-lower-function-type ctx (Box.peek signature)))))
       ;; a non-function intrinsic is a registered C constant: a header-backed
       ;; one reads through a shim getter, a builtin one is inlined at use
       _
@@ -4548,6 +4600,54 @@ the C function `symbol`.")
                               symbol
                               signature))
 
+(doc llvm-append-fixed-arity! "appends to `buffer` the C function that calls the
+variadic function `symbol` with the arguments of `signature`. The C compiler
+passes them as the function's prototype asks for.")
+(hidden llvm-append-fixed-arity!)
+(defn llvm-append-fixed-arity! [buffer entities symbol signature]
+  (match-ref signature
+    (MonoType.Function fargs fret)
+      (let-do [name (llvm-fixed-arity-name symbol signature)
+               ok true
+               params (the (Array String) [])
+               args (the (Array String) [])]
+        (for [i 0 (Array.length fargs)]
+          ;; unit parameters are elided on both sides of the boundary
+          (unless (unit-type? (Box.peek (Array.unsafe-nth fargs i)))
+            (match (CAbi.render-type (Box.peek (Array.unsafe-nth fargs i)))
+              (Result.Success rendered)
+                (do
+                  (Array.push-back! &params (fmt "%s a%d" &rendered i))
+                  (Array.push-back! &args (fmt "a%d" i)))
+              (Result.Error _) (set! ok false))))
+        (match (CAbi.render-type (Box.peek fret))
+          (Result.Success rendered-ret)
+            (when ok
+              (CArtifacts.append! buffer
+                                  entities
+                                  &name
+                                  &[(String.copy symbol)]
+                                  &(String.concat
+                                    &[@"\n"
+                                      rendered-ret
+                                      @" "
+                                      @&name
+                                      @"("
+                                      (String.join ", " &params)
+                                      @") { "
+                                      (if (unit-type? (Box.peek fret))
+                                        @""
+                                        @"return ")
+                                      ;; the parentheses keep a macro with
+                                      ;; the same name from being expanded
+                                      @"("
+                                      (String.copy symbol)
+                                      @")("
+                                      (String.join ", " &args)
+                                      @"); }\n"])))
+          (Result.Error _) ()))
+    _ ()))
+
 (doc llvm-append-asm-thunk! "appends to `buffer` the thunk of asm macro `ai`.
 The thunk binds the macro's operand names to its parameters, outputs by pointer
 and inputs by value, and runs the macro.")
@@ -4846,6 +4946,15 @@ type `name` of `backend`, under `td`.")
                                                         signature))
                               (Box.init (MonoType.copy signature))
                               (the (Maybe String) (Maybe.Nothing))))))
+      (for [i 0 (Array.length &*llvm-variadic-uses*)]
+        (let [entry (Array.unsafe-nth &*llvm-variadic-uses* i)]
+          (Array.push-back! &filtered
+                            (BackendDeclaration.Intrinsic
+                              (fmt "%s_carpsig"
+                                   &(llvm-fixed-arity-name (Pair.a entry)
+                                                           (Pair.b entry)))
+                              (Box.init (MonoType.copy (Pair.b entry)))
+                              (the (Maybe String) (Maybe.Nothing))))))
       ; Native templates published by an earlier cell are absent from the
       ; specialization delta. New ABI adapters still need their declarations.
       (for [i 0 (Array.length &*llvm-preproc-syms*)]
@@ -5048,6 +5157,12 @@ void %s_carpvalue(%s* carp_out) { *carp_out = %s; }
                                     &(fmt "
 void* %s_carpmacrovalue(void) { return (void*)%s; }
 " symbol symbol))))
+            (for [i 0 (Array.length &*llvm-variadic-uses*)]
+              (let [entry (Array.unsafe-nth &*llvm-variadic-uses* i)]
+                (llvm-append-fixed-arity! &buffer
+                                          &entities
+                                          (Pair.a entry)
+                                          (Pair.b entry))))
             ;; aggregate-moving closures: the C-ABI callback adapter under the
             ;; plain symbol, forwarding by pointer to the LLVM-side impl
             (let [closures (BackendModule.closure-functions backend)]
@@ -5137,16 +5252,18 @@ before emitting, and only when the C support is linked.")
                           mod
                           td
                           backend
-                          foreign-layouts
-                          macros
+                          foreign
                           predefined
                           persistent
                           roots-name
                           init-name]
     (do
       (LLVMArtifacts.begin!)
-      (set! *llvm-foreign-layouts* (Array.copy foreign-layouts))
-      (set! *llvm-c-macros* (Set.copy macros))
+      (set! *llvm-foreign-layouts*
+            (Array.copy (ForeignLayoutCache.layouts foreign)))
+      (set! *llvm-variadic-symbols* (ForeignLayouts.variadic-functions foreign))
+      (set! *llvm-variadic-uses* [])
+      (set! *llvm-c-macros* (Set.copy (ForeignLayoutCache.macros foreign)))
       (set! *llvm-backend-errors* [])
       (set! *llvm-predefined-symbols* (Array.copy predefined))
       (llvm-debug-begin! ctx mod (BackendModule.line-map backend))
@@ -5365,23 +5482,21 @@ functions.")
                       mod
                       td
                       backend
-                      &(the (Array ForeignTypeLayout) [])
-                      &(the (Set String) (Set.create))
+                      &(ForeignLayouts.empty-cache)
                       predefined
                       true
                       roots-name
                       init-name))
 
   (doc emit-module-incremental-with-layouts "emits a cell as
-`emit-module-incremental` does, with the C type layouts `layouts` and the names
-of C macros `macros`.")
+`emit-module-incremental` does, with the facts about C types and functions that
+`ForeignLayouts.query` found in `foreign`.")
   (defn emit-module-incremental-with-layouts [ctx
                                               builder
                                               mod
                                               td
                                               backend
-                                              layouts
-                                              macros
+                                              foreign
                                               predefined
                                               roots-name
                                               init-name]
@@ -5390,8 +5505,7 @@ of C macros `macros`.")
                       mod
                       td
                       backend
-                      layouts
-                      macros
+                      foreign
                       predefined
                       true
                       roots-name
@@ -5405,23 +5519,22 @@ function `roots-symbol`. It returns the emission errors, if there are any.")
                       mod
                       td
                       backend
-                      &(the (Array ForeignTypeLayout) [])
-                      &(the (Set String) (Set.create))
+                      &(ForeignLayouts.empty-cache)
                       &(the (Array String) [])
                       false
                       &(roots-symbol)
                       &(init-symbol)))
 
   (doc emit-module-with-layouts "emits a module as `emit-module` does, with the
-C type layouts `layouts` and the names of C macros `macros`.")
-  (defn emit-module-with-layouts [ctx builder mod td backend layouts macros]
+facts about C types and functions that `ForeignLayouts.query` found in
+`foreign`.")
+  (defn emit-module-with-layouts [ctx builder mod td backend foreign]
     (emit-module-with ctx
                       builder
                       mod
                       td
                       backend
-                      layouts
-                      macros
+                      foreign
                       &(the (Array String) [])
                       false
                       &(roots-symbol)
