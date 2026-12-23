@@ -11,8 +11,9 @@ if `Ownership.holders-of` can follow them, `set!` sites (evaluate the new
 value, delete the old, assign), by-value match branch exits, function exits for
 parameters — wildcard pattern slots with a deleter are bound to fresh locals so
 their payloads can be freed, capturing lambdas are lifted into closure
-functions with heap-allocated environments, and top-level results are echoed
-through their `str` implementations when the driver asks.
+functions with heap-allocated environments (a captured `()` or reference to it
+has no storage and is left out), and top-level results are echoed through their
+`str` implementations when the driver asks.
 
 `CBackend` renders the result: struct/sum-type layouts with unit members
 elided, pattern-binding extraction, the parameterized primitive templates

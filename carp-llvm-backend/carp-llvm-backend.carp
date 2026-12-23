@@ -511,7 +511,7 @@ location if the function being emitted has no debug info.")
     (ignore (Array.pop-back! &*llvm-backend-env-values*))))
 
 (doc llvm-dummy-value "returns an `i32` zero, used in place of a value after an
-error.")
+error, and as the value of an expression without storage (see `unit-type?`).")
 (hidden llvm-dummy-value)
 (defn llvm-dummy-value [ctx] (LLVM.const-int (LLVM.int32-type ctx) 0l 0))
 
@@ -596,7 +596,7 @@ values get no slot.")
       (Array.push-back! &*llvm-pending-types* type))))
 
 (doc llvm-matchspill-add! "requests a slot of `type` for the subject of match
-`id`.")
+`id`, or for the operand of the `ref` call `id`. Unit values get no slot.")
 (hidden llvm-matchspill-add!)
 (defn llvm-matchspill-add! [id type]
   (let-do [key (CAbi.type-key &type)
@@ -606,7 +606,7 @@ values get no slot.")
           (Int.= @(Array.unsafe-nth &*llvm-matchspill-pending-ids* i) id)
           (String.= (Array.unsafe-nth &*llvm-matchspill-pending-keys* i) &key))
         (set! known true)))
-    (unless-do known
+    (unless-do (or known (unit-type? &type))
       (Array.push-back! &*llvm-matchspill-pending-ids* id)
       (Array.push-back! &*llvm-matchspill-pending-keys* key)
       (Array.push-back! &*llvm-matchspill-pending-types* type))))
@@ -1349,14 +1349,18 @@ signature, which the C support then defines.")
 ;; llvm-lower-type <-> llvm-sum-type-for <-> llvm-build-sum-type <->
 ;; llvm-variant-struct are mutually recursive (a variant field can be another
 ;; sum type).
-(doc llvm-lower-type "returns the LLVM type of `type`.")
+(doc llvm-lower-type "returns the LLVM type of `type`. A reference to `()` is
+`void`, like `()` itself.")
 (defn llvm-lower-type [ctx type]
   (match-ref type
     (MonoType.Integer) (LLVM.int32-type ctx)
     (MonoType.Boolean) (LLVM.int8-type ctx)
     (MonoType.Unit) (LLVM.void-type ctx)
     (MonoType.String) (LLVM.pointer-type (LLVM.int8-type ctx) 0)
-    (MonoType.Reference _ _) (LLVM.pointer-type (LLVM.int8-type ctx) 0)
+    (MonoType.Reference _ _)
+      (if (unit-type? type)
+        (LLVM.void-type ctx)
+        (LLVM.pointer-type (LLVM.int8-type ctx) 0))
     (MonoType.Function _ _) (llvm-lambda-type ctx)
     (MonoType.Named name arguments)
       (cond
@@ -1758,6 +1762,25 @@ declared.")
                                       (llvm-cstr &@"and")))))
             test)))))
 
+(doc llvm-bind! "stores `value` in the slot of `binder`, or pushes it onto the
+SSA environment if there is none. It returns how many bindings were pushed.")
+(hidden llvm-bind!)
+(defn llvm-bind! [builder binder value]
+  (let [id @(CoreRef.id binder)
+        si (llvm-slot-index id)]
+    (if (Int.>= si 0)
+      (do (ignore (LLVM.build-store builder value (llvm-slot-ptr si))) 0)
+      (do (llvm-env-push! id value) 1))))
+
+(doc llvm-unit-member-value "returns the value of a binder of a member of
+`type`, which has no storage. Nothing reads it. It is a dummy, except that a
+binder by reference to a reference to `()` is a pointer, here a null pointer.")
+(hidden llvm-unit-member-value)
+(defn llvm-unit-member-value [ctx type by-ref]
+  (if (and by-ref (match-ref type (MonoType.Reference _ _) true _ false))
+    (LLVM.const-null (LLVM.pointer-type (LLVM.int8-type ctx) 0))
+    (llvm-dummy-value ctx)))
+
 (doc llvm-bind-pattern! "binds the binders of `pattern` to the parts of the
 value at `ptr`, of type `instance`. A binder with a slot is stored in it, others
 are pushed onto the SSA environment. If `by-ref` is true, binders get pointers
@@ -1767,17 +1790,14 @@ to the parts instead of their values. It returns how many bindings were pushed."
   (match-ref pattern
     (CorePattern.Ignore) 0
     (CorePattern.Bind reference)
-      (let [id @(CoreRef.id reference)
-            si (llvm-slot-index id)
-            value (if by-ref
-              ptr
-              (LLVM.build-load builder
-                               (llvm-lower-type ctx instance)
-                               ptr
-                               (llvm-cstr &@"bindload")))]
-        (if (Int.>= si 0)
-          (do (ignore (LLVM.build-store builder value (llvm-slot-ptr si))) 0)
-          (do (llvm-env-push! id value) 1)))
+      (llvm-bind! builder
+                  reference
+                  (if by-ref
+                    ptr
+                    (LLVM.build-load builder
+                                     (llvm-lower-type ctx instance)
+                                     ptr
+                                     (llvm-cstr &@"bindload"))))
     (CorePattern.Constructor reference subpatterns)
       (let [index (llvm-ctor-index-for reference instance)]
         (if (Int.< index 0)
@@ -1792,14 +1812,19 @@ to the parts instead of their values. It returns how many bindings were pushed."
                                                  (llvm-cstr &@"bunionp"))
                    pushed 0]
             (for [i 0 (Array.length subpatterns)]
-              ;; a unit member has no storage: a binder gets a dummy value
+              ;; a unit member has no storage to bind to
               (if (unit-type? &(llvm-ctor-field-monotype index instance i))
                 (match-ref (Box.peek (Array.unsafe-nth subpatterns i))
                   (CorePattern.Bind reference)
-                    (do
-                      (llvm-env-push! @(CoreRef.id reference)
-                                      (llvm-dummy-value ctx))
-                      (set! pushed (Int.inc pushed)))
+                    (set! pushed
+                          (Int.+ pushed
+                                 (llvm-bind! builder
+                                             reference
+                                             (llvm-unit-member-value ctx
+                                                                     &(llvm-ctor-field-monotype index
+                                                                                                instance
+                                                                                                i)
+                                                                     by-ref))))
                   _ ())
                 (set! pushed
                       (Int.+ pushed
@@ -1879,11 +1904,10 @@ returns the slot.")
         (ignore (LLVM.build-store builder value ptr))
         ptr))))
 
-(doc llvm-emit-ref-builtin "returns the address of the operand of a `ref` call.
-For a global or a local with a slot it is that storage. Any other operand is
-stored in a slot of call `id` first.")
-(hidden llvm-emit-ref-builtin)
-(defn llvm-emit-ref-builtin [ctx builder mod func id arguments]
+(doc llvm-emit-address "returns the address of the operand of the `ref` call
+`id`, which has storage.")
+(hidden llvm-emit-address)
+(defn llvm-emit-address [ctx builder mod func id arguments]
   (let [operand (Box.peek (Array.unsafe-nth arguments 0))]
     (match-ref operand
       (SpecializedExpr.Reference _ type reference)
@@ -1916,6 +1940,26 @@ stored in a slot of call `id` first.")
                                (llvm-lower-type ctx (Box.peek value-type)))
           (llvm-spill-ref ctx builder mod func id operand))
       _ (llvm-spill-ref ctx builder mod func id operand))))
+
+(doc llvm-emit-ref-builtin "returns the address of the operand of a `ref` call.
+For a global or a local with a slot it is that storage. Any other operand is
+stored in a slot of call `id` first. A reference to `()` has no storage and so no
+address: it runs for its effects, and the result is a null pointer. Reading
+through that yields a reference to `()` again, which loads nothing.")
+(hidden llvm-emit-ref-builtin)
+(defn llvm-emit-ref-builtin [ctx builder mod func id arguments]
+  (if (unit-type?
+      &(Specialize.expression-type (Box.peek (Array.unsafe-nth arguments 0))))
+    (do
+      (ignore
+        (the LLVMValue
+             (llvm-emit-expr ctx
+                             builder
+                             mod
+                             func
+                             (Box.peek (Array.unsafe-nth arguments 0)))))
+      (LLVM.const-null (LLVM.pointer-type (LLVM.int8-type ctx) 0)))
+    (llvm-emit-address ctx builder mod func id arguments)))
 
 (doc llvm-string-literal "returns a pointer to a private global that holds a
 pointer to the string `text`, like a `String*` in C.")
@@ -2422,9 +2466,9 @@ value.")
                (llvm-emit-static-array-lit ctx builder mod func type elements)
              (SpecializedExpr.UnitLit _ _) (llvm-dummy-value ctx)
              (SpecializedExpr.Reference _ type reference)
-               (if @(CoreRef.global reference)
-                 (if (unit-type? (Box.peek type))
-                   (llvm-dummy-value ctx)
+               (cond
+                 (unit-type? (Box.peek type)) (llvm-dummy-value ctx)
+                 @(CoreRef.global reference)
                    (let [symbol (CAbi.identifier
                            &(CAbi.mangle (CoreRef.name reference)
                                          (Box.peek type)))
@@ -2441,7 +2485,7 @@ value.")
                        (LLVM.build-load builder
                                         (llvm-lower-type ctx (Box.peek type))
                                         g
-                                        (llvm-cstr &@"gload")))))
+                                        (llvm-cstr &@"gload"))))
                  (let [si (llvm-slot-index @(CoreRef.id reference))]
                    (if (Int.>= si 0)
                      (LLVM.build-load builder
@@ -2461,6 +2505,9 @@ value.")
                  ;; the NULL builtin is a null pointer constant, not a global
                  (PrimitiveRegistry.named? reference "NULL")
                  (LLVM.const-null (LLVM.pointer-type (LLVM.int8-type ctx) 0))
+                 ;; a unit global has no storage to read
+                 (unit-type? (Box.peek value-type))
+                 (llvm-dummy-value ctx)
                  ;; a function value: a def global already holds a Lambda; a plain
                  ;; function symbol is wrapped in one with no environment
                  (match-ref (Box.peek value-type)
@@ -2560,7 +2607,24 @@ value.")
                                          arguments)
                (cond
                  ;; `ref` and `deref` are address-of and dereference,
-                 ;; not calls to runtime functions
+                 ;; not calls to runtime functions. Between `()` and a
+                 ;; reference to it neither side has storage, so there is
+                 ;; nothing to take the address of or load: the operand runs
+                 ;; alone
+                 (and
+                   (or
+                     (PrimitiveRegistry.named? reference "ref")
+                     (PrimitiveRegistry.named? reference "deref"))
+                   (and (Int.= 1 (Array.length arguments))
+                        (unit-type? (Box.peek result-type))))
+                 (do
+                   (ignore
+                     (llvm-emit-expr ctx
+                                     builder
+                                     mod
+                                     func
+                                     (Box.peek (Array.unsafe-nth arguments 0))))
+                   (llvm-dummy-value ctx))
                  (and
                    (PrimitiveRegistry.named? reference "ref")
                    (Int.= 1 (Array.length arguments)))
@@ -2568,25 +2632,15 @@ value.")
                  (and
                    (PrimitiveRegistry.named? reference "deref")
                    (Int.= 1 (Array.length arguments)))
-                 ;; a unit value has no storage to load
-                 (if (unit-type? (Box.peek result-type))
-                   (do
-                     (ignore
-                       (llvm-emit-expr ctx
-                                       builder
-                                       mod
-                                       func
-                                       (Box.peek (Array.unsafe-nth arguments 0))))
-                     (llvm-dummy-value ctx))
-                   (LLVM.build-load builder
-                                    (llvm-lower-type ctx (Box.peek result-type))
-                                    (llvm-emit-expr ctx
-                                                    builder
-                                                    mod
-                                                    func
-                                                    (Box.peek (Array.unsafe-nth arguments
-                                                                                0)))
-                                    (llvm-cstr &@"deref")))
+                 (LLVM.build-load builder
+                                  (llvm-lower-type ctx (Box.peek result-type))
+                                  (llvm-emit-expr ctx
+                                                  builder
+                                                  mod
+                                                  func
+                                                  (Box.peek (Array.unsafe-nth arguments
+                                                                              0)))
+                                  (llvm-cstr &@"deref"))
                  ;; the array-free sentinel is not a function: free the backing data,
                  ;; guarded on null like the C backend (LOG_MEMORY counts every
                  ;; CARP_FREE, so a free(NULL) would skew the balance)
@@ -2883,7 +2937,10 @@ value.")
                                                  func
                                                  (Box.peek value))
                         si (llvm-slot-index @(CoreRef.id target))]
+                 ;; a unit variable has no storage to write
                  (cond
+                   (unit-type? &(Specialize.expression-type (Box.peek value)))
+                     ()
                    (Int.>= si 0)
                      (ignore
                        (LLVM.build-store builder assigned (llvm-slot-ptr si)))
@@ -2900,12 +2957,10 @@ value.")
                            (fmt "unknown global %s in llvm backend"
                                 (CoreRef.name target)))
                          (ignore (LLVM.build-store builder assigned g))))
-                   (unless (unit-type?
-                       &(Specialize.expression-type (Box.peek value)))
-                     (llvm-emit-error!
-                       (fmt
-                         "set! target %s missing slot in llvm backend"
-                         (CoreRef.name target)))))
+                   (llvm-emit-error!
+                     (fmt
+                       "set! target %s missing slot in llvm backend"
+                       (CoreRef.name target))))
                  (llvm-dummy-value ctx))
              (SpecializedExpr.While _ _ condition body)
                (llvm-emit-while ctx builder mod func condition body)
