@@ -429,8 +429,10 @@ such as those of `copy-callsite`, all have the id -1. so an id-keyed memo
 returns one instance's type for another's call, and the instance calls the
 wrong implementation without an error. the trace positions can be keyed by id
 because they hold no types: `expression-type-for` applies the instance's
-substitution at each lookup. `copies-every-instance-of-a-generic-sum?` in
-`test/metacarp.carp` catches such a memo; the specialize suites do not.
+substitution at each lookup. `interface-calls-of-instances` in
+`carp-specialize/test/carp-specialize.carp` and
+`copies-every-instance-of-a-generic-sum?` in `test/metacarp.carp` catch such a
+memo.
 
 the worklist also records each new instance's dependencies, in instance order,
 and materialization reads them back by position instead of calling
