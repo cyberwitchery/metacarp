@@ -99,9 +99,8 @@ lowering decisions worth knowing:
 - `()` and a reference to it have no storage (`CAbi.storage-free?`), as in the c
   backend. parameters, arguments, results, members and closure environments leave
   them out, and `ref` and `deref` between the two run their operand and yield
-  nothing. a reference to a reference to `()` is a pointer, which the c backend
-  cannot express. here `ref` makes it a null pointer, because reading through it
-  loads nothing.
+  nothing. a reference to a reference to `()` is a pointer in both. `ref` makes
+  it a null pointer, because reading through it loads nothing.
 - `set!`-targeted binders get entry-block alloca slots (found by a pre-scan),
   so mem2reg can promote them; every other binder stays ssa. global reads and
   writes go through the mangled global (`CAbi.mangle` + `CAbi.identifier`,
