@@ -546,11 +546,18 @@ arms of `template-definition` for `PrimitiveTemplate`. only the array itself
 decides. the element that is added to an `(Array (Array ()))` is an array of
 `()` too, but it has storage.
 
+a reference to an element without storage is not always without storage itself.
+`&()` is, but `&&()`, which `unsafe-nth` returns for an array of `&()`, is a
+pointer that callers pass on. each place that makes one has to give it a value:
+`unsafe-nth` the address of the element's byte, and `ref` and a `match-ref`
+binder null, in both backends.
+
 **enforced by.** nothing mechanical. partial guards are
 `never-silently-defers-primitive-value-lowering?` and the codegen check in
 `bench/nbody-codegen.sh`. treat the `cond` as a second registry. for elements
 without storage, `unit-elements.carp` in `carp-llvm-backend/test/memory` runs
-the primitives with both backends.
+the primitives with both backends, and `nested-unit-reference.carp` next to it
+passes on references to `&()`.
 
 **before adding or changing a primitive.** the ids the `cond` matches, the
 names `template-c-for` and `storage-free-body-for` know in carp-primitives, and
