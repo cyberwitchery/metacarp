@@ -138,7 +138,8 @@ list follows `$NAME`.")
 (doc elide-template-parameters "removes the parameters without storage from the
 C declaration `text` of a template: those that a type variable makes `()` or a
 reference to it in `concrete-signature`. A call passes no argument for them, and
-C has no parameters of type `void`. The body can not refer to them.")
+C has no parameters of type `void`. `unit-value-body` changes a body that refers
+to them.")
 (defn elide-template-parameters [text source-signature concrete-signature]
   (let [stored (stored-arguments source-signature concrete-signature)]
     (if (Array.all? &(fn [has-storage] @has-storage) &stored)
@@ -159,6 +160,166 @@ C has no parameters of type `void`. The body can not refer to them.")
                   &[(String.byte-slice text 0 @(Pair.a span))
                     (if (Array.empty? &kept) @"void" (String.join ", " &kept))
                     (String.byte-slice text @(Pair.b span) (String.length text))]))))))))
+
+(doc template-parameter-name "returns the name that the C parameter `text`
+declares, or the empty string. The name of a function pointer is in parentheses
+of its own.")
+(defn template-parameter-name [text]
+  (let-do [open (String.index-of text \()
+           close (if (Int.< open 0) -1 (String.index-of-from text \) open))
+           declarator (if (Int.< close 0)
+             (String.copy text)
+             (String.byte-slice text (Int.inc open) close))
+           bracket (String.index-of &declarator \[)
+           end (if (Int.< bracket 0) (String.length &declarator) bracket)]
+    (while (and (Int.> end 0)
+                (not
+                  (identifier-char? (String.char-at &declarator (Int.dec end)))))
+      (set! end (Int.dec end)))
+    (let-do [start end]
+      (while (and (Int.> start 0)
+                  (identifier-char? (String.char-at &declarator (Int.dec start))))
+        (set! start (Int.dec start)))
+      (String.byte-slice &declarator start end))))
+
+(doc names-variable? "checks whether the C code `text` contains the identifier
+`name` other than as a member or as a type variable of the template.")
+(defn names-variable? [text name]
+  (let-do [length (String.length text)
+           start 0
+           found false]
+    (for [i 0 (Int.inc length)]
+      (when-do (or (Int.= i length)
+                   (not (identifier-char? (String.char-at text i))))
+        (when (and (Int.< start i)
+                   (String.= &(String.byte-slice text start i) name))
+          (let [before (String.byte-slice text 0 start)]
+            (unless (or (String.ends-with? &before "$")
+                        (or (String.ends-with? &before ".")
+                            (String.ends-with? &before "->")))
+              (set! found true))))
+        (set! start (Int.inc i))))
+    found))
+
+(doc replace-unit-variables "replaces the type variables of `bindings` that
+stand for a type without storage with the C type `stand-in` in `text`. One that
+continues an identifier is part of a type's name and stays, and so does
+`sizeof($a)`, which is one byte, as for every other `()`.")
+(defn replace-unit-variables [text bindings stand-in]
+  (let-do [result (String.copy text)]
+    (for [i 0 (Array.length bindings)]
+      (let [binding (Array.unsafe-nth bindings i)]
+        (when (unit-type? (Box.peek (TemplateTypeBinding.type binding)))
+          (let-do [token (String.append "$" (TemplateTypeBinding.name binding))
+                   buffer (StringBuf.create)
+                   cursor 0
+                   at (find-template-token &result &token 0)]
+            (while-do (Int.>= at 0)
+              (let-do [before (String.byte-slice &result cursor at)
+                       kept (or
+                         (and (Int.> at 0)
+                              (identifier-char? (String.char-at &result
+                                                                (Int.dec at))))
+                         (String.ends-with? &before "sizeof("))]
+                (StringBuf.append-str &buffer &before)
+                (StringBuf.append-str &buffer (if kept &token stand-in)))
+              (set! cursor (Int.+ at (String.length &token)))
+              (set! at (find-template-token &result &token cursor)))
+            (StringBuf.append-str &buffer
+                                  &(String.byte-slice &result
+                                                      cursor
+                                                      (String.length &result)))
+            (set! result (StringBuf.into-string buffer))))))
+    result))
+
+(doc unit-pointer-cast "returns a cast to `void*` if the C code `text` spells a
+type with a stand-in for one without storage, which can only be a pointer to it,
+and nothing otherwise.")
+(defn unit-pointer-cast [text bindings]
+  (if (String.= &(replace-unit-variables text bindings "") text) @"" @"(void*)"))
+
+(doc names-parameter-without-storage?
+  "checks whether the C code `body` names one
+of the C parameters `parameters` that has no storage according to `stored`.")
+(defn names-parameter-without-storage? [body parameters stored]
+  (let-do [found false]
+    (for [i 0 (Array.length parameters)]
+      (when (and (not @(Array.unsafe-nth stored i))
+                 (names-variable? body
+                                  &(template-parameter-name (Array.unsafe-nth parameters
+                                                                              i))))
+        (set! found true)))
+    found))
+
+(doc unit-value-arguments
+  "returns the arguments with which a template passes its
+C parameters `parameters` on to the function `unit-value-body` makes of its body.
+`carp_unit` stands for those that have no storage according to `stored`.")
+(defn unit-value-arguments [parameters stored bindings]
+  (let-do [arguments (the (Array String) [])]
+    (for [i 0 (Array.length parameters)]
+      (let [parameter (Array.unsafe-nth parameters i)]
+        (Array.push-back! &arguments
+                          (cond
+                            @(Array.unsafe-nth stored i)
+                              (String.append &(unit-pointer-cast parameter
+                                                                 bindings)
+                                             &(template-parameter-name parameter))
+                            (String.contains? parameter \*) @"&carp_unit"
+                            @"carp_unit"))))
+    (String.join ", " &arguments)))
+
+(doc returns-type-without-storage? "checks whether the C function of a template
+returns `void`: its result is `()`, or a type variable that stands for `()` or a
+reference to it. A result declared as a reference is a pointer in C.")
+(defn returns-type-without-storage? [source-signature concrete-signature]
+  (match-ref concrete-signature
+    (MonoType.Function _ concrete-result)
+      (match-ref source-signature
+        (CoreType.Function _ source-result)
+          (match-ref (Box.peek source-result)
+            (CoreType.Reference _ _) false
+            _ (unit-type? (Box.peek concrete-result)))
+        _ false)
+    _ false))
+
+(doc unit-value-body "returns the C body `body` of a template with the C
+declaration `text`, made to work without the parameters that
+`elide-template-parameters` removes. If `body` names none of them, it is
+returned as it is. Otherwise it needs values of type `()`, and C has none of
+type `void`. It then becomes a function of its own, in which `()` is an empty
+struct, and the template calls this function. Reading, writing or passing on an
+empty struct does nothing. It takes no argument or result register either, so
+the body can call a function pointer that has no parameter for a `()`.")
+(defn unit-value-body [text body source-signature concrete-signature bindings]
+  (let [stored (stored-arguments source-signature concrete-signature)
+        parameters (if (Array.all? &(fn [has-storage] @has-storage) &stored)
+          []
+          (match (template-parameters text)
+            (Maybe.Just found) @(Pair.b &found)
+            (Maybe.Nothing) []))]
+    (if (or
+        (/= (Array.length &parameters) (Array.length &stored))
+        (not (names-parameter-without-storage? body &parameters &stored)))
+      (String.copy body)
+      (let [definition (replace-template-token body
+                                               "$DECL"
+                                               &(String.append "static " text))
+            inner (replace-template-token &definition "$NAME" "$NAME_carpbody")
+            result (String.byte-slice text
+                                      0
+                                      (find-template-token text "$NAME" 0))]
+        (String.concat
+          &[@"typedef struct { } $NAME_carpunit;\n"
+            (replace-unit-variables &inner bindings "$NAME_carpunit")
+            @"\n$DECL { static $NAME_carpunit carp_unit; "
+            (if (returns-type-without-storage? source-signature
+                                               concrete-signature)
+              @""
+              (String.append "return " &(unit-pointer-cast &result bindings)))
+            @"$NAME_carpbody("
+            (unit-value-arguments &parameters &stored bindings)
+            @"); }"])))))
 
 (defn source-template-declaration [declaration]
   (match-ref declaration
@@ -191,13 +352,19 @@ C has no parameters of type `void`. The body can not refer to them.")
     (BackendDeclaration.SourceTemplate symbol
                                        concrete-signature
                                        source-signature
-                                       _
+                                       source-declaration
                                        source-body)
       (match (collect-template-bindings (Box.peek source-signature)
                                         (Box.peek concrete-signature)
                                         &[])
         (Result.Success bindings)
-          (match (instantiate-template-text source-body &bindings)
+          (match (instantiate-template-text
+              &(unit-value-body source-declaration
+                                source-body
+                                (Box.peek source-signature)
+                                (Box.peek concrete-signature)
+                                &bindings)
+              &bindings)
             (Result.Success typed-body)
               (match (source-template-declaration declaration)
                 (Result.Success rendered-declaration)

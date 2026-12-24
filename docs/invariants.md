@@ -561,12 +561,22 @@ pointer that callers pass on. each place that makes one has to give it a value:
 `unsafe-nth` the address of the element's byte, and `ref` and a `match-ref`
 binder null, in both backends.
 
+the body of a template can name a parameter that is left out, as core's
+`Box.init` does, and then it needs a value for it. `unit-value-body` turns such
+a body into a function of its own, in which `()` is an empty struct, and the
+template calls this function. clang passes an empty struct in no register on
+linux, macos and wasm, so the body can also call a function pointer that has no
+parameter for it. all other bodies keep `void`. core steps through a `(Ptr ())`
+byte by byte and takes the size of what it points to, and an empty struct has
+size 0.
+
 **enforced by.** nothing mechanical. partial guards are
 `never-silently-defers-primitive-value-lowering?` and the codegen check in
 `bench/nbody-codegen.sh`. treat the `cond` as a second registry. for elements
 without storage, `unit-elements.carp` in `carp-llvm-backend/test/memory` runs
-the primitives with both backends, and `nested-unit-reference.carp` next to it
-passes on references to `&()`.
+the primitives with both backends, `nested-unit-reference.carp` next to it
+passes on references to `&()`, and `unit-box.carp` runs templates whose body
+names a parameter that is left out.
 
 **before adding or changing a primitive.** the ids the `cond` matches, the
 names `template-c-for` and `storage-free-body-for` know in carp-primitives, and
