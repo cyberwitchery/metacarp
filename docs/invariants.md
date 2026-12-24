@@ -976,7 +976,8 @@ order and a comment enforce it.
 ### 45. the compiler prelude is an input of programs that load core [implementation]
 
 `boot-inputs` in `driver-load.carp` adds `ModuleLoader.compiler-prelude-text`
-(generic `prefix` and `suffix` built on core's `slice`) after the boot text,
+(generic `prefix` and `suffix` built on core's `slice`, and `prn` and `str` for
+a reference to `()`) after the boot text,
 unless the program has no core. the prelude uses core, so adding it to a
 program without core would break that compile, and with it most of the
 integration suite. the batch compiler and `Session.create` both start from

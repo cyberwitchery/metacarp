@@ -143,6 +143,8 @@ change. `gt.carp` is what a glamorous toolkit session loads.
 - a `register`ed c function that takes a function can only be called directly.
   using it as a value is an error: wrap the call in a function. the reference
   accepts some such programs, and they crash when the value is called.
+- `str` and `prn` of a type print a member of type `()` as `()`, for example
+  `(Just ())`. the reference leaves such a member out.
 - a type name that is not declared is an error at the place it is used. the
   reference reports this only in the members of a type; elsewhere the error
   comes from the c compiler.
