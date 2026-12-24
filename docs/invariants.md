@@ -1061,6 +1061,27 @@ closure and the function take arguments of the same types. this compiler calls
 a function of its own. the `reference` job in CI is the gate, because it builds
 `main.carp` with the compiler the reference built.
 
+### 54. a `match` arm must not bind an owned value to a name that is in scope [accident, about the reference compiler]
+
+if a pattern binds a value that has to be deleted, and a parameter or a `let`
+around the `match` has the same name, the reference finds two owners for the
+name:
+
+```clojure
+(defn text [n] (if (> n 0) (Maybe.Just @"a") (Maybe.Nothing)))
+(defn f [name n]
+  (match (text n)
+    (Maybe.Just name) (String.append &name &name)
+    (Maybe.Nothing) @name))
+```
+
+it stops with "Too many variables with the same name in set" and the place
+where the inner name is used, not the place of the outer one. so a new parameter
+can break an arm far below it. a `let` may shadow a name. this compiler accepts
+both. in `bootstrap.carp`'s load graph, use another name, as
+`CtEval.apply-builtin` does with `written`. the `reference` job in CI is the
+gate.
+
 ## cell builds
 
 ### 51. a variable of a c header exists once in a built cell [semantic]
