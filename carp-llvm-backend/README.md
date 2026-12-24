@@ -58,11 +58,25 @@ lowering decisions worth knowing:
   signature: arm64 macos puts them on the stack, and c promotes a float to a
   double. so a variadic function gets a fixed-arity c function in the shim for
   each signature it is used at, `<symbol>_carpfixed_<signature>`, and calls and
-  function values use that. other scalar functions are called directly. a name
-  that the headers do not declare, such as a macro, is not variadic. the query
-  also asks the preprocessor for the names of all macros, once for each set of
-  headers. it does not ask about each name, because it also records functions
-  that no cell has registered yet, and these can have a macro of the same name.
+  function values use that. other scalar functions that have a symbol are called
+  directly. a name that the headers do not declare, such as a macro, is not
+  variadic. the query also asks the preprocessor for the names of all macros,
+  once for each set of headers. it does not ask about each name, because it also
+  records functions that no cell has registered yet, and these can have a macro
+  of the same name.
+- the query also finds registered functions that no symbol stands for, which only
+  c code that includes the headers can call: `static` functions, `inline`
+  functions without an external definition, and variables that point to a
+  function. calls go through the `_carpfixed_` function too. a function value is
+  read through `<symbol>_carpmacrovalue`, as for a macro, so c gets the pointer
+  it would get from the c backend. the probe is compiled with the program's own c
+  flags. so it shows an `inline` definition only if the shim can inline it, and
+  otherwise the function needs a symbol somewhere, as with the c backend.
+- each c support module of a jit session includes the headers, and has its own
+  copy of what is `static` in them. a wrapper is compiled once, so all calls of
+  one static function share its state, but two functions that are first used in
+  different cells do not share a static variable. a variable that is not `static`
+  is shared.
 - a jit owns its layout cache within a publication generation. the key includes
   the query source, target, core directory, and c flags. for functions the
   headers take the place of the query source, and what is known about one stays
