@@ -68,7 +68,10 @@ while two things hold, and both are load-bearing:
   call costs a tree per argument.
 - **the builtin table in `CtLower.builtin-id` and the integer arms of
   `CtEval.apply-builtin` are one table written twice.** adding a builtin means
-  adding it in both.
+  adding it in both, and in `CtLower.builtin-arity` unless it takes one argument.
+  a call with a number of arguments that `builtin-arity` does not allow fails
+  before any arm runs. the arms read the arguments they need and do not look for
+  more.
 - **`CtSpecial`'s opcodes and `CtEval.run-special`'s arms are likewise one
   table written twice.**
 - **`apply`, `expand`, `eval` and `Dynamic.compose` strip comments before
