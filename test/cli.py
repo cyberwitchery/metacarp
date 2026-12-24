@@ -109,6 +109,62 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.split(), ["3", "2", "3", "7", "7"])
 
+    def test_a_registered_value_can_be_any_c_expression(self):
+        # the text, its type, and how the program shows it
+        values = [
+            ("0", "Int", "{}", "0"),
+            ("-1", "Int", "{}", "-1"),
+            ("1", "Int", "{}", "1"),
+            ("1", "Double", "{}", "1"),
+            ("(1 + 2)", "Int", "{}", "3"),
+            ("number ? 6 : 7", "Int", "{}", "6"),
+            ("sizeof(int)", "Long", "{}", "4"),
+            ("point.x", "Int", "{}", "2"),
+            ("point_x", "Int", "{}", "3"),
+            ("numbers[1]", "Int", "{}", "20"),
+            ("*numbers", "Int", "{}", "10"),
+            ("&number", "(Ref Int)", "@{}", "5"),
+            ("&number", "(Ptr Int)", "@(Pointer.to-ref {})", "5"),
+            ("((int*)0)", "(Ptr Int)", "(null? {})", "true"),
+            ("number == 5", "Bool", "{}", "true"),
+            ("'q'", "Char", "{}", "q"),
+            ("0.5", "Double", "{}", "0.5"),
+            ('\\"%d é\\"', "String", "&{}", "%d é"),
+            ("((Point){8, 8.5})", "Point", "@(Point.y &{})", "8.5"),
+        ]
+        header = (
+            "#ifndef VALUES_H\n#define VALUES_H\n"
+            "typedef struct { int x; double y; } Point;\n"
+            "static Point point = {2, 2.5};\n"
+            "static int point_x = 3, number = 5, numbers[] = {10, 20};\n"
+            "#endif\n"
+        )
+        lines = ['(relative-include "values.h")', "(register-type Point [x Int y Double])"]
+        for index, (text, kind, shown, _) in enumerate(values):
+            lines.append(f'(register value-{index} {kind} "{text}")')
+            # in the initializer of a global, in a function and in a closure
+            shown = shown.format(f"value-{index}")
+            lines.append(f"(def global-{index} (fmt \"%s\" &(str {shown})))")
+            lines.append(f"(defn show-{index} [] (let-do [n 0 f (fn [m] (do (ignore (+ n m)) (str {shown})))]")
+            lines.append(f"  (IO.println &(str {shown}))")
+            lines.append(f"  (IO.println &global-{index})")
+            lines.append("  (IO.println &(f 1))))")
+        lines.append("(defn main [] (do")
+        lines.extend(f"  (show-{index})" for index in range(len(values)))
+        lines.append("  ()))")
+        # the c backend still turns the text into an identifier
+        for flags in ([], ["-g"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "values.h").write_text(header)
+                (root / "program.carp").write_text("\n".join(lines) + "\n")
+                result = self.invoke(
+                    "--emit", "llvm", *flags, "-x", "--core", CORE, "program.carp", cwd=root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.splitlines(),
+                    [shown for *_, shown in values for _ in range(3)])
+
     def test_a_map_with_unit_values_can_be_written_in_place(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

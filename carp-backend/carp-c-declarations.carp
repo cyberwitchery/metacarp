@@ -536,22 +536,27 @@ defines, with its linkage.")
 (defn callable-prototype [symbol signature parameters]
   (callable-prototype-with &(linkage symbol) symbol signature parameters))
 
-(doc prototype "returns the C declaration of `declaration`.")
+(doc prototype "returns the C declaration of `declaration`. A unit global has
+none, since it has no storage.")
 (defn prototype [declaration]
   (match-ref declaration
     (BackendDeclaration.Function symbol signature parameters _)
       (callable-prototype symbol (Box.peek signature) parameters)
     (BackendDeclaration.Global symbol signature _)
-      (match (render-type (Box.peek signature))
-        (Result.Success rendered)
-          (Result.Success
-            (String.concat
-              &[(if (Maybe.just? &*library-exports*) (linkage symbol) @"extern ")
-                rendered
-                @" "
-                (sanitize symbol)
-                @";"]))
-        (Result.Error error) (Result.Error error))
+      (if (unit-type? (Box.peek signature))
+        (Result.Success (String.copy ""))
+        (match (render-type (Box.peek signature))
+          (Result.Success rendered)
+            (Result.Success
+              (String.concat
+                &[(if (Maybe.just? &*library-exports*)
+                    (linkage symbol)
+                    @"extern ")
+                  rendered
+                  @" "
+                  (sanitize symbol)
+                  @";"]))
+          (Result.Error error) (Result.Error error)))
     (BackendDeclaration.Intrinsic symbol signature external)
       (match-ref external
         ;; a `register`ed external C function is declared by an included header;
@@ -1619,13 +1624,15 @@ then its closure callbacks.")
     (SpecializedExpr.DoubleLit _ _ _) true
     (SpecializedExpr.CharLit _ _ _) true
     (SpecializedExpr.BoolLit _ _ _) true
+    (SpecializedExpr.UnitLit _ _) true
     (SpecializedExpr.Annotation _ _ inner _)
       (constant-global-initializer? (Box.peek inner))
     _ false))
 
 (doc global-definition "renders the C definition of the global `declaration`. An
 unmanaged global with a constant initializer is initialized in place. Others are
-declared bare and set by `global-initializers`. A unit global has no storage.")
+declared bare and set by `global-initializers`, which also runs the initializer
+of a unit global. That one has no storage, so it has no definition.")
 (defn global-definition [module declaration]
   (match-ref declaration
     (BackendDeclaration.Global symbol signature body)
@@ -1697,8 +1704,8 @@ declared bare and set by `global-initializers`. A unit global has no storage.")
   (for [i 0 (Array.length expressions)]
     (expression-global-symbols! (Box.peek (Array.unsafe-nth expressions i)) acc)))
 
-(doc expression-global-symbols! "adds to `acc` every global and function
-`expression` reads or calls.")
+(doc expression-global-symbols! "adds to `acc` every global, function and
+closure `expression` reads, sets, calls or constructs.")
 (defn expression-global-symbols! [expression acc]
   (match-ref expression
     (SpecializedExpr.ArrayLit _ _ expressions)
@@ -1726,8 +1733,14 @@ declared bare and set by `global-initializers`. A unit global has no storage.")
       (do
         (expression-global-symbols! (Box.peek value) acc)
         (expression-global-symbols! (Box.peek body) acc))
-    (SpecializedExpr.Set _ _ _ value)
-      (expression-global-symbols! (Box.peek value) acc)
+    (SpecializedExpr.Set _ _ reference value)
+      (do
+        ;; a `set!` before the target's initializer would be overwritten by it
+        (when @(CoreRef.global reference)
+          (Array.push-back! acc
+                            (CAbi.mangle (CoreRef.name reference)
+                                         &(specialized-type (Box.peek value)))))
+        (expression-global-symbols! (Box.peek value) acc))
     (SpecializedExpr.While _ _ condition body)
       (do
         (expression-global-symbols! (Box.peek condition) acc)
@@ -1746,33 +1759,57 @@ declared bare and set by `global-initializers`. A unit global has no storage.")
       (expression-global-symbols! (Box.peek inner) acc)
     _ ()))
 
-(doc global-depths "returns the initialization depth of every declaration: 0 if
-it reads or calls no global, else one more than the deepest global or function
-it reads or calls, through called functions.")
+(doc global-depths "returns the initialization depth of every declaration,
+followed by those of the closures: 0 if it uses no global or function, else one
+more than the deepest it uses. It uses what it reads, sets or calls. As in the
+reference, the body of a lambda counts as part of the body it is written in, so
+a lifted lambda adds no depth of its own.")
 (defn global-depths [module]
   (let-do [declarations (BackendModule.declarations module)
-           n (Array.length declarations)
+           closures (BackendModule.closure-functions module)
+           declaration-count (Array.length declarations)
+           n (Int.+ declaration-count (Array.length closures))
            positions (the (Map String Int) {})
            no-edges (the (Array Int) [])
            edges (Array.replicate n &no-edges)
            zero 0
            depths (Array.replicate n &zero)
+           one 1
+           steps (Array.replicate n &one)
            unassigned -1
            component-of (Array.replicate n &unassigned)]
-    (for [i 0 n]
+    (for [i 0 declaration-count]
       (match-ref (Array.unsafe-nth declarations i)
         (BackendDeclaration.Global symbol _ _) (Map.put! &positions symbol &i)
         (BackendDeclaration.Function symbol _ _ _)
-          (Map.put! &positions symbol &i)
+          (do
+            (Map.put! &positions symbol &i)
+            (when (String.starts-with? symbol "_carp_lambda_")
+              (Array.aset! &steps i 0)))
         _ ()))
+    (for [i declaration-count n]
+      ;; a body names a closure by the symbol that constructs it, not by its
+      ;; callback, which is `_carp_lambda_` with the same suffix
+      (let-do [closure (Array.unsafe-nth closures (Int.- i declaration-count))
+               symbol (String.append "_carp_closure_"
+                                     &(String.suffix (ClosureFunction.symbol closure)
+                                                     13))]
+        (Map.put! &positions &symbol &i)
+        (Array.aset! &steps i 0)))
     (for [i 0 n]
       (let-do [symbols (the (Array String) [])]
-        (match-ref (Array.unsafe-nth declarations i)
-          (BackendDeclaration.Global _ _ body)
-            (expression-global-symbols! (Box.peek body) &symbols)
-          (BackendDeclaration.Function _ _ _ body)
-            (expression-global-symbols! (Box.peek body) &symbols)
-          _ ())
+        (if (Int.< i declaration-count)
+          (match-ref (Array.unsafe-nth declarations i)
+            (BackendDeclaration.Global _ _ body)
+              (expression-global-symbols! (Box.peek body) &symbols)
+            (BackendDeclaration.Function _ _ _ body)
+              (expression-global-symbols! (Box.peek body) &symbols)
+            _ ())
+          (expression-global-symbols!
+            (Box.peek
+              (ClosureFunction.body
+                (Array.unsafe-nth closures (Int.- i declaration-count))))
+            &symbols))
         (for [j 0 (Array.length &symbols)]
           (match (Map.get-maybe &positions (Array.unsafe-nth &symbols j))
             (Maybe.Just target)
@@ -1793,14 +1830,16 @@ it reads or calls, through called functions.")
                   (unless (Int.= @(Array.unsafe-nth &component-of target) c)
                     (set! depth
                           (Int.max depth
-                                   (Int.inc @(Array.unsafe-nth &depths target)))))))))
+                                   (Int.+ @(Array.unsafe-nth &steps target)
+                                          @(Array.unsafe-nth &depths target)))))))))
           (for [k 0 (Array.length component)]
             (Array.aset! &depths @(Array.unsafe-nth component k) depth)))))
     depths))
 
 (doc global-initializers "renders `carp_init_globals`: it sets `System.args`,
 then assigns each global whose initializer is not a C constant, ordered by
-`global-depths`. Globals in a cycle keep declaration order.")
+`global-depths`. Globals in a cycle keep declaration order. The initializer of a
+unit global runs in the same order, with nothing to assign.")
 (defn global-initializers [module]
   (let-do [result (the (Result Unit BackendError) (Result.Success ()))
            global-indices (the (Array Int) [])
@@ -1811,11 +1850,8 @@ then assigns each global whose initializer is not a C constant, ordered by
            depths (global-depths module)]
     (for [i 0 declaration-count]
       (match-ref (Array.unsafe-nth declarations i)
-        (BackendDeclaration.Global symbol global-type body)
-          (unless (or
-              (constant-global-initializer? (Box.peek body))
-              ;; elided unit globals have no storage to initialize
-              (unit-type? (Box.peek global-type)))
+        (BackendDeclaration.Global _ _ body)
+          (unless (constant-global-initializer? (Box.peek body))
             (let-do [score @(Array.unsafe-nth &depths i)]
               (Array.push-back! &global-indices i)
               (Array.push-back! &scores score)
@@ -1857,11 +1893,16 @@ then assigns each global whose initializer is not a C constant, ordered by
                         (StringBuf.append-str &buffer "  {
 ")
                         (set! result
-                              (append-result! module
-                                              &buffer
-                                              (Box.peek body)
-                                              &destination
-                                              2))
+                              (if (unit-type? (Box.peek signature))
+                                (append-statement! module
+                                                   &buffer
+                                                   (Box.peek body)
+                                                   2)
+                                (append-result! module
+                                                &buffer
+                                                (Box.peek body)
+                                                &destination
+                                                2)))
                         (StringBuf.append-str &buffer "  }
 "))
                     (Result.Error _) ())

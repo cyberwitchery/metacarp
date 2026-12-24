@@ -56,8 +56,8 @@ module being emitted.")
 implemented in C: templates, source templates and intrinsics.")
 (def *llvm-cnative-symbols* (the (Array String) []))
 
-(doc *llvm-value-intrinsics* "holds the registered C values that are not
-functions, such as `errno`. They are read through a getter in the C support.")
+(doc *llvm-value-intrinsics* "holds the getters of the registered C values that
+are not functions, such as `errno`. The C support defines them.")
 (def *llvm-value-intrinsics* (the (Array String) []))
 
 (doc *llvm-cimpl-symbols* "holds the callables defined in LLVM that pass
@@ -821,15 +821,18 @@ values whose signatures pass aggregates.")
     _
     ()))
 
-(doc llvm-value-intrinsic? "checks whether `symbol` is a registered C value that
-is not a function.")
+(doc llvm-value-getter "returns the name of the C function that reads the
+registered value `symbol` at `type`. `symbol` can be any C expression, such as
+`-1`, and it can be registered at several types, so the name encodes both.")
+(hidden llvm-value-getter)
+(defn llvm-value-getter [symbol type]
+  (fmt "%s_carpvalue" &(CAbi.mangle symbol type)))
+
+(doc llvm-value-intrinsic? "checks whether `symbol` is a registered C value of
+`type` that is not a function.")
 (hidden llvm-value-intrinsic?)
-(defn llvm-value-intrinsic? [symbol]
-  (let-do [found false]
-    (for [i 0 (Array.length &*llvm-value-intrinsics*)]
-      (when (String.= (Array.unsafe-nth &*llvm-value-intrinsics* i) symbol)
-        (set! found true)))
-    found))
+(defn llvm-value-intrinsic? [symbol type]
+  (Array.contains? &*llvm-value-intrinsics* &(llvm-value-getter symbol type)))
 
 (doc llvm-cimpl? "checks whether `symbol` is defined as a `_carpimpl` function.")
 (hidden llvm-cimpl?)
@@ -1188,8 +1191,9 @@ that pass aggregates by pointer, and by-value match subjects.")
     (SpecializedExpr.GlobalValue id value-type _ _ symbol _)
     ;; an aggregate C constant reads through the getter's out-pointer, which
     ;; needs an entry-block slot
-    (when (and (llvm-value-intrinsic? symbol)
-               (llvm-aggregate-monotype? (Box.peek value-type)))
+    (when (and
+        (llvm-aggregate-monotype? (Box.peek value-type))
+        (llvm-value-intrinsic? symbol (Box.peek value-type)))
       (llvm-matchspill-add! @id (MonoType.copy (Box.peek value-type))))
     (SpecializedExpr.Call id _ callee arguments)
     (do
@@ -2635,7 +2639,7 @@ value.")
                                               fnv
                                               0
                                               (llvm-cstr &@"mklambda"))))
-                 (llvm-value-intrinsic? symbol)
+                 (llvm-value-intrinsic? symbol (Box.peek value-type))
                  ;; an aggregate constant crosses by out-pointer — a by-value struct
                  ;; return would not match clang's sret convention
                  (if (llvm-aggregate-monotype? (Box.peek value-type))
@@ -2656,8 +2660,8 @@ value.")
                            (LLVM.build-call builder
                                             getter-fnty
                                             (llvm-runtime-fn mod
-                                                             &(fmt "%s_carpvalue"
-                                                                   symbol)
+                                                             &(llvm-value-getter symbol
+                                                                                 (Box.peek value-type))
                                                              getter-fnty)
                                             &[ptr]
                                             (llvm-cstr &@"")))
@@ -2674,8 +2678,8 @@ value.")
                      (LLVM.build-call builder
                                       getter-fnty
                                       (llvm-runtime-fn mod
-                                                       &(fmt "%s_carpvalue"
-                                                             symbol)
+                                                       &(llvm-value-getter symbol
+                                                                           (Box.peek value-type))
                                                        getter-fnty)
                                       &(the (Array LLVMValue) [])
                                       (llvm-cstr &@"cval"))))
@@ -2812,7 +2816,8 @@ value.")
                                            result-type
                                            arguments)
                  ;; indexed setters (aset-uninitialized!, StaticArray.aset!):
-                 ;; a plain store through the array reference, like the C backend
+                 ;; a store through the array reference, like the C backend.
+                 ;; Only `StaticArray.aset!` has an old element to delete
                  (and
                    (or
                      (PrimitiveRegistry.named? reference
@@ -2822,7 +2827,13 @@ value.")
                                                  "StaticArray.aset-uninitialized!")
                        (PrimitiveRegistry.named? reference "StaticArray.aset!")))
                    (Int.= 3 (Array.length arguments)))
-                 (llvm-emit-array-aset ctx builder mod func arguments)
+                 (llvm-emit-array-aset ctx
+                                       builder
+                                       mod
+                                       func
+                                       arguments
+                                       (PrimitiveRegistry.named? reference
+                                                                 "StaticArray.aset!"))
                  ;; get-tag: the stored tag, or constant zero for a
                  ;; single-constructor nominal that carries none
                  (and
@@ -3405,8 +3416,9 @@ elements as the first of `arguments` says, of the element type of `result-type`.
     (LLVM.build-insert-value builder value data 2 (llvm-cstr &@"abuilt"))))
 
 (doc llvm-emit-array-aset "stores a value at an index of the array behind a
-reference. It lowers `aset-uninitialized!` and `StaticArray.aset!`.")
-(defn llvm-emit-array-aset [ctx builder mod func arguments]
+reference. It lowers `aset-uninitialized!` and `StaticArray.aset!`. If
+`initialized` is true, the slot holds an element, which is deleted first.")
+(defn llvm-emit-array-aset [ctx builder mod func arguments initialized]
   (let-do [aref (llvm-emit-expr ctx
                                 builder
                                 mod
@@ -3435,14 +3447,20 @@ reference. It lowers `aset-uninitialized!` and `StaticArray.aset!`.")
                                  (llvm-cstr &@"data"))]
     ;; a unit element has no storage; the value expression still ran
     (unless (unit-type? &value-monotype)
-      (ignore
-        (LLVM.build-store builder
-                          value
-                          (LLVM.build-gep builder
-                                          element-type
-                                          data
-                                          &[idx]
-                                          (llvm-cstr &@"aslot")))))
+      (let-do [slot (LLVM.build-gep builder
+                                    element-type
+                                    data
+                                    &[idx]
+                                    (llvm-cstr &@"aslot"))]
+        ;; the new value is already evaluated, so it can come from the old
+        ;; element
+        (when initialized
+          (llvm-delete-in-place! ctx
+                                 builder
+                                 mod
+                                 &value-monotype
+                                 (LLVM.dup &slot)))
+        (ignore (LLVM.build-store builder value slot))))
     (llvm-dummy-value ctx)))
 
 (doc llvm-emit-array-lit
@@ -3858,7 +3876,8 @@ binders get pointers to the matched parts.")
       ;; one reads through a shim getter, a builtin one is inlined at use
       _
       (when (match-ref external (Maybe.Just _) true (Maybe.Nothing) false)
-        (Array.push-back! &*llvm-value-intrinsics* (String.copy symbol))))
+        (Array.push-back! &*llvm-value-intrinsics*
+                          (llvm-value-getter symbol (Box.peek signature)))))
     (BackendDeclaration.Global symbol signature _)
     ; A predefined global is storage owned by an earlier JIT module.
     (unless (unit-type? (Box.peek signature))
@@ -5161,31 +5180,30 @@ void* carp_llvm_malloc(size_t n) { return CARP_MALLOC(n); }
                                               (Box.peek signature)
                                               true))
                     _
-                      (let-do [dup false]
-                        (for [k 0 (Array.length &emitted-getters)]
-                          (when (String.= (Array.unsafe-nth &emitted-getters k)
-                                          symbol)
-                            (set! dup true)))
-                        (unless-do dup
+                      (let [getter (llvm-value-getter symbol
+                                                      (Box.peek signature))]
+                        ;; a unit value has no storage to read
+                        (unless-do (or (unit-type? (Box.peek signature))
+                                       (Array.contains? &emitted-getters &getter))
                           (Array.push-back! &emitted-getters
-                                            (String.copy symbol))
+                                            (String.copy &getter))
                           (match (CAbi.render-type (Box.peek signature))
                             (Result.Success rendered)
                               (if (llvm-aggregate-monotype? (Box.peek signature))
                                 (CArtifacts.append! &buffer
                                                     &entities
-                                                    &(fmt "%s_carpvalue" symbol)
+                                                    &getter
                                                     &[]
                                                     &(fmt "
-void %s_carpvalue(%s* carp_out) { *carp_out = %s; }
-" symbol &rendered symbol))
+void %s(%s* carp_out) { *carp_out = %s; }
+" &getter &rendered symbol))
                                 (CArtifacts.append! &buffer
                                                     &entities
-                                                    &(fmt "%s_carpvalue" symbol)
+                                                    &getter
                                                     &[]
                                                     &(fmt "
-%s %s_carpvalue(void) { return %s; }
-" &rendered symbol symbol)))
+%s %s(void) { return %s; }
+" &rendered &getter symbol)))
                             (Result.Error _) ())))))
                 _
                 ()))
@@ -5369,11 +5387,7 @@ before emitting, and only when the C support is linked.")
                                                  0
                                                  (Int.- (String.length symbol) 8))))
           (when (String.ends-with? symbol "_carpvalue")
-            (Array.push-back! &*llvm-value-intrinsics*
-                              (String.byte-slice symbol
-                                                 0
-                                                 (Int.- (String.length symbol)
-                                                        10))))))
+            (Array.push-back! &*llvm-value-intrinsics* (String.copy symbol)))))
       (set! *llvm-declared-symbols* [])
       (set! *llvm-callable-symbols* [])
       (set! *llvm-invoke-keys* [])
