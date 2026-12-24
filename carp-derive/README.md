@@ -24,8 +24,3 @@ field's concrete type, or with a plain read if that type owns no memory; the
 reference's derived copies also copy such fields bitwise. in the generic `str`,
 such a field is printed with `member-prn`, which specialization replaces with
 the `prn` of the concrete type.
-
-`str` and `prn` leave out fields of type `()`, as in the reference. a field of a
-type variable is only known to be `()` in an instance. so the space before it
-comes from `member-separator`, and specialization replaces both that and
-`member-prn` with an empty string where the field is `()`.
