@@ -1160,3 +1160,25 @@ value.
 **enforced by.** `foreign-callback.carp` in `carp-llvm-backend/test/memory` under
 both backends, `carp-llvm-backend/test/incremental-abi.carp` for later cells, and
 `rejects-callback-functions-as-values?` in the specialize suite.
+
+### 53. a function value is called at its carp type, which a c function need not have [semantic]
+
+a call through a `Lambda` casts the callback to the carp type of the value. the
+prototype of a `register`ed function can differ from that type: a variadic
+function gets its arguments elsewhere and promoted, and others are converted at
+a direct call only because clang sees the prototype. nothing in the program says
+which functions these are. so the c backend emits a caller with the registered
+type for every such function that is used as a value (`foreign-callers`), and
+`CARP_FOREIGN_CALLBACK` lets clang choose it unless the c name already has that
+type.
+
+a name can also be an address that nothing calls, such as `SIG_IGN` or `NULL`. c
+compares it, so it must reach c unchanged. `CARP_FOREIGN_CALLBACK` keeps every
+constant address and every `void*`.
+
+**failure mode.** nothing is reported. a float arrives as `0.00`, and a handler
+that should be ignored is called at address 1.
+
+**enforced by.** `foreign-value.carp` in `carp-llvm-backend/test/memory` under
+both backends for variadic functions, and `c-functions-are-values` in
+`carp-session/test/cell-build.carp` for other prototypes and for addresses.
