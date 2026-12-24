@@ -533,6 +533,15 @@ what calling the template means.
 overrides the deep template for the array field of every derived deleter.
 there is no diagnostic. it shows only as leaked memory (see 15).
 
+**values that are replaced.** `StaticArray.aset!` and `field-set!` delete the
+value they overwrite, but the ownership plan inserts no call for it.
+`collect-into!` in carp-ownership only demands the deleter of its type. each
+backend deletes the old value in its own arm, after the new one is evaluated,
+because that can be made from the old one. an arm that only stores leaks the old
+value, without a diagnostic. the uninitialized setters have no old value.
+`static-array-set.carp` and `field-set.carp` in `carp-llvm-backend/test/memory`
+check this with both backends.
+
 **elements without storage.** `()` and a reference to it have no c value
 (`CAbi.storage-free?`), so a primitive on an array of them must not read, write
 or pass on an element. the operands still run, the length still changes, and an
@@ -546,11 +555,18 @@ arms of `template-definition` for `PrimitiveTemplate`. only the array itself
 decides. the element that is added to an `(Array (Array ()))` is an array of
 `()` too, but it has storage.
 
+a reference to an element without storage is not always without storage itself.
+`&()` is, but `&&()`, which `unsafe-nth` returns for an array of `&()`, is a
+pointer that callers pass on. each place that makes one has to give it a value:
+`unsafe-nth` the address of the element's byte, and `ref` and a `match-ref`
+binder null, in both backends.
+
 **enforced by.** nothing mechanical. partial guards are
 `never-silently-defers-primitive-value-lowering?` and the codegen check in
 `bench/nbody-codegen.sh`. treat the `cond` as a second registry. for elements
 without storage, `unit-elements.carp` in `carp-llvm-backend/test/memory` runs
-the primitives with both backends.
+the primitives with both backends, and `nested-unit-reference.carp` next to it
+passes on references to `&()`.
 
 **before adding or changing a primitive.** the ids the `cond` matches, the
 names `template-c-for` and `storage-free-body-for` know in carp-primitives, and
@@ -1060,6 +1076,27 @@ closure and the function take arguments of the same types. this compiler calls
 `has?`. in `bootstrap.carp`'s load graph, put the recursive call in a loop or in
 a function of its own. the `reference` job in CI is the gate, because it builds
 `main.carp` with the compiler the reference built.
+
+### 54. a `match` arm must not bind an owned value to a name that is in scope [accident, about the reference compiler]
+
+if a pattern binds a value that has to be deleted, and a parameter or a `let`
+around the `match` has the same name, the reference finds two owners for the
+name:
+
+```clojure
+(defn text [n] (if (> n 0) (Maybe.Just @"a") (Maybe.Nothing)))
+(defn f [name n]
+  (match (text n)
+    (Maybe.Just name) (String.append &name &name)
+    (Maybe.Nothing) @name))
+```
+
+it stops with "Too many variables with the same name in set" and the place
+where the inner name is used, not the place of the outer one. so a new parameter
+can break an arm far below it. a `let` may shadow a name. this compiler accepts
+both. in `bootstrap.carp`'s load graph, use another name, as
+`CtEval.apply-builtin` does with `written`. the `reference` job in CI is the
+gate.
 
 ## cell builds
 

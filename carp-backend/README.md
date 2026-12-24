@@ -21,6 +21,14 @@ elided, pattern-binding extraction, the parameterized primitive templates
 final translation unit with `carp_init_globals` and `main`. c names come from
 `carp-c-abi`'s mangling.
 
+`carp_init_globals` runs every initializer that is not a c constant. they are
+ordered by depth, as in the reference: a global comes after the globals and
+functions that its initializer reads, sets or calls, also inside a lambda, and
+so after the globals those functions use. globals of the same depth keep their
+order in the program. a global whose type is `()` or a reference to it has no
+storage: it is not declared, and reading it gives the unit value, but its
+initializer runs like any other.
+
 a function that is passed to a `register`ed c function is rendered as the
 `callback` of its `Lambda`, a plain c function pointer. every other callee takes
 the whole `Lambda`.
