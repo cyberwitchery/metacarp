@@ -222,6 +222,7 @@ run_llvm() {
     CARP_DIR="$core_dir" "$compiler" -c "$core_dir" -x test/foreign-macros.carp
     CARP_DIR="$core_dir" "$compiler" -c "$core_dir" -x test/variadic-call.carp
     CARP_DIR="$core_dir" "$compiler" -c "$core_dir" -x test/local-function.carp
+    CARP_DIR="$core_dir" "$compiler" -c "$core_dir" -x test/converted-call.carp
   )
   if CARP_DIR="$core_dir" "$compiler" -c "$core_dir" -x carp-repl/test/native/browse.carp; then
     :
