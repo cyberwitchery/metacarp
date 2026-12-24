@@ -138,7 +138,8 @@ list follows `$NAME`.")
 (doc elide-template-parameters "removes the parameters without storage from the
 C declaration `text` of a template: those that a type variable makes `()` or a
 reference to it in `concrete-signature`. A call passes no argument for them, and
-C has no parameters of type `void`. The body can not refer to them.")
+C has no parameters of type `void`. `unit-value-body` changes a body that refers
+to them.")
 (defn elide-template-parameters [text source-signature concrete-signature]
   (let [stored (stored-arguments source-signature concrete-signature)]
     (if (Array.all? &(fn [has-storage] @has-storage) &stored)
@@ -159,6 +160,166 @@ C has no parameters of type `void`. The body can not refer to them.")
                   &[(String.byte-slice text 0 @(Pair.a span))
                     (if (Array.empty? &kept) @"void" (String.join ", " &kept))
                     (String.byte-slice text @(Pair.b span) (String.length text))]))))))))
+
+(doc template-parameter-name "returns the name that the C parameter `text`
+declares, or the empty string. The name of a function pointer is in parentheses
+of its own.")
+(defn template-parameter-name [text]
+  (let-do [open (String.index-of text \()
+           close (if (Int.< open 0) -1 (String.index-of-from text \) open))
+           declarator (if (Int.< close 0)
+             (String.copy text)
+             (String.byte-slice text (Int.inc open) close))
+           bracket (String.index-of &declarator \[)
+           end (if (Int.< bracket 0) (String.length &declarator) bracket)]
+    (while (and (Int.> end 0)
+                (not
+                  (identifier-char? (String.char-at &declarator (Int.dec end)))))
+      (set! end (Int.dec end)))
+    (let-do [start end]
+      (while (and (Int.> start 0)
+                  (identifier-char? (String.char-at &declarator (Int.dec start))))
+        (set! start (Int.dec start)))
+      (String.byte-slice &declarator start end))))
+
+(doc names-variable? "checks whether the C code `text` contains the identifier
+`name` other than as a member or as a type variable of the template.")
+(defn names-variable? [text name]
+  (let-do [length (String.length text)
+           start 0
+           found false]
+    (for [i 0 (Int.inc length)]
+      (when-do (or (Int.= i length)
+                   (not (identifier-char? (String.char-at text i))))
+        (when (and (Int.< start i)
+                   (String.= &(String.byte-slice text start i) name))
+          (let [before (String.byte-slice text 0 start)]
+            (unless (or (String.ends-with? &before "$")
+                        (or (String.ends-with? &before ".")
+                            (String.ends-with? &before "->")))
+              (set! found true))))
+        (set! start (Int.inc i))))
+    found))
+
+(doc replace-unit-variables "replaces the type variables of `bindings` that
+stand for a type without storage with the C type `stand-in` in `text`. One that
+continues an identifier is part of a type's name and stays, and so does
+`sizeof($a)`, which is one byte, as for every other `()`.")
+(defn replace-unit-variables [text bindings stand-in]
+  (let-do [result (String.copy text)]
+    (for [i 0 (Array.length bindings)]
+      (let [binding (Array.unsafe-nth bindings i)]
+        (when (unit-type? (Box.peek (TemplateTypeBinding.type binding)))
+          (let-do [token (String.append "$" (TemplateTypeBinding.name binding))
+                   buffer (StringBuf.create)
+                   cursor 0
+                   at (find-template-token &result &token 0)]
+            (while-do (Int.>= at 0)
+              (let-do [before (String.byte-slice &result cursor at)
+                       kept (or
+                         (and (Int.> at 0)
+                              (identifier-char? (String.char-at &result
+                                                                (Int.dec at))))
+                         (String.ends-with? &before "sizeof("))]
+                (StringBuf.append-str &buffer &before)
+                (StringBuf.append-str &buffer (if kept &token stand-in)))
+              (set! cursor (Int.+ at (String.length &token)))
+              (set! at (find-template-token &result &token cursor)))
+            (StringBuf.append-str &buffer
+                                  &(String.byte-slice &result
+                                                      cursor
+                                                      (String.length &result)))
+            (set! result (StringBuf.into-string buffer))))))
+    result))
+
+(doc unit-pointer-cast "returns a cast to `void*` if the C code `text` spells a
+type with a stand-in for one without storage, which can only be a pointer to it,
+and nothing otherwise.")
+(defn unit-pointer-cast [text bindings]
+  (if (String.= &(replace-unit-variables text bindings "") text) @"" @"(void*)"))
+
+(doc names-parameter-without-storage?
+  "checks whether the C code `body` names one
+of the C parameters `parameters` that has no storage according to `stored`.")
+(defn names-parameter-without-storage? [body parameters stored]
+  (let-do [found false]
+    (for [i 0 (Array.length parameters)]
+      (when (and (not @(Array.unsafe-nth stored i))
+                 (names-variable? body
+                                  &(template-parameter-name (Array.unsafe-nth parameters
+                                                                              i))))
+        (set! found true)))
+    found))
+
+(doc unit-value-arguments
+  "returns the arguments with which a template passes its
+C parameters `parameters` on to the function `unit-value-body` makes of its body.
+`carp_unit` stands for those that have no storage according to `stored`.")
+(defn unit-value-arguments [parameters stored bindings]
+  (let-do [arguments (the (Array String) [])]
+    (for [i 0 (Array.length parameters)]
+      (let [parameter (Array.unsafe-nth parameters i)]
+        (Array.push-back! &arguments
+                          (cond
+                            @(Array.unsafe-nth stored i)
+                              (String.append &(unit-pointer-cast parameter
+                                                                 bindings)
+                                             &(template-parameter-name parameter))
+                            (String.contains? parameter \*) @"&carp_unit"
+                            @"carp_unit"))))
+    (String.join ", " &arguments)))
+
+(doc returns-type-without-storage? "checks whether the C function of a template
+returns `void`: its result is `()`, or a type variable that stands for `()` or a
+reference to it. A result declared as a reference is a pointer in C.")
+(defn returns-type-without-storage? [source-signature concrete-signature]
+  (match-ref concrete-signature
+    (MonoType.Function _ concrete-result)
+      (match-ref source-signature
+        (CoreType.Function _ source-result)
+          (match-ref (Box.peek source-result)
+            (CoreType.Reference _ _) false
+            _ (unit-type? (Box.peek concrete-result)))
+        _ false)
+    _ false))
+
+(doc unit-value-body "returns the C body `body` of a template with the C
+declaration `text`, made to work without the parameters that
+`elide-template-parameters` removes. If `body` names none of them, it is
+returned as it is. Otherwise it needs values of type `()`, and C has none of
+type `void`. It then becomes a function of its own, in which `()` is an empty
+struct, and the template calls this function. Reading, writing or passing on an
+empty struct does nothing. It takes no argument or result register either, so
+the body can call a function pointer that has no parameter for a `()`.")
+(defn unit-value-body [text body source-signature concrete-signature bindings]
+  (let [stored (stored-arguments source-signature concrete-signature)
+        parameters (if (Array.all? &(fn [has-storage] @has-storage) &stored)
+          []
+          (match (template-parameters text)
+            (Maybe.Just found) @(Pair.b &found)
+            (Maybe.Nothing) []))]
+    (if (or
+        (/= (Array.length &parameters) (Array.length &stored))
+        (not (names-parameter-without-storage? body &parameters &stored)))
+      (String.copy body)
+      (let [definition (replace-template-token body
+                                               "$DECL"
+                                               &(String.append "static " text))
+            inner (replace-template-token &definition "$NAME" "$NAME_carpbody")
+            result (String.byte-slice text
+                                      0
+                                      (find-template-token text "$NAME" 0))]
+        (String.concat
+          &[@"typedef struct { } $NAME_carpunit;\n"
+            (replace-unit-variables &inner bindings "$NAME_carpunit")
+            @"\n$DECL { static $NAME_carpunit carp_unit; "
+            (if (returns-type-without-storage? source-signature
+                                               concrete-signature)
+              @""
+              (String.append "return " &(unit-pointer-cast &result bindings)))
+            @"$NAME_carpbody("
+            (unit-value-arguments &parameters &stored bindings)
+            @"); }"])))))
 
 (defn source-template-declaration [declaration]
   (match-ref declaration
@@ -191,13 +352,19 @@ C has no parameters of type `void`. The body can not refer to them.")
     (BackendDeclaration.SourceTemplate symbol
                                        concrete-signature
                                        source-signature
-                                       _
+                                       source-declaration
                                        source-body)
       (match (collect-template-bindings (Box.peek source-signature)
                                         (Box.peek concrete-signature)
                                         &[])
         (Result.Success bindings)
-          (match (instantiate-template-text source-body &bindings)
+          (match (instantiate-template-text
+              &(unit-value-body source-declaration
+                                source-body
+                                (Box.peek source-signature)
+                                (Box.peek concrete-signature)
+                                &bindings)
+              &bindings)
             (Result.Success typed-body)
               (match (source-template-declaration declaration)
                 (Result.Success rendered-declaration)
@@ -369,22 +536,27 @@ defines, with its linkage.")
 (defn callable-prototype [symbol signature parameters]
   (callable-prototype-with &(linkage symbol) symbol signature parameters))
 
-(doc prototype "returns the C declaration of `declaration`.")
+(doc prototype "returns the C declaration of `declaration`. A unit global has
+none, since it has no storage.")
 (defn prototype [declaration]
   (match-ref declaration
     (BackendDeclaration.Function symbol signature parameters _)
       (callable-prototype symbol (Box.peek signature) parameters)
     (BackendDeclaration.Global symbol signature _)
-      (match (render-type (Box.peek signature))
-        (Result.Success rendered)
-          (Result.Success
-            (String.concat
-              &[(if (Maybe.just? &*library-exports*) (linkage symbol) @"extern ")
-                rendered
-                @" "
-                (sanitize symbol)
-                @";"]))
-        (Result.Error error) (Result.Error error))
+      (if (unit-type? (Box.peek signature))
+        (Result.Success (String.copy ""))
+        (match (render-type (Box.peek signature))
+          (Result.Success rendered)
+            (Result.Success
+              (String.concat
+                &[(if (Maybe.just? &*library-exports*)
+                    (linkage symbol)
+                    @"extern ")
+                  rendered
+                  @" "
+                  (sanitize symbol)
+                  @";"]))
+          (Result.Error error) (Result.Error error)))
     (BackendDeclaration.Intrinsic symbol signature external)
       (match-ref external
         ;; a `register`ed external C function is declared by an included header;
@@ -1452,13 +1624,15 @@ then its closure callbacks.")
     (SpecializedExpr.DoubleLit _ _ _) true
     (SpecializedExpr.CharLit _ _ _) true
     (SpecializedExpr.BoolLit _ _ _) true
+    (SpecializedExpr.UnitLit _ _) true
     (SpecializedExpr.Annotation _ _ inner _)
       (constant-global-initializer? (Box.peek inner))
     _ false))
 
 (doc global-definition "renders the C definition of the global `declaration`. An
 unmanaged global with a constant initializer is initialized in place. Others are
-declared bare and set by `global-initializers`. A unit global has no storage.")
+declared bare and set by `global-initializers`, which also runs the initializer
+of a unit global. That one has no storage, so it has no definition.")
 (defn global-definition [module declaration]
   (match-ref declaration
     (BackendDeclaration.Global symbol signature body)
@@ -1530,8 +1704,8 @@ declared bare and set by `global-initializers`. A unit global has no storage.")
   (for [i 0 (Array.length expressions)]
     (expression-global-symbols! (Box.peek (Array.unsafe-nth expressions i)) acc)))
 
-(doc expression-global-symbols! "adds to `acc` every global and function
-`expression` reads or calls.")
+(doc expression-global-symbols! "adds to `acc` every global, function and
+closure `expression` reads, sets, calls or constructs.")
 (defn expression-global-symbols! [expression acc]
   (match-ref expression
     (SpecializedExpr.ArrayLit _ _ expressions)
@@ -1559,8 +1733,14 @@ declared bare and set by `global-initializers`. A unit global has no storage.")
       (do
         (expression-global-symbols! (Box.peek value) acc)
         (expression-global-symbols! (Box.peek body) acc))
-    (SpecializedExpr.Set _ _ _ value)
-      (expression-global-symbols! (Box.peek value) acc)
+    (SpecializedExpr.Set _ _ reference value)
+      (do
+        ;; a `set!` before the target's initializer would be overwritten by it
+        (when @(CoreRef.global reference)
+          (Array.push-back! acc
+                            (CAbi.mangle (CoreRef.name reference)
+                                         &(specialized-type (Box.peek value)))))
+        (expression-global-symbols! (Box.peek value) acc))
     (SpecializedExpr.While _ _ condition body)
       (do
         (expression-global-symbols! (Box.peek condition) acc)
@@ -1579,33 +1759,57 @@ declared bare and set by `global-initializers`. A unit global has no storage.")
       (expression-global-symbols! (Box.peek inner) acc)
     _ ()))
 
-(doc global-depths "returns the initialization depth of every declaration: 0 if
-it reads or calls no global, else one more than the deepest global or function
-it reads or calls, through called functions.")
+(doc global-depths "returns the initialization depth of every declaration,
+followed by those of the closures: 0 if it uses no global or function, else one
+more than the deepest it uses. It uses what it reads, sets or calls. As in the
+reference, the body of a lambda counts as part of the body it is written in, so
+a lifted lambda adds no depth of its own.")
 (defn global-depths [module]
   (let-do [declarations (BackendModule.declarations module)
-           n (Array.length declarations)
+           closures (BackendModule.closure-functions module)
+           declaration-count (Array.length declarations)
+           n (Int.+ declaration-count (Array.length closures))
            positions (the (Map String Int) {})
            no-edges (the (Array Int) [])
            edges (Array.replicate n &no-edges)
            zero 0
            depths (Array.replicate n &zero)
+           one 1
+           steps (Array.replicate n &one)
            unassigned -1
            component-of (Array.replicate n &unassigned)]
-    (for [i 0 n]
+    (for [i 0 declaration-count]
       (match-ref (Array.unsafe-nth declarations i)
         (BackendDeclaration.Global symbol _ _) (Map.put! &positions symbol &i)
         (BackendDeclaration.Function symbol _ _ _)
-          (Map.put! &positions symbol &i)
+          (do
+            (Map.put! &positions symbol &i)
+            (when (String.starts-with? symbol "_carp_lambda_")
+              (Array.aset! &steps i 0)))
         _ ()))
+    (for [i declaration-count n]
+      ;; a body names a closure by the symbol that constructs it, not by its
+      ;; callback, which is `_carp_lambda_` with the same suffix
+      (let-do [closure (Array.unsafe-nth closures (Int.- i declaration-count))
+               symbol (String.append "_carp_closure_"
+                                     &(String.suffix (ClosureFunction.symbol closure)
+                                                     13))]
+        (Map.put! &positions &symbol &i)
+        (Array.aset! &steps i 0)))
     (for [i 0 n]
       (let-do [symbols (the (Array String) [])]
-        (match-ref (Array.unsafe-nth declarations i)
-          (BackendDeclaration.Global _ _ body)
-            (expression-global-symbols! (Box.peek body) &symbols)
-          (BackendDeclaration.Function _ _ _ body)
-            (expression-global-symbols! (Box.peek body) &symbols)
-          _ ())
+        (if (Int.< i declaration-count)
+          (match-ref (Array.unsafe-nth declarations i)
+            (BackendDeclaration.Global _ _ body)
+              (expression-global-symbols! (Box.peek body) &symbols)
+            (BackendDeclaration.Function _ _ _ body)
+              (expression-global-symbols! (Box.peek body) &symbols)
+            _ ())
+          (expression-global-symbols!
+            (Box.peek
+              (ClosureFunction.body
+                (Array.unsafe-nth closures (Int.- i declaration-count))))
+            &symbols))
         (for [j 0 (Array.length &symbols)]
           (match (Map.get-maybe &positions (Array.unsafe-nth &symbols j))
             (Maybe.Just target)
@@ -1626,14 +1830,16 @@ it reads or calls, through called functions.")
                   (unless (Int.= @(Array.unsafe-nth &component-of target) c)
                     (set! depth
                           (Int.max depth
-                                   (Int.inc @(Array.unsafe-nth &depths target)))))))))
+                                   (Int.+ @(Array.unsafe-nth &steps target)
+                                          @(Array.unsafe-nth &depths target)))))))))
           (for [k 0 (Array.length component)]
             (Array.aset! &depths @(Array.unsafe-nth component k) depth)))))
     depths))
 
 (doc global-initializers "renders `carp_init_globals`: it sets `System.args`,
 then assigns each global whose initializer is not a C constant, ordered by
-`global-depths`. Globals in a cycle keep declaration order.")
+`global-depths`. Globals in a cycle keep declaration order. The initializer of a
+unit global runs in the same order, with nothing to assign.")
 (defn global-initializers [module]
   (let-do [result (the (Result Unit BackendError) (Result.Success ()))
            global-indices (the (Array Int) [])
@@ -1644,11 +1850,8 @@ then assigns each global whose initializer is not a C constant, ordered by
            depths (global-depths module)]
     (for [i 0 declaration-count]
       (match-ref (Array.unsafe-nth declarations i)
-        (BackendDeclaration.Global symbol global-type body)
-          (unless (or
-              (constant-global-initializer? (Box.peek body))
-              ;; elided unit globals have no storage to initialize
-              (unit-type? (Box.peek global-type)))
+        (BackendDeclaration.Global _ _ body)
+          (unless (constant-global-initializer? (Box.peek body))
             (let-do [score @(Array.unsafe-nth &depths i)]
               (Array.push-back! &global-indices i)
               (Array.push-back! &scores score)
@@ -1690,11 +1893,16 @@ then assigns each global whose initializer is not a C constant, ordered by
                         (StringBuf.append-str &buffer "  {
 ")
                         (set! result
-                              (append-result! module
-                                              &buffer
-                                              (Box.peek body)
-                                              &destination
-                                              2))
+                              (if (unit-type? (Box.peek signature))
+                                (append-statement! module
+                                                   &buffer
+                                                   (Box.peek body)
+                                                   2)
+                                (append-result! module
+                                                &buffer
+                                                (Box.peek body)
+                                                &destination
+                                                2)))
                         (StringBuf.append-str &buffer "  }
 "))
                     (Result.Error _) ())
@@ -2258,3 +2466,171 @@ source template of `module`.")
     (Result.Success emission)
       (Result.Success @(CTranslationUnit.source &emission))
     (Result.Error error) (Result.Error error)))
+
+(sig foreign-values-of-all!
+     (Fn
+       [(Ref (Array (Box SpecializedExpr)))
+        (Ref (Set String))
+        (Ref (Array (Pair String MonoType)))]
+       ()))
+(sig foreign-values!
+     (Fn
+       [(Ref SpecializedExpr)
+        (Ref (Set String))
+        (Ref (Array (Pair String MonoType)))]
+       ()))
+(defn foreign-values-of-all! [expressions foreign acc]
+  (for [i 0 (Array.length expressions)]
+    (foreign-values! (Box.peek (Array.unsafe-nth expressions i)) foreign acc)))
+
+(doc foreign-values! "adds to `acc` every function of `foreign` that
+`expression` uses as a value, with the type of that use.")
+(defn foreign-values! [expression foreign acc]
+  (match-ref expression
+    (SpecializedExpr.GlobalValue _ type _ _ symbol _)
+      (when (Set.contains? foreign symbol)
+        (match-ref (Box.peek type)
+          (MonoType.Function _ _)
+            (Array.push-back! acc
+                              (Pair.init (String.copy symbol)
+                                         (MonoType.copy (Box.peek type))))
+          _ ()))
+    (SpecializedExpr.ArrayLit _ _ expressions)
+      (foreign-values-of-all! expressions foreign acc)
+    (SpecializedExpr.StaticArrayLit _ _ expressions)
+      (foreign-values-of-all! expressions foreign acc)
+    (SpecializedExpr.Call _ _ callee arguments)
+      (do
+        (foreign-values! (Box.peek callee) foreign acc)
+        (foreign-values-of-all! arguments foreign acc))
+    (SpecializedExpr.GlobalCall _ _ _ _ _ arguments)
+      (foreign-values-of-all! arguments foreign acc)
+    (SpecializedExpr.Do _ _ expressions)
+      (foreign-values-of-all! expressions foreign acc)
+    (SpecializedExpr.If _ _ condition then-branch else-branch)
+      (do
+        (foreign-values! (Box.peek condition) foreign acc)
+        (foreign-values! (Box.peek then-branch) foreign acc)
+        (foreign-values! (Box.peek else-branch) foreign acc))
+    (SpecializedExpr.Let _ _ _ value body)
+      (do
+        (foreign-values! (Box.peek value) foreign acc)
+        (foreign-values! (Box.peek body) foreign acc))
+    (SpecializedExpr.Set _ _ _ value)
+      (foreign-values! (Box.peek value) foreign acc)
+    (SpecializedExpr.While _ _ condition body)
+      (do
+        (foreign-values! (Box.peek condition) foreign acc)
+        (foreign-values! (Box.peek body) foreign acc))
+    (SpecializedExpr.Match _ _ _ scrutinee branches)
+      (do
+        (foreign-values! (Box.peek scrutinee) foreign acc)
+        (for [i 0 (Array.length branches)]
+          (foreign-values!
+            (Box.peek
+              (SpecializedMatchBranch.body (Array.unsafe-nth branches i)))
+            foreign
+            acc)))
+    (SpecializedExpr.Lambda _ _ _ body)
+      (foreign-values! (Box.peek body) foreign acc)
+    (SpecializedExpr.Annotation _ _ inner _)
+      (foreign-values! (Box.peek inner) foreign acc)
+    _ ()))
+
+(doc foreign-values "returns the registered C functions that `module` uses as
+values, with the type of each use.")
+(defn foreign-values [module]
+  (let-do [foreign (the (Set String) (Set.create))
+           values (the (Array (Pair String MonoType)) [])
+           declarations (BackendModule.declarations module)
+           closures (BackendModule.closure-functions module)]
+    (for [i 0 (Array.length declarations)]
+      (match-ref (Array.unsafe-nth declarations i)
+        (BackendDeclaration.Intrinsic symbol _ external)
+          (when (Maybe.just? external) (Set.put! &foreign symbol))
+        _ ()))
+    (unless-do (Set.empty? &foreign)
+      (for [i 0 (Array.length declarations)]
+        (match-ref (Array.unsafe-nth declarations i)
+          (BackendDeclaration.Function _ _ _ body)
+            (foreign-values! (Box.peek body) &foreign &values)
+          (BackendDeclaration.Global _ _ body)
+            (foreign-values! (Box.peek body) &foreign &values)
+          _ ()))
+      (for [i 0 (Array.length closures)]
+        (foreign-values!
+          (Box.peek (ClosureFunction.body (Array.unsafe-nth closures i)))
+          &foreign
+          &values))
+      (foreign-values-of-all! (BackendModule.roots module) &foreign &values))
+    values))
+
+(doc foreign-caller-definition "renders the C function `name`. It has the type
+`signature` and calls the C function `symbol`.")
+(defn foreign-caller-definition [name symbol signature]
+  (match-ref signature
+    (MonoType.Function arguments return-type)
+      (match (do
+          (CBackend.begin-function! true)
+          (callable-prototype-with "static " name signature &[]))
+        (Result.Success rendered)
+          (let-do [passed (the (Array String) [])]
+            (for [i 0 (Array.length arguments)]
+              (unless (unit-type? (Box.peek (Array.unsafe-nth arguments i)))
+                (Array.push-back! &passed (fmt "arg%d" i))))
+            (Result.Success
+              (fmt
+                "%s { %sCARP_FOREIGN_CALLEE(%s, %s)(%s); }"
+                &(String.byte-slice &rendered
+                                    0
+                                    (Int.dec (String.length &rendered)))
+                (if (unit-type? (Box.peek return-type)) "" "return ")
+                &(sanitize symbol)
+                name
+                &(String.join ", " &passed))))
+        (Result.Error error) (Result.Error error))
+    _
+      (Result.Error
+        (BackendError.init @"registered function has a non-function signature"))))
+
+(doc foreign-callers "renders a C function for every registered C function that
+`module` uses as a value. It has the registered type and calls the C function by
+name, so the C compiler converts and promotes the arguments as the function's own
+prototype asks for, as in a direct call.
+
+`CARP_FOREIGN_CALLBACK` picks what a value points to. That is the C name itself
+if it has the registered type, and if it is only an address, such as `NULL` or
+`SIG_IGN`: C compares such an address and never calls it. `CARP_FOREIGN_CALLEE`
+gives a name without a function type the registered one, so that its caller
+compiles.")
+(defn foreign-callers [module]
+  (let-do [result (the (Result Unit BackendError) (Result.Success ()))
+           buffer (StringBuf.create)
+           defined (the (Set String) (Set.create))
+           values (foreign-values module)]
+    (unless (Array.empty? &values)
+      (StringBuf.append-str &buffer
+                            "#define CARP_FOREIGN_CALLBACK(name, caller) _Generic((name), \\
+  __typeof__(&caller): (void*)(name), void*: (void*)(name), int: (void*)(name), \\
+  default: __builtin_choose_expr(__builtin_constant_p(name), (void*)(name), (void*)caller))
+#define CARP_FOREIGN_CALLEE(name, caller) _Generic((name), \\
+  void*: (__typeof__(&caller))(name), int: (__typeof__(&caller))(name), default: (name))"))
+    (for [i 0 (Array.length &values)]
+      (let [value (Array.unsafe-nth &values i)
+            name (foreign-caller (Pair.a value) (Pair.b value))]
+        (match-ref &result
+          (Result.Success _)
+            (unless-do (Set.contains? &defined &name)
+              (Set.put! &defined &name)
+              (match (foreign-caller-definition &name
+                                                (Pair.a value)
+                                                (Pair.b value))
+                (Result.Success rendered)
+                  (do
+                    (StringBuf.append-char &buffer \newline)
+                    (StringBuf.append-str &buffer &rendered))
+                (Result.Error error) (set! result (Result.Error error))))
+          (Result.Error _) ())))
+    (match result
+      (Result.Success _) (Result.Success (StringBuf.into-string buffer))
+      (Result.Error error) (Result.Error error))))

@@ -84,11 +84,15 @@ lowering decisions worth knowing:
   inspection environments retain their own layout facts.
 - aggregates cross the llvm/c call boundary through generated pointer-only
   wrappers: a c-native callee (template or header-backed registered function)
-  whose signature moves an aggregate by value gets a `<symbol>_carpabi`
-  wrapper in the shim — every parameter arrives by pointer, results leave
-  through an out-pointer — so the c compiler performs all aggregate abi
-  coercions on its side. the llvm side spills arguments to entry-block slots
-  and calls the wrapper. llvm-to-llvm calls pass aggregates directly.
+  whose signature moves an aggregate by value gets a wrapper in the shim —
+  every parameter arrives by pointer, results leave through an out-pointer — so
+  the c compiler performs all aggregate abi coercions on its side. the llvm side
+  spills arguments to entry-block slots and calls the wrapper. llvm-to-llvm calls
+  pass aggregates directly.
+- the wrapper of a template is `<symbol>_carpabi`. a c function can be registered
+  under several names, also with different signatures, so its wrappers are
+  `<symbol>_carpabi_<signature>`. names with the same signature share one, and a
+  later cell of a session uses the one that an earlier cell published.
 - a name bound with `register` can be a c macro, and a macro has no symbol. most
   macros are in system headers, so only the preprocessor knows them. a call to a
   macro goes through a wrapper in the shim, `<symbol>_carpmacro_<signature>`,
@@ -99,6 +103,12 @@ lowering decisions worth knowing:
   `(void*)<symbol>`. a name that is both a function and a macro is called as the
   macro, as in c, and its value is the function, so a variadic one uses its
   fixed-arity function.
+- a registered value that is not a function is read through a getter in the shim,
+  because its c text can be any expression, such as `-1` or `(1 + 2)`, and has no
+  symbol then. the getter is called `<name>_carpvalue`, and `<name>` is the
+  `CAbi.mangle` of the text and the type. so two texts never share a getter, and
+  neither does one text that is registered at two types. an aggregate leaves
+  through an out-pointer. a value of type `()` is not read at all.
 - a registered function or macro takes a function as a plain c function pointer,
   so its wrapper passes on the `callback` of the `Lambda`. the wrapper of a
   template passes the whole `Lambda`. the callback of a function that moves an
@@ -109,13 +119,15 @@ lowering decisions worth knowing:
   lower to address-of (with pre-scanned slots for addressable locals) and
   loads, and the `__carp_array_free` sentinel lowers to `free` of the backing
   data. array literals malloc their data and build `{ len, capacity, data }`;
-  `Array.unsafe-nth` and `Array.length` lower inline.
+  `Array.unsafe-nth` and `Array.length` lower inline. the plan has no call for
+  the value that `StaticArray.aset!` or `field-set!` overwrites, so the emitter
+  deletes it at the write (`llvm-delete-in-place!`), after the new value is
+  evaluated.
 - `()` and a reference to it have no storage (`CAbi.storage-free?`), as in the c
   backend. parameters, arguments, results, members and closure environments leave
   them out, and `ref` and `deref` between the two run their operand and yield
-  nothing. a reference to a reference to `()` is a pointer, which the c backend
-  cannot express. here `ref` makes it a null pointer, because reading through it
-  loads nothing.
+  nothing. a reference to a reference to `()` is a pointer in both. `ref` makes
+  it a null pointer, because reading through it loads nothing.
 - `set!`-targeted binders get entry-block alloca slots (found by a pre-scan),
   so mem2reg can promote them; every other binder stays ssa. global reads and
   writes go through the mangled global (`CAbi.mangle` + `CAbi.identifier`,
