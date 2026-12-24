@@ -1,0 +1,231 @@
+(load "../carp-session-jit.carp")
+(load "Test.carp")
+(Project.no-echo)
+(use-all Test)
+
+(defn core-dir []
+  (match (IO.getenv "CARP_DIR")
+    (Maybe.Just root)
+      (if (String.ends-with? &root "/core") root (String.append &root "/core"))
+    (Maybe.Nothing) @"../../../carp/core"))
+
+(def declarations @"(register local-static (Fn [Int] Int) \"local_static\")
+(register static-inline (Fn [Int] Int) \"local_static_inline\")
+(register only-inline (Fn [Int] Int) \"local_inline\")
+(register extern-inline (Fn [Int] Int) \"shared_inline\")
+(register pointer (Fn [Int] Int) \"local_pointer\")
+(register shared-pointer (Fn [Int] Int) \"shared_pointer\")
+(register shared (Fn [Int] Int) \"shared_function\")
+(register weak (Fn [Int] Int) \"shared_weak\")
+(register from-library (Fn [Int] Int) \"abs\")
+(register undeclared (Fn [Int] Int) \"local_undeclared\")
+(register next (Fn [] Int) \"local_next\")
+(register next-shared (Fn [] Int) \"shared_next\")
+(register current-shared (Fn [] Int) \"shared_current\")
+")
+
+(def uses @"(local-static 1)
+(static-inline 1)
+(only-inline 1)
+(extern-inline 1)
+(pointer 1)
+(shared-pointer 1)
+(shared 1)
+(weak 1)
+(from-library 1)
+(undeclared 1)
+(next)")
+
+(def header @"#include <stdlib.h>
+static int local_static(int x) { return 2 * x; }
+static inline int local_static_inline(int x) { return 3 * x; }
+inline int local_inline(int x) { return 4 * x; }
+inline int shared_inline(int x) { return 5 * x; }
+extern int shared_inline(int x);
+static int (*local_pointer)(int) = local_static;
+int (*shared_pointer)(int) = local_static;
+static int local_helper(int x) { return x; }
+int shared_function(int x) { return local_helper(x); }
+__attribute__((weak)) int shared_weak(int x) { return x; }
+static int local_count;
+static int local_next(void) { return ++local_count; }
+int shared_count;
+static int shared_next(void) { return ++shared_count; }
+static int shared_current(void) { return shared_count; }")
+
+(defn query [backend flags cache]
+  (let [target (LLVM.default-target-triple)]
+    (ForeignLayouts.query backend &target &(core-dir) flags "/tmp" cache)))
+
+; the names that the probe says no symbol stands for
+(defn local-names [cache]
+  (let-do [found (the (Array String) [])
+           names [@"local_static"
+                  @"local_static_inline"
+                  @"local_inline"
+                  @"shared_inline"
+                  @"local_pointer"
+                  @"shared_pointer"
+                  @"shared_function"
+                  @"shared_weak"
+                  @"abs"
+                  @"local_undeclared"
+                  @"local_next"
+                  @"local_helper"]
+           locals (ForeignLayouts.local-functions cache)]
+    (for [i 0 (Array.length &names)]
+      (let [name (Array.unsafe-nth &names i)]
+        (when (Array.contains? &locals name) (Array.push-back! &found @name))))
+    found))
+
+; the ir of `backend`, or the emission errors
+(defn emitted [backend cache]
+  (let-do [_init (ignore (LLVM.initialize-native-target))
+           ctx (LLVM.context-create)
+           builder (LLVM.builder-create ctx)
+           mod (LLVM.module-create (String.cstr &@"local") ctx)
+           triple (LLVM.default-target-triple)
+           machine (LLVM.create-target-machine
+             (LLVM.target-from-triple (String.cstr &triple))
+             (String.cstr &triple)
+             (String.cstr &@"")
+             (String.cstr &@"")
+             LLVM.codegen-level-default
+             LLVM.reloc-pic
+             LLVM.codemodel-default)
+           result (match (LLVMBackend.emit-module-with-layouts ctx
+                                                               builder
+                                                               mod
+                                                               (LLVM.create-target-data-layout machine)
+                                                               backend
+                                                               cache)
+             (Result.Error error) error
+             (Result.Success _) (LLVM.print-module mod))]
+    (LLVM.builder-dispose builder)
+    (LLVM.module-dispose mod)
+    (LLVM.context-dispose ctx)
+    (LLVM.dispose-target-machine machine)
+    result))
+
+(defn calls? [ir name]
+  (String.contains-string? ir &(String.concat &[@"call i32 @" @name @"("])))
+
+(defn query-scenario [flags]
+  (match (CarpCompiler.lower-source &(String.append &declarations &uses))
+    (Result.Error error)
+      (do (IO.errorln &(CompileError.render &error)) (Pair.init [] @""))
+    (Result.Success backend)
+      (do
+        (Array.push-back! (BackendModule.system-includes &backend) @&header)
+        (match (query &backend flags &(ForeignLayouts.empty-cache))
+          (Result.Error error) (do (IO.errorln &error) (Pair.init [] @""))
+          (Result.Success cache)
+            (Pair.init (local-names &cache) (emitted &backend &cache))))))
+
+(defn run-cell [jit session source]
+  (match (SessionJit.run-cell jit
+                              session
+                              &(SourceInput.init @"local:cell" @source))
+    (Result.Error error) (do (IO.errorln (Diagnostic.message &error)) -1)
+    (Result.Success value) value))
+
+(defn upsert [jit session id source]
+  (match (SessionJit.upsert-input jit session &(SourceInput.init @id @source))
+    (Result.Error error) (IO.errorln (Diagnostic.message &error))
+    (Result.Success _) ()))
+
+(defn cell-results []
+  (let-do [results (the (Array Int) [])
+           dir (core-dir)]
+    (match (Session.create &dir)
+      (Result.Error error) (IO.errorln (Diagnostic.message &error))
+      (Result.Success session)
+        (let-do [jit (SessionJit.create &dir "/tmp")
+                 literal (Surface.render
+                   &(SurfaceNode.init
+                     (SurfaceSpan.init (Info.init 0 1 1)
+                                       (Info.init 0 1 1)
+                                       (no-source)
+                                       (Maybe.Nothing))
+                     (SurfaceForm.StringLit @&header)))
+                 cells [@"(local-static 4)"
+                        @"(local-static 5)"
+                        @"(static-inline 4)"
+                        @"(pointer 6)"
+                        @"(shared-pointer 7)"
+                        @"(shared 8)"
+                        @"(apply-to local-static 9)"
+                        @"(apply-to local-static 10)"
+                        ; the calls of one function share its state
+                        @"(next)"
+                        @"(next)"
+                        ; and all functions share a variable that has a symbol
+                        @"(next-shared)"
+                        @"(next-shared)"
+                        @"(current-shared)"]]
+          (upsert &jit
+                  &session
+                  "local:declarations"
+                  &(fmt "(Unsafe.preproc (Unsafe.emit-c %s))
+%s
+(defn apply-to [f n] (f n))" &literal &declarations))
+          (for [i 0 (Array.length &cells)]
+            (Array.push-back! &results
+                              (run-cell &jit
+                                        &session
+                                        (Array.unsafe-nth &cells i))))
+          ; a name that only a later cell registers
+          (upsert &jit
+                  &session
+                  "local:later"
+                  "(register helper (Fn [Int] Int) \"local_helper\")")
+          (Array.push-back! &results (run-cell &jit &session "(helper 11)"))
+          (Array.push-back! &results (run-cell &jit &session "(local-static 6)"))
+          (SessionJit.dispose &jit)))
+    results))
+
+(def plain (query-scenario &[]))
+(def optimized (query-scenario &[@"-O2"]))
+
+(deftest test
+  (assert-equal test
+    &[@"local_static"
+      @"local_static_inline"
+      @"local_pointer"
+      @"shared_pointer"
+      @"local_next"
+      @"local_helper"]
+    (Pair.a &plain)
+    "a query finds the functions that no symbol stands for")
+  ; without optimization nothing is inlined, and c needs a symbol as well
+  (assert-equal test
+    &[@"local_static"
+      @"local_static_inline"
+      @"local_inline"
+      @"local_pointer"
+      @"shared_pointer"
+      @"local_next"
+      @"local_helper"]
+    (Pair.a &optimized)
+    "an inline function without an external definition is local if c inlines it")
+  (assert-true test
+    (and
+      (calls? (Pair.b &plain) "shared_function")
+      (and (calls? (Pair.b &plain) "shared_weak")
+           (and (calls? (Pair.b &plain) "shared_inline")
+                (and (calls? (Pair.b &plain) "abs")
+                     (calls? (Pair.b &plain) "local_undeclared")))))
+    "functions that have a symbol are called directly")
+  (assert-false test
+    (or
+      (calls? (Pair.b &optimized) "local_static")
+      (or
+        (calls? (Pair.b &optimized) "local_inline")
+        (or
+          (calls? (Pair.b &optimized) "shared_pointer")
+          (calls? (Pair.b &optimized) "local_next"))))
+    "other functions are not called directly")
+  (assert-equal test
+    &[8 10 12 12 14 8 18 20 1 2 1 2 2 11 12]
+    &(cell-results)
+    "cells call local functions and use them as values, also in later cells"))
