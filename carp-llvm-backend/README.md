@@ -95,7 +95,10 @@ lowering decisions worth knowing:
   lower to address-of (with pre-scanned slots for addressable locals) and
   loads, and the `__carp_array_free` sentinel lowers to `free` of the backing
   data. array literals malloc their data and build `{ len, capacity, data }`;
-  `Array.unsafe-nth` and `Array.length` lower inline.
+  `Array.unsafe-nth` and `Array.length` lower inline. the plan has no call for
+  the value that `StaticArray.aset!` or `field-set!` overwrites, so the emitter
+  deletes it at the write (`llvm-delete-in-place!`), after the new value is
+  evaluated.
 - `()` and a reference to it have no storage (`CAbi.storage-free?`), as in the c
   backend. parameters, arguments, results, members and closure environments leave
   them out, and `ref` and `deref` between the two run their operand and yield

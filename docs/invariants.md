@@ -533,6 +533,15 @@ what calling the template means.
 overrides the deep template for the array field of every derived deleter.
 there is no diagnostic. it shows only as leaked memory (see 15).
 
+**values that are replaced.** `StaticArray.aset!` and `field-set!` delete the
+value they overwrite, but the ownership plan inserts no call for it.
+`collect-into!` in carp-ownership only demands the deleter of its type. each
+backend deletes the old value in its own arm, after the new one is evaluated,
+because that can be made from the old one. an arm that only stores leaks the old
+value, without a diagnostic. the uninitialized setters have no old value.
+`static-array-set.carp` and `field-set.carp` in `carp-llvm-backend/test/memory`
+check this with both backends.
+
 **elements without storage.** `()` and a reference to it have no c value
 (`CAbi.storage-free?`), so a primitive on an array of them must not read, write
 or pass on an element. the operands still run, the length still changes, and an
