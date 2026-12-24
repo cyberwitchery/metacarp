@@ -90,6 +90,28 @@
 (defn run [] (let [g (the (G Bool) (G.GB))] (prn &g)))
 (run)"]))))))
 
+;; a derived `str` leaves out a member of type `()`, also one that is only `()`
+;; in an instance, so none of them needs a `prn` for `()` (#183)
+(defn derived-str-leaves-unit-members-out? []
+  (match (CarpCompiler.compile-source "(defmodule String
+  (register join (Fn [(Ref (Array String))] String) \"join\")
+  (sig concat (Fn [(Ref (Array String))] String))
+  (defn concat [parts] (join parts))
+  (register copy (Fn [(Ref String)] String) \"String_copy\")
+  (implements copy String.copy))
+(deftype (Both a b) [x a y b])
+(deftype Plain [x () y ()])
+(deftype Pick (First [()]) (Second [() ()]))
+(defn run []
+  (let [plain (str &(Both.init (Plain.init () ()) ()))
+        pick (str &(Both.init () (Pick.First ())))]
+    (prn &(Both.init () ()))))
+(run)") (Result.Success c)
+      (and (contains-text? &c "\"(Both\"")
+           (and (contains-text? &c "\"(Plain\"")
+                (contains-text? &c "\"(Second\""))) (Result.Error error)
+      (do (IO.println (CompileError.message &error)) false)))
+
 ;; a module that registers an accessor name itself keeps its own c: the
 ;; generated accessor must not replace a registered or templated builtin.
 (defn registered-accessor-name-keeps-its-own-c? []
@@ -125,6 +147,31 @@
                               &dir)))
                  (Maybe.Nothing) false)
              (Result.Error _) false)) (Result.Error error)
+      (do (IO.println (CompileError.message &error)) false)))
+
+;; a reference to a reference to `()` is a pointer, though what it refers to has
+;; no address: borrowed, bound by reference and read from an array, it is a value
+;; the emitted C can pass on (#187)
+(defn reference-to-a-unit-reference-compiles? []
+  (match (CarpCompiler.compile-source "(deftype (Opt a) (Some [a]) (None []))
+(defn takes [x] ())
+(defn peek [o] (match-ref o (Opt.Some x) (takes x) _ ()))
+(defn main []
+  (let [u () r &u s &r xs [r r]]
+    (do (takes &&()) (takes s) (takes &s)
+        (peek &(the (Opt (Ref () q)) (Opt.Some r)))
+        (takes (Array.unsafe-nth &xs 1)))))") (Result.Success c)
+      (match (IO.write-file &c "nested-unit-reference.c")
+        (Result.Success _)
+          (match (IO.getenv "CARP_DIR")
+            (Maybe.Just dir)
+              (Int.= 0
+                     (System.system
+                       &(fmt
+                         "clang -fsyntax-only -I %s/core nested-unit-reference.c"
+                         &dir)))
+            (Maybe.Nothing) false)
+        (Result.Error _) false) (Result.Error error)
       (do (IO.println (CompileError.message &error)) false)))
 
 ;; a field of type `()`, or of a reference to it, has no member in the C struct:
@@ -317,16 +364,14 @@
   (match (Surface.parse "(load \"git@host:org/coll@1.0\" \"deque.carp\")
 (load \"git@host:org/coll@1.0\" \"queue.carp\")
 (load \"local.carp\" \"ignored.carp\")") (Result.Success m)
-      (let [targets (collect-load-targets (SurfaceModule.forms &m))]
-        (and (Int.= 3 (Array.length &targets))
-             (and
-               (= (Array.unsafe-nth &targets 0)
-                  "git@host:org/coll@1.0 deque.carp")
-               (and
-                 (= (Array.unsafe-nth &targets 1)
-                    "git@host:org/coll@1.0 queue.carp")
-                 (= (Array.unsafe-nth &targets 2) "local.carp"))))) (Result.Error _)
-      false))
+      (=
+        &(Array.copy-map
+          &(fn [form]
+            (Maybe.from (ModuleLoader.loaded-path (Box.peek form)) @""))
+          (SurfaceModule.forms &m))
+        &[@"git@host:org/coll@1.0 deque.carp"
+          @"git@host:org/coll@1.0 queue.carp"
+          @"local.carp"]) (Result.Error _) false))
 
 (defn splices-a-named-file-of-a-git-checkout? []
   (let [sources [(ModuleSource.init (String.copy "root.carp")
@@ -1381,6 +1426,69 @@ answer")
         (and (Int.>= x-at 0) (Int.< x-at z-at)))
     (Result.Error _) false))
 
+(def unit-global-source "(register note (Fn [Int] ()) \"note\")
+(def noted (note 1))
+(def again noted)
+(defn answer [] (do noted 42))")
+
+(defn runs-the-initializer-of-a-unit-global? []
+  ;; `noted` has no storage, so nothing may declare or name it, but `note` runs
+  (let-do [symbol (CAbi.mangle "noted" &(Type.unit))
+           runs? (fn [compiled]
+             (match compiled
+               (Result.Success c)
+                 (and (contains-text? &c "    note(1);")
+                      (not (contains-text? &c &symbol)))
+               (Result.Error _) false))]
+    (and
+      (runs? (CarpCompiler.compile-source &(String.append unit-global-source "
+(answer)")))
+      (runs? (library-roots-result unit-global-source &[@"answer"])))))
+
+(defn orders-a-global-after-what-it-sets? []
+  ;; `x` calls a function, so it is deeper than a `set!` that only counts what
+  ;; its value reads, and its initializer would overwrite the 7
+  (match (CarpCompiler.compile-source "(register mk (Fn [] Int) \"mk\")
+(defn early [] (mk))
+(def x (early))
+(def y (set! x 7))
+(defn use-it [] x)
+(use-it)") (Result.Success c)
+      (let [x-at (String.index-of-string &c "C1_x__I = C5_early")
+            y-at (String.index-of-string &c "C1_x__I = 7;")]
+        (and (Int.>= x-at 0) (Int.< x-at y-at))) (Result.Error _) false))
+
+(defn orders-a-global-after-what-its-closures-read? []
+  ;; `y` calls the closure in `f`, which reads `x`
+  (match (CarpCompiler.compile-source "(register mk (Fn [] Int) \"mk\")
+(register plus (Fn [Int Int] Int) \"plus\")
+(defn early [] (mk))
+(defn later [] (early))
+(def x (later))
+(def f (let [k (mk)] (fn [] (plus k x))))
+(def y (f))
+(defn use-it [] y)
+(use-it)") (Result.Success c)
+      (let [x-at (String.index-of-string &c "C1_x__I = ")
+            y-at (String.index-of-string &c "C1_y__I = ")]
+        (and (Int.>= x-at 0) (Int.< x-at y-at))) (Result.Error _) false))
+
+(defn counts-a-lambda-as-part-of-its-global? []
+  ;; `a` and `b` call a lambda and `c` does not, but no lambda reads a global:
+  ;; as in the reference, all three have the same depth and keep their order
+  (match (CarpCompiler.compile-source "(register mk (Fn [] Int) \"mk\")
+(register plus (Fn [Int Int] Int) \"plus\")
+(def a ((fn [] (mk))))
+(def b (let [k (mk)] ((fn [] (plus k 1)))))
+(def c (mk))
+(defn use-it [] (plus a (plus b c)))
+(use-it)") (Result.Success c)
+      (let [a-at (String.index-of-string &c "C1_a__I = ")
+            b-at (String.index-of-string &c "C1_b__I = ")
+            c-at (String.index-of-string &c "C1_c__I = ")]
+        (and (Int.>= a-at 0) (and (Int.< a-at b-at) (Int.< b-at c-at)))) (Result.Error _)
+      false))
+
 (defn records-a-flag-a-top-level-when-selects? []
   ;; the reference evaluates what a top-level macro expands to at the top
   ;; level: `when` becomes an `if`, which picks its branch at compile time, and
@@ -1397,6 +1505,16 @@ answer")
          (and
            (Array.contains? &flags "-DCARP_WHEN_TAKEN")
            (not (Array.contains? &flags "-DCARP_WHEN_SKIPPED"))))))
+
+(defn evaluates-the-argument-of-a-build-command? []
+  ;; at top level only a string literal used to register, and any other argument
+  ;; was dropped with the command
+  (let-do [compiled (CarpCompiler.compile-source "(defdynamic name \"CARP_COMPUTED\")
+(add-cflag (str \"-D\" name))
+(defn f [] 0)
+(f)")
+           flags (CtEval.collected-cflags)]
+    (and (Result.success? &compiled) (Array.contains? &flags "-DCARP_COMPUTED"))))
 
 (defn reads-back-the-project-configuration? []
   ;; `Project.config` used to do nothing and `get-config` answered fixed
@@ -1487,6 +1605,13 @@ answer")
       (inspect x))))
 (bad)") "root.carp:13:16: ownership: in `bad`: a borrow of `a` is used after `a` goes out of scope"))
 
+;; a `match-ref` with a variable for its pattern borrows like a `let` does
+(defn locates-a-returned-match-binding? []
+  (locates-diagnostic? &(String.append widget-prelude "(defn bad []
+  (let [w (make-widget)]
+    (match-ref &w x x)))
+(bad)") "root.carp:9:21: ownership: in `bad`: a reference to `w` is returned, but `w` dies on return"))
+
 (defn locates-a-returned-temporary? []
   (locates-diagnostic? &(String.append widget-prelude "(defn bad []
   (do () &(make-widget)))
@@ -1495,6 +1620,23 @@ answer")
 (defn locates-a-compile-time-arity-error? []
   (locates-diagnostic? "(defndynamic f [x] x)
 (f 1 2 3)" "root.carp:2:1: expand: `f` takes 1 argument, got 3"))
+
+(defn locates-a-builtin-arity-error? []
+  (locates-diagnostic? "(defmacro sum [] (+ 1 2 3))
+(defn f [] (sum))
+(f)" "root.carp:2:12: expand: while expanding macro `sum`: `+` takes 2 arguments, got 3"))
+
+(defn locates-a-build-command-arity-error? []
+  (and
+    (locates-diagnostic? "(add-cflag \"-DA\" \"-DB\")"
+                         "root.carp:1:1: expand: `add-cflag` takes 1 argument, got 2")
+    (locates-diagnostic? "(add-pkg)"
+                         "root.carp:1:1: expand: `add-pkg` takes 1 argument, got 0")))
+
+(defn locates-a-constructor-pattern-on-a-unit? []
+  (locates-diagnostic? "(deftype Opt (Some [Int]) (None []))
+(defn f [] (match () (Opt.Some x) x _ 2))
+(f)" "root.carp:2:12: infer: in function `f`: cannot unify `Opt` with `Unit`"))
 
 (defn locates-an-unsupported-pattern? []
   (locates-diagnostic? "(deftype Opt (Some [Int]) (None []))
@@ -1829,6 +1971,9 @@ answer")
     (reference-to-unit-has-no-storage?)
     "a reference to unit is erased like unit and its C compiles")
   (assert-true t
+    (reference-to-a-unit-reference-compiles?)
+    "a reference to a reference to unit is a pointer and its C compiles")
+  (assert-true t
     (setter-of-a-unit-field-writes-nothing?)
     "the setter of a unit field writes nothing and its C compiles")
   (assert-true t
@@ -1846,6 +1991,9 @@ answer")
   (assert-true t
     (own-str-keeps-the-derived-prn?)
     "a user-written str keeps the derived prn")
+  (assert-true t
+    (derived-str-leaves-unit-members-out?)
+    "a derived str leaves unit members out")
   (assert-true t
     (missing-accessor-builtin-fails-derivation?)
     "an accessor without its builtin fails derivation, not the c link")
@@ -1962,6 +2110,9 @@ answer")
     (records-a-flag-a-top-level-when-selects?)
     "a command a top-level when selects runs at compile time")
   (assert-true t
+    (evaluates-the-argument-of-a-build-command?)
+    "a top-level build command evaluates its argument")
+  (assert-true t
     (reads-back-the-project-configuration?)
     "Project.config is recorded and Project.get-config reads it back")
   (assert-true t
@@ -1977,11 +2128,23 @@ answer")
     (locates-a-borrow-used-after-its-scope?)
     "a borrow used after its owner's scope is reported as such, at the use")
   (assert-true t
+    (locates-a-returned-match-binding?)
+    "a returned variable of a match-ref on a local is reported at the variable")
+  (assert-true t
     (locates-a-returned-temporary?)
     "a returned reference to a temporary is reported at the reference")
   (assert-true t
     (locates-a-compile-time-arity-error?)
     "a compile-time arity error names the function and the counts")
+  (assert-true t
+    (locates-a-builtin-arity-error?)
+    "a builtin with too many arguments is reported with its name and the counts")
+  (assert-true t
+    (locates-a-build-command-arity-error?)
+    "a top-level build command with a wrong number of arguments is rejected")
+  (assert-true t
+    (locates-a-constructor-pattern-on-a-unit?)
+    "a constructor pattern on `()` is a type error at the match")
   (assert-true t
     (locates-an-unsupported-pattern?)
     "an unsupported pattern is shown and located")
@@ -2009,6 +2172,18 @@ answer")
   (assert-true t
     (orders-a-global-after-what-its-functions-read?)
     "a global initializes after what its called functions read")
+  (assert-true t
+    (runs-the-initializer-of-a-unit-global?)
+    "the initializer of a global of type unit runs and the global has no storage")
+  (assert-true t
+    (orders-a-global-after-what-it-sets?)
+    "a global that sets another initializes after it")
+  (assert-true t
+    (orders-a-global-after-what-its-closures-read?)
+    "a global initializes after what the closures it calls read")
+  (assert-true t
+    (counts-a-lambda-as-part-of-its-global?)
+    "a lambda does not move the global it is written in behind others")
   (assert-true t
     (types-a-field-mutator-by-its-field?)
     "a field mutator's value is typed by the field")

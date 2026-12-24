@@ -11,13 +11,18 @@ its type and `offset` its byte offset.")
    alignment Int
    fields (Array ForeignFieldLayout)])
 (doc ForeignFunction "is what the C headers say about the function `name`:
-whether it is `variadic`, and the `types` that clang gives its result and its
-parameters, in this order. They are LLVM types. A parameter also has the
-attributes that change how it is passed, as in `i8 signext`. `types` is empty if
-the headers do not declare the function.")
-(deftype ForeignFunction [name String
-                          variadic Bool
-                          types (Array String)])
+whether it is `variadic`, whether it is `local`, and the `types` that clang gives
+its result and its parameters, in this order. A local function is `static` or
+`inline`, or a variable that points to a function. No symbol stands for it, so
+only C code that includes the headers can call it. The types are LLVM types. A
+parameter also has the attributes that change how it is passed, as in
+`i8 signext`. `types` is empty if the headers do not declare the function, or
+declare a variable.")
+(deftype ForeignFunction
+  [name String
+   variadic Bool
+   local Bool
+   types (Array String)])
 (doc ForeignLayoutCache "holds what the C headers say about types and functions,
 and what it was computed from. `source` is the probe source of the types,
 `target` the target triple, `core` the Core directory, `flags` the C flags and
@@ -34,7 +39,8 @@ functions and `macros` the names of all macros.")
    macros (Set String)])
 
 (doc ForeignLayouts "computes the layouts of C types for the target, and finds
-out what the prototypes of C functions are and which C names are macros.")
+out what the prototypes of C functions are, which of them have no symbol, and
+which C names are macros.")
 (defmodule ForeignLayouts
   (doc empty-cache "returns an empty layout cache.")
   (defn empty-cache []
@@ -74,6 +80,18 @@ use, found with Homebrew on macOS and `llvm-config` elsewhere.")
   (private variadic-type?)
   (hidden variadic-type?)
   (register variadic-type? (Fn [LLVMType] Int) "LLVMIsFunctionVarArg")
+  (private function-value)
+  (hidden function-value)
+  (register function-value (Fn [LLVMValue] LLVMValue) "LLVMIsAFunction")
+  (private linkage)
+  (hidden linkage)
+  (register linkage (Fn [LLVMValue] Int) "LLVMGetLinkage")
+  (private internal-linkage)
+  (hidden internal-linkage)
+  (register internal-linkage Int "LLVMInternalLinkage")
+  (private inline-linkage)
+  (hidden inline-linkage)
+  (register inline-linkage Int "LLVMAvailableExternallyLinkage")
   (private result-type)
   (hidden result-type)
   (register result-type (Fn [LLVMType] LLVMType) "LLVMGetReturnType")
@@ -369,7 +387,8 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
       names))
 
   ;; gives a declaration the type of each name, and uses it so that it is in the
-  ;; IR. every name has a line of its own, which `reject-names!` relies on.
+  ;; IR. a second variable holds what the name itself stands for. every name has a
+  ;; line of its own, which `reject-names!` relies on.
   (private function-source)
   (hidden function-source)
   (defn function-source [names]
@@ -380,11 +399,13 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
           (unless (String.empty? name)
             (StringBuf.append-str &buffer
                                   &(fmt
-                                    "extern __typeof__(%s) metacarp_function_%d; void* metacarp_use_%d = (void*)&metacarp_function_%d;"
+                                    "extern __typeof__(%s) metacarp_function_%d; void* metacarp_use_%d = (void*)&metacarp_function_%d; void* metacarp_address_%d = (void*)&%s;"
                                     name
                                     i
                                     i
-                                    i)))
+                                    i
+                                    i
+                                    name)))
           (StringBuf.append-char &buffer \newline)))
       (StringBuf.into-string buffer)))
 
@@ -411,6 +432,17 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
                   (Array.aset! names (Int.dec number) @""))))))
       rejected))
 
+  ;; whether a symbol stands for the function `value`. a definition that is only
+  ;; there to be inlined may have none.
+  (private symbol?)
+  (hidden symbol?)
+  (defn symbol? [value]
+    (and
+      (not (LLVM.value-null? (function-value value)))
+      (not
+        (or (Int.= (linkage value) internal-linkage)
+            (Int.= (linkage value) inline-linkage)))))
+
   ;; the `types` of a `ForeignFunction` for the LLVM function `function`
   (private function-types)
   (hidden function-types)
@@ -433,13 +465,14 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
   ;; a variadic function has a named parameter
   (private foreign-function)
   (hidden foreign-function)
-  (defn foreign-function [name function]
+  (defn foreign-function [name function local]
     (if (LLVM.value-null? function)
-      (ForeignFunction.init name false [])
+      (ForeignFunction.init name false local [])
       (let [signature (function-type function)]
         (ForeignFunction.init name
                               (and (Int./= 0 (variadic-type? signature))
                                    (Int.> (parameter-count signature) 0))
+                              local
                               (function-types function)))))
 
   (private read-functions)
@@ -448,18 +481,28 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
     (let-do [functions (the (Array ForeignFunction) [])
              function (first-function mod)]
       (for [i 0 (Array.length names)]
-        (Array.push-back! &functions
-                          (foreign-function @(Array.unsafe-nth names i)
-                                            (LLVM.get-named-function mod
-                                                                     (String.cstr &(fmt "metacarp_function_%d"
-                                                                                        i))))))
+        (let [address (LLVM.get-named-global mod
+                                             (String.cstr &(fmt "metacarp_address_%d"
+                                                                i)))]
+          (Array.push-back! &functions
+                            (foreign-function @(Array.unsafe-nth names i)
+                                              (LLVM.get-named-function mod
+                                                                       (String.cstr &(fmt "metacarp_function_%d"
+                                                                                          i)))
+                                              ;; nothing is known about a name
+                                              ;; without a declaration
+                                              (and (not (LLVM.value-null? address))
+                                                   (not (symbol? (initializer address))))))))
       ;; the headers define Core's runtime. recording what they define means
       ;; that a JIT cell that uses more of it needs no query of its own
       (while-do (not (LLVM.value-null? function))
         (when (Int.= 0 (declaration? function))
           (let [name (String.from-cstr (value-name function))]
             (unless (Array.contains? names &name)
-              (Array.push-back! &functions (foreign-function name function)))))
+              (Array.push-back! &functions
+                                (foreign-function name
+                                                  function
+                                                  (not (symbol? function)))))))
         (set! function (next-function function)))
       functions))
 
@@ -608,9 +651,10 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
   (hidden compile-probe)
   (defn compile-probe [backend types source names target core flags scratch]
     ;; sanitizers instrument storage without changing layout, and their padded
-    ;; globals hide the constants
-    (let [arguments (fmt "-S -emit-llvm -O0 %s -fno-sanitize=all"
-                         &(String.join " " flags))]
+    ;; globals hide the constants. passes would remove inline definitions
+    (let [arguments (fmt
+            "-S -emit-llvm -O0 %s -fno-sanitize=all -Xclang -disable-llvm-passes"
+            &(String.join " " flags))]
       (in-directory scratch
                     &(fn [directory]
                       (let-do [asked (Array.copy names)
@@ -762,10 +806,10 @@ const unsigned long long metacarp_layout_%d_align = _Alignof(%s);
                       (Result.Success facts))))))))
 
   (doc query "returns the layouts of the C types that `backend` uses, the
-prototypes of the C functions it registers, and the macros that its headers
-define, for `target`, with the headers in `core` and the C flags `flags`. It
-compiles a probe in `scratch` but runs no target code. What `cache` has from the
-same inputs is not computed again.")
+prototypes of the C functions it registers and which of these have no symbol, and
+the macros that its headers define, for `target`, with the headers in `core` and
+the C flags `flags`. It compiles a probe in `scratch` but runs no target code.
+What `cache` has from the same inputs is not computed again.")
   (defn query [backend target core flags scratch cache]
     ;; clang defines macros of its own, so without names it was not asked yet
     (match (query-declarations backend target core flags scratch cache)
@@ -794,16 +838,27 @@ same inputs is not computed again.")
           (set! found i)))
       found))
 
+  (private names-of)
+  (hidden names-of)
+  (defn names-of [functions selected?]
+    (let-do [names (the (Array String) [])]
+      (for [i 0 (Array.length functions)]
+        (let [function (Array.unsafe-nth functions i)]
+          (when (~selected? function)
+            (Array.push-back! &names @(ForeignFunction.name function)))))
+      names))
+
   (doc variadic-functions "returns the names of the variadic functions in
 `cache`.")
   (defn variadic-functions [cache]
-    (let-do [names (the (Array String) [])
-             functions (ForeignLayoutCache.functions cache)]
-      (for [i 0 (Array.length functions)]
-        (let [function (Array.unsafe-nth functions i)]
-          (when @(ForeignFunction.variadic function)
-            (Array.push-back! &names @(ForeignFunction.name function)))))
-      names))
+    (names-of (ForeignLayoutCache.functions cache)
+              &(fn [function] @(ForeignFunction.variadic function))))
+
+  (doc local-functions "returns the names of the functions in `cache` that no
+symbol stands for.")
+  (defn local-functions [cache]
+    (names-of (ForeignLayoutCache.functions cache)
+              &(fn [function] @(ForeignFunction.local function))))
 
   (doc prototypes "maps the name of each function in `cache` that the headers
 declare to its `types`.")

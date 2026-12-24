@@ -18,15 +18,16 @@ backend's convention); string and pattern literals (borrowed static storage); `i
 `do`, `set!`, `while`, and `break`; direct global calls; `def` globals with
 runtime initializers, global reads (`Reference`/`GlobalValue`, including the
 `NULL` builtin), and global `set!`; concrete sum types with constructors and
-by-value `match` (nested patterns included); registered intrinsics (declared
-in the module, resolved by the jit from the process symbol table or by the
-linker); and `deftemplate` c sources through the shim below. top-level
+by-value `match` (nested patterns included; a match on a type that is not a
+named type arrives as a `let`, see `carp-specialize`); registered intrinsics
+(declared in the module, resolved by the jit from the process symbol table or by
+the linker); and `deftemplate` c sources through the shim below. top-level
 expressions collect into one synthesized function (`LLVMBackend.roots-symbol`)
 which first calls the synthesized global-initializer function
 (`LLVMBackend.init-symbol`, this backend's `carp_init_globals`; jit clients
 calling individual functions must call it once themselves). every construct
-beyond this records an emission error naming itself — `emit-module` returns
-them joined — rather than mis-lowering.
+beyond this records an emission error naming itself — `emit-module` returns them
+joined — rather than mis-lowering.
 
 lowering decisions worth knowing:
 
@@ -62,11 +63,25 @@ lowering decisions worth knowing:
   each signature it is used at, and calls and function values use that
   (`llvm-converted?`). types are compared as clang lowers them, so signs matter
   only for types smaller than an `int`, and a pointer and an integer of its size
-  are the same. a function with the registered types is called directly, and so is
-  a name that the headers do not declare. the query also asks the preprocessor
-  for the names of all macros, once for each set of headers. it does not ask about
-  each name, because it also records functions that no cell has registered yet,
-  and these can have a macro of the same name.
+  are the same. other scalar functions that have a symbol are called directly,
+  and so is a name that the headers do not declare. the query also asks the
+  preprocessor for the names of all macros, once for each set of headers. it does
+  not ask about each name, because it also records functions that no cell has
+  registered yet, and these can have a macro of the same name.
+- the query also finds registered functions that no symbol stands for, which only
+  c code that includes the headers can call: `static` functions, `inline`
+  functions without an external definition, and variables that point to a
+  function. calls go through the `_carpfixed_` function too (`llvm-through-c?`). a
+  function value is read through `<symbol>_carpmacrovalue`, as for a macro, so c
+  gets the pointer it would get from the c backend, unless the function has to be
+  converted. the probe is compiled with the program's own c flags. so it shows an
+  `inline` definition only if the shim can inline it, and otherwise the function
+  needs a symbol somewhere, as with the c backend.
+- each c support module of a jit session includes the headers, and has its own
+  copy of what is `static` in them. a wrapper is compiled once, so all calls of
+  one static function share its state, but two functions that are first used in
+  different cells do not share a static variable. a variable that is not `static`
+  is shared.
 - a c caller extends an argument that is smaller than an `int`, and clang relies
   on it when it optimizes a function. so calls from llvm code carry the same
   `zeroext` and `signext` attributes (`llvm-extend-arguments!`).
@@ -78,11 +93,15 @@ lowering decisions worth knowing:
   inspection environments retain their own layout facts.
 - aggregates cross the llvm/c call boundary through generated pointer-only
   wrappers: a c-native callee (template or header-backed registered function)
-  whose signature moves an aggregate by value gets a `<symbol>_carpabi`
-  wrapper in the shim — every parameter arrives by pointer, results leave
-  through an out-pointer — so the c compiler performs all aggregate abi
-  coercions on its side. the llvm side spills arguments to entry-block slots
-  and calls the wrapper. llvm-to-llvm calls pass aggregates directly.
+  whose signature moves an aggregate by value gets a wrapper in the shim —
+  every parameter arrives by pointer, results leave through an out-pointer — so
+  the c compiler performs all aggregate abi coercions on its side. the llvm side
+  spills arguments to entry-block slots and calls the wrapper. llvm-to-llvm calls
+  pass aggregates directly.
+- the wrapper of a template is `<symbol>_carpabi`. a c function can be registered
+  under several names, also with different signatures, so its wrappers are
+  `<symbol>_carpabi_<signature>`. names with the same signature share one, and a
+  later cell of a session uses the one that an earlier cell published.
 - a name bound with `register` can be a c macro, and a macro has no symbol. most
   macros are in system headers, so only the preprocessor knows them. a call to a
   macro goes through a wrapper in the shim, `<symbol>_carpmacro_<signature>`,
@@ -92,7 +111,13 @@ lowering decisions worth knowing:
   through `<symbol>_carpmacrovalue`, which returns what the c backend stores,
   `(void*)<symbol>`. a name that is both a function and a macro is called as the
   macro, as in c, and its value is the function, or its `_carpfixed_` function
-  if it has one.
+  if it has to be converted.
+- a registered value that is not a function is read through a getter in the shim,
+  because its c text can be any expression, such as `-1` or `(1 + 2)`, and has no
+  symbol then. the getter is called `<name>_carpvalue`, and `<name>` is the
+  `CAbi.mangle` of the text and the type. so two texts never share a getter, and
+  neither does one text that is registered at two types. an aggregate leaves
+  through an out-pointer. a value of type `()` is not read at all.
 - a registered function or macro takes a function as a plain c function pointer,
   so its wrapper passes on the `callback` of the `Lambda`. the wrapper of a
   template passes the whole `Lambda`. the callback of a function that moves an
@@ -103,13 +128,15 @@ lowering decisions worth knowing:
   lower to address-of (with pre-scanned slots for addressable locals) and
   loads, and the `__carp_array_free` sentinel lowers to `free` of the backing
   data. array literals malloc their data and build `{ len, capacity, data }`;
-  `Array.unsafe-nth` and `Array.length` lower inline.
+  `Array.unsafe-nth` and `Array.length` lower inline. the plan has no call for
+  the value that `StaticArray.aset!` or `field-set!` overwrites, so the emitter
+  deletes it at the write (`llvm-delete-in-place!`), after the new value is
+  evaluated.
 - `()` and a reference to it have no storage (`CAbi.storage-free?`), as in the c
   backend. parameters, arguments, results, members and closure environments leave
   them out, and `ref` and `deref` between the two run their operand and yield
-  nothing. a reference to a reference to `()` is a pointer, which the c backend
-  cannot express. here `ref` makes it a null pointer, because reading through it
-  loads nothing.
+  nothing. a reference to a reference to `()` is a pointer in both. `ref` makes
+  it a null pointer, because reading through it loads nothing.
 - `set!`-targeted binders get entry-block alloca slots (found by a pre-scan),
   so mem2reg can promote them; every other binder stays ssa. global reads and
   writes go through the mangled global (`CAbi.mangle` + `CAbi.identifier`,

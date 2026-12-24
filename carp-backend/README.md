@@ -21,9 +21,26 @@ elided, pattern-binding extraction, the parameterized primitive templates
 final translation unit with `carp_init_globals` and `main`. c names come from
 `carp-c-abi`'s mangling.
 
+`carp_init_globals` runs every initializer that is not a c constant. they are
+ordered by depth, as in the reference: a global comes after the globals and
+functions that its initializer reads, sets or calls, also inside a lambda, and
+so after the globals those functions use. globals of the same depth keep their
+order in the program. a global whose type is `()` or a reference to it has no
+storage: it is not declared, and reading it gives the unit value, but its
+initializer runs like any other.
+
 a function that is passed to a `register`ed c function is rendered as the
 `callback` of its `Lambda`, a plain c function pointer. every other callee takes
 the whole `Lambda`.
+
+a `register`ed c function that is used as a value is called at its registered
+type, which its prototype need not have: it can be variadic, or take a `double`
+where the program says `Float`. so the unit defines a c function of the
+registered type for each such use (`foreign-callers`), which calls the other one
+by name and leaves the conversions to clang. clang also picks what the `Lambda`
+points to. a name that has the registered type stands for itself, and so does
+one that is only an address, such as `NULL` or `SIG_IGN`. clang emits no code for
+a function it does not pick.
 
 cleanup uses one body rewrite for ordinary functions and lifted callbacks,
 preserving context-specific deleters and the distinction between parameter-exit

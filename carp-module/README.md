@@ -19,9 +19,9 @@ the root, and replaces each top-level load form with the forms of the file it
 names. it detects cycles and includes each file once — deduplicated by the
 `ModuleSource`'s canonical `file`, so two load spellings of the same file
 collapse. each file's forms are bracketed with load-stack markers the expander
-consumes, keeping the compile-time `current-file` stack accurate.
-`ModuleLoader.load-recovering` does the same but goes on after errors, and
-returns them as diagnostics.
+consumes, keeping the compile-time `current-file` stack accurate. it stops at
+the first error. a program goes on after one, which is the work of
+`carp-program`.
 
 the package intentionally does not read files, clone repositories, or manage a
 cache. those are driver concerns. paths are only names here: relative-path

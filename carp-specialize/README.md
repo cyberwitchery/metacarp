@@ -19,6 +19,16 @@ contribute body dependencies. a builtin whose calls the backends compile inline
 has no body to refer to, so where it is used as a value, it is wrapped in a
 function that calls it.
 
+a `match` can only test for a constructor on a named type, and a `match-ref` on a
+reference to one. a match on anything else, such as `()`, an `Int`, a string or
+a function, always runs its first branch, and specialization turns it into a
+`let`. the same happens to a `match-ref` whose first pattern is `_` or a
+variable. the backends therefore never see a by-value match on a type that has
+no storage or that is not a named type, and ownership tracks the borrow in a
+`match-ref` variable as it does in a `let`. a by-value match on a named type
+stays a match even if it tests nothing, because the end of the branch deletes
+what `_` ignores.
+
 a `register`ed c function that takes a function is an error where it is used as
 a value. c expects a plain function pointer, and only a direct call passes one.
 
