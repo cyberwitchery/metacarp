@@ -76,6 +76,9 @@ part of a name, and as a C type everywhere else.")
         (Result.Error _) ()))
     result))
 
+(doc declared-unit? "checks whether the declared type `type` is `()`.")
+(defn declared-unit? [type] (match-ref type (CoreType.Unit) true _ false))
+
 (doc declared-storage-free? "checks whether the declared type `type` is `()` or
 a reference to it. The C declaration of a template has no parameter for an
 argument of such a type.")
@@ -535,6 +538,50 @@ for the rest.")
 defines, with its linkage.")
 (defn callable-prototype [symbol signature parameters]
   (callable-prototype-with &(linkage symbol) symbol signature parameters))
+
+(doc note-c-function! "records in `*void-functions*` and `*absent-parameters*`
+what the C function `symbol` does differently from a Carp function, according to
+whether its declared arguments and its declared result are `()`.")
+(defn note-c-function! [symbol absent void]
+  (do
+    (when void (Set.put! &*void-functions* symbol))
+    (when (Array.any? &(fn [is-unit] @is-unit) absent)
+      (Map.put! &*absent-parameters* symbol absent))))
+
+(doc note-c-functions! "records the C functions that `module` declares: those it
+registers and those whose C is written by hand in a template. This is the only
+place where `()` differs from other types in C: it is `void` there.")
+(defn note-c-functions! [module]
+  (let-do [declarations (BackendModule.declarations module)]
+    (set! *void-functions* (Set.create))
+    (set! *absent-parameters* (Map.create))
+    (when CAbi.*unit-has-type*
+      (for [i 0 (Array.length declarations)]
+        (match-ref (Array.unsafe-nth declarations i)
+          (BackendDeclaration.Intrinsic symbol signature external)
+            (when (Maybe.just? external)
+              (match-ref (Box.peek signature)
+                (MonoType.Function arguments result)
+                (note-c-function! symbol
+                                  &(Array.copy-map
+                                    &(fn [argument] (unit? (Box.peek argument)))
+                                    arguments)
+                                  (unit? (Box.peek result)))
+                ; a C variable or macro of any type can be registered as `()`
+                _
+                (when (unit? (Box.peek signature))
+                  (Set.put! &*void-functions* symbol))))
+          (BackendDeclaration.SourceTemplate symbol _ source _ _)
+            (match-ref (Box.peek source)
+              (CoreType.Function arguments result)
+                (note-c-function! symbol
+                                  &(Array.copy-map
+                                    &(fn [argument]
+                                      (declared-unit? (Box.peek argument)))
+                                    arguments)
+                                  (declared-unit? (Box.peek result)))
+              _ ())
+          _ ())))))
 
 (doc prototype "returns the C declaration of `declaration`. A unit global has
 none, since it has no storage.")
@@ -1037,7 +1084,10 @@ names follow the reference's mangling.")
   (match (nominal-applications module)
     (Result.Success applications)
       (let-do [result (the (Result String BackendError)
-                           (Result.Success (String.copy "")))
+                           (Result.Success
+                             (if CAbi.*unit-has-type*
+                               @"typedef struct { } Unit;\n"
+                               @"")))
                constructors (BackendModule.constructors module)
                declared (the (Array String) [])
                defined (the (Array String) [])
@@ -2415,6 +2465,20 @@ Specialization has already chosen its interface dependencies.")
       (source-template-definition declaration)
     _ (Result.Error (BackendError.init @"declaration is not a template"))))
 
+(doc return-unit "adds the result `()` to `definition`, the C definition of a
+primitive template with the type `signature`, if that is its result.")
+(defn return-unit [definition signature]
+  (match-ref signature
+    (MonoType.Function _ result)
+      (if (and CAbi.*unit-has-type* (unit? (Box.peek result)))
+        (String.concat
+          &[(String.byte-slice definition 0 (Int.dec (String.length definition)))
+            @"  return "
+            (unit-value)
+            @";\n}"])
+        (String.copy definition))
+    _ (String.copy definition)))
+
 (doc template-emission "renders the templates of `module` once, keeping each
 fragment and its dependencies for the translation unit.")
 (defn template-emission [module]
@@ -2427,7 +2491,14 @@ fragment and its dependencies for the translation unit.")
         (Result.Success _)
           (let [declaration (Array.unsafe-nth declarations i)]
             (when (template-declaration? declaration)
-              (match (template-definition declaration)
+              (match (match (template-definition declaration)
+                  (Result.Success definition)
+                    (Result.Success
+                      (match-ref declaration
+                        (BackendDeclaration.Template _ signature _ _)
+                          (return-unit &definition (Box.peek signature))
+                        _ definition))
+                  (Result.Error error) (Result.Error error))
                 (Result.Success rendered)
                   (let-do [symbol (match-ref declaration
                              (BackendDeclaration.Template name _ _ _) @name
@@ -2548,6 +2619,9 @@ values, with the type of each use.")
       (match-ref (Array.unsafe-nth declarations i)
         (BackendDeclaration.Intrinsic symbol _ external)
           (when (Maybe.just? external) (Set.put! &foreign symbol))
+        (BackendDeclaration.SourceTemplate symbol _ _ _ _)
+          (when (Set.contains? &*void-functions* symbol)
+            (Set.put! &foreign symbol))
         _ ()))
     (unless-do (Set.empty? &foreign)
       (for [i 0 (Array.length declarations)]
@@ -2576,18 +2650,26 @@ values, with the type of each use.")
         (Result.Success rendered)
           (let-do [passed (the (Array String) [])]
             (for [i 0 (Array.length arguments)]
-              (unless (unit-type? (Box.peek (Array.unsafe-nth arguments i)))
-                (Array.push-back! &passed (fmt "arg%d" i))))
+              (let [argument (Box.peek (Array.unsafe-nth arguments i))]
+                (unless (or (absent-parameter? symbol i) (unit-type? argument))
+                  (Array.push-back! &passed
+                                    (void-pointer-cast argument (fmt "arg%d" i))))))
             (Result.Success
               (fmt
-                "%s { %sCARP_FOREIGN_CALLEE(%s, %s)(%s); }"
+                "%s { %sCARP_FOREIGN_CALLEE(%s, %s)(%s);%s }"
                 &(String.byte-slice &rendered
                                     0
                                     (Int.dec (String.length &rendered)))
-                (if (unit-type? (Box.peek return-type)) "" "return ")
+                (if (or (unit? (Box.peek return-type))
+                        (unit-type? (Box.peek return-type)))
+                  ""
+                  "return ")
                 &(sanitize symbol)
                 name
-                &(String.join ", " &passed))))
+                &(String.join ", " &passed)
+                &(if (and CAbi.*unit-has-type* (unit? (Box.peek return-type)))
+                  (fmt " return %s;" &(unit-value))
+                  @""))))
         (Result.Error error) (Result.Error error))
     _
       (Result.Error

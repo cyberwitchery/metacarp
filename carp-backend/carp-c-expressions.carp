@@ -116,7 +116,8 @@ function `symbol`, used as a value of the type `signature`. It is called at that
 type, which need not be the type a registered C function has in C, so clang picks
 between the function and its caller (see `foreign-callers`).")
 (defn function-pointer [module symbol signature]
-  (if (registered-function? module symbol)
+  (if (or (Set.contains? &*void-functions* symbol)
+          (registered-function? module symbol))
     (fmt "CARP_FOREIGN_CALLBACK(%s, %s)"
          &(sanitize symbol)
          &(foreign-caller symbol signature))
@@ -146,8 +147,8 @@ function is passed as its callback, which is a plain C function pointer.")
 ;; parameters (`Unit__EQ_()`); trivial unit expressions vanish, side-effecting
 ;; ones become prelude statements the caller runs before the call. The result
 ;; pair is (prelude statements, argument list). `callbacks` is as in
-;; `render-argument`.
-(defn render-call-arguments [module arguments callbacks]
+;; `render-argument`. `symbol` is the function, or empty for a closure.
+(defn render-call-arguments [module symbol arguments callbacks]
   (let-do [result (the
              (Result (Pair String String) BackendError)
              (Result.Success (Pair.init @"" @"")))
@@ -157,7 +158,9 @@ function is passed as its callback, which is a plain C function pointer.")
       (match-ref &result
         (Result.Success rendered-pair)
           (let [argument-expression (Box.peek (Array.unsafe-nth arguments i))]
-            (if (unit-type? &(specialized-type argument-expression))
+            (if (or
+                (unit-type? &(specialized-type argument-expression))
+                (absent-parameter? symbol i))
               (match-ref argument-expression
                 (SpecializedExpr.UnitLit _ _) ()
                 (SpecializedExpr.Reference _ _ _) ()
@@ -182,7 +185,8 @@ function is passed as its callback, which is a plain C function pointer.")
                                        (String.concat
                                          &[(String.copy (Pair.b rendered-pair))
                                            (if (Int.> emitted 0) @", " @"")
-                                           argument]))))
+                                           (void-pointer-cast &(specialized-type argument-expression)
+                                                              argument)]))))
                     (set! emitted (Int.inc emitted)))
                 (Result.Error error) (set! result (Result.Error error)))))
         (Result.Error _) ()))
@@ -270,7 +274,45 @@ decimal point if it has none.")
     (SpecializedExpr.Annotation _ _ inner _) (literal-int (Box.peek inner))
     _ -1))
 
+(doc *c-statements* "names the primitives that write memory, which C expresses
+as an assignment or a statement instead of a call.")
+(def *c-statements*
+  [@"field-set!"
+   @"aset-uninitialized!"
+   @"Array.aset-uninitialized!"
+   @"StaticArray.aset-uninitialized!"
+   @"StaticArray.aset!"])
+
+(doc void-in-c? "checks whether `expression` has the value `()` in Carp and none
+in C: an assignment, a call of a C function that returns `void`, or something
+that is registered as `()`.")
+(defn void-in-c? [expression]
+  (match-ref expression
+    (SpecializedExpr.Set _ _ _ _) true
+    (SpecializedExpr.GlobalCall _ type reference _ symbol _)
+      (and (unit? (Box.peek type))
+           (or (Set.contains? &*void-functions* symbol)
+               (or (String.= symbol "__carp_array_free")
+                   (PrimitiveRegistry.named-in? reference &*c-statements*))))
+    (SpecializedExpr.GlobalValue _ type _ _ symbol _)
+      (and (unit? (Box.peek type)) (Set.contains? &*void-functions* symbol))
+    _ false))
+
+(doc render-value-expression
+  "renders `expression` as a C expression that has its
+value.")
 (defn render-value-expression [module expression]
+  (match (render-expression module expression)
+    (Result.Success rendered)
+      (Result.Success
+        (if (and CAbi.*unit-has-type* (void-in-c? expression))
+          (yield-unit rendered)
+          rendered))
+    (Result.Error error) (Result.Error error)))
+
+(doc render-expression "renders `expression` as C. The C is a statement, without
+a value, if `void-in-c?` holds.")
+(defn render-expression [module expression]
   (let [type (specialized-type expression)]
     (if (and
         (not (unmanaged-type? (BackendModule.constructors module) &type))
@@ -326,7 +368,7 @@ decimal point if it has none.")
         (SpecializedExpr.StaticArrayLit _ array-type elements)
         (render-static-array-literal module (Box.peek array-type) elements)
         (SpecializedExpr.UnitLit _ _)
-        (Result.Success (String.copy "((void)0)"))
+        (Result.Success (unit-value))
         (SpecializedExpr.Reference _ reference-type reference)
         (cond
           ;; unit-typed bindings have no C storage (their parameters are
@@ -481,7 +523,7 @@ decimal point if it has none.")
                 (PrimitiveRegistry.named? reference "add-lib")
                 (PrimitiveRegistry.named? reference "add-pkg")))
             (Int.= (Array.length arguments) 1))
-          (Result.Success (String.copy "((void)0)"))
+          (Result.Success (unit-value))
           ; the array-free sentinel frees only the data of an array, not its
           ; elements
           (and (String.= symbol "__carp_array_free")
@@ -783,28 +825,23 @@ decimal point if it has none.")
           (Result.Error
             (BackendError.init (PrimitiveRegistry.bodiless-message reference)))
           (match (render-call-arguments module
+                                        symbol
                                         arguments
                                         (passes-callback? module
                                                           symbol
                                                           arguments))
             (Result.Success rendered-arguments)
-              (if (String.empty? (Pair.a &rendered-arguments))
+              (let [call (String.append (Pair.a &rendered-arguments)
+                                        &(void-pointer-result (Box.peek result-type)
+                                                              (fmt "%s(%s)"
+                                                                   &(sanitize symbol)
+                                                                   (Pair.b &rendered-arguments))))]
                 (Result.Success
-                  (String.concat
-                    &[(sanitize symbol)
-                      @"("
-                      (String.copy (Pair.b &rendered-arguments))
-                      @")"]))
-                ;; elided unit arguments still run for their effects, in order,
-                ;; before the call.
-                (Result.Success
-                  (String.concat
-                    &[@"({ "
-                      (String.copy (Pair.a &rendered-arguments))
-                      (sanitize symbol)
-                      @"("
-                      (String.copy (Pair.b &rendered-arguments))
-                      @"); })"])))
+                  ;; elided unit arguments still run for their effects, in
+                  ;; order, before the call.
+                  (if (String.empty? (Pair.a &rendered-arguments))
+                    call
+                    (String.concat &[@"({ " call @"; })"]))))
             (Result.Error error) (Result.Error error)))
         (SpecializedExpr.If _ _ condition then-branch else-branch)
         ;; a managed `if` cannot be a C ternary (a branch may need cleanup
@@ -856,8 +893,12 @@ decimal point if it has none.")
                                     &(specialized-type (Box.peek set-value))))
                     (local-symbol set-reference))]
               (Result.Success
-                (if (unit-valued? (Box.peek set-value))
-                  (String.concat &[@"({ " rendered-set-value @"; ((void)0); })"])
+                (cond
+                  CAbi.*unit-has-type*
+                    (String.concat &[target @" = " rendered-set-value])
+                  (unit-valued? (Box.peek set-value))
+                    (String.concat
+                      &[@"({ " rendered-set-value @"; ((void)0); })"])
                   (String.concat
                     &[@"({ " target @" = " rendered-set-value @"; ((void)0); })"]))))
           (Result.Error error) (Result.Error error))
@@ -922,7 +963,7 @@ closure built at the call is freed after it.")
               (Result.Success ret-c)
                 (match (render-argument-types argument-types)
                   (Result.Success args-c)
-                    (match (render-call-arguments module arguments false)
+                    (match (render-call-arguments module "" arguments false)
                       (Result.Success rendered-values)
                         (let [values-c (String.copy (Pair.b &rendered-values))
                               values-prelude (String.copy (Pair.a &rendered-values))
@@ -1765,6 +1806,14 @@ storage is not indexed.")
       (SpecializedExpr.Break _ _)
         (do (append-indent! buffer depth) (StringBuf.append-str buffer "break;
 ") (Result.Success ()))
+      (SpecializedExpr.UnitLit _ _)
+        (do
+          (unless-do CAbi.*unit-has-type*
+            (append-indent! buffer depth)
+            (StringBuf.append-str buffer "((void)0);
+"))
+          (Result.Success ()))
+      (SpecializedExpr.Reference _ _ _) (Result.Success ())
       (SpecializedExpr.If _ _ condition then-branch else-branch)
         (match (render-value-expression module (Box.peek condition))
           (Result.Success rendered-condition)
@@ -1807,7 +1856,7 @@ storage is not indexed.")
                          false
                          &destination))
       _
-        (match (render-value-expression module expression)
+        (match (render-expression module expression)
           (Result.Success rendered)
             (do
               (append-indent! buffer depth)
@@ -1816,6 +1865,24 @@ storage is not indexed.")
 ")
               (Result.Success ()))
           (Result.Error error) (Result.Error error)))))
+
+(defn append-then-unit! [module buffer expression destination depth]
+  (match (append-statement! module buffer expression depth)
+    (Result.Success _)
+      (do
+        (append-indent! buffer depth)
+        (match-ref destination
+          (ResultDestination.Return _)
+            (StringBuf.append-str buffer
+                                  &(if CAbi.*unit-has-type*
+                                    (fmt "return %s" &(unit-value))
+                                    @"return"))
+          (ResultDestination.Assign target _)
+            (StringBuf.append-str buffer &(fmt "%s = %s" target &(unit-value))))
+        (StringBuf.append-str buffer ";
+")
+        (Result.Success ()))
+    (Result.Error error) (Result.Error error)))
 
 (defn append-result! [module buffer expression destination depth]
   (let-do [_ignored-line (append-line-directive! module
@@ -1827,18 +1894,16 @@ storage is not indexed.")
           (if (Int.= n 0)
             (match-ref destination
               (ResultDestination.Return result-type)
-                (if (unit-type? (Box.peek result-type))
-                  (do
-                    (append-indent! buffer depth)
-                    (StringBuf.append-str buffer "return;
-")
-                    (Result.Success ()))
+                (if (unit? (Box.peek result-type))
+                  (append-then-unit! module buffer expression destination depth)
                   (Result.Error
                     (BackendError.init @"empty do has a non-unit result")))
-              (ResultDestination.Assign _ _)
-                (Result.Error
-                  (BackendError.init
-                    @"empty do cannot initialize a scalar global")))
+              (ResultDestination.Assign _ result-type)
+                (if (unit? (Box.peek result-type))
+                  (append-then-unit! module buffer expression destination depth)
+                  (Result.Error
+                    (BackendError.init
+                      @"empty do cannot initialize a scalar global"))))
             (let-do [result (the (Result Unit BackendError) (Result.Success ()))]
               (for [i 0 (Int.dec n)]
                 (match-ref &result
@@ -1910,23 +1975,15 @@ storage is not indexed.")
                        depth
                        true
                        destination)
+      (SpecializedExpr.While _ _ _ _)
+        (append-then-unit! module buffer expression destination depth)
+      (SpecializedExpr.Break _ _)
+        (append-then-unit! module buffer expression destination depth)
       _
         (match-ref destination
           (ResultDestination.Return return-type)
-            (if (unit-type? (Box.peek return-type))
-              (let [statement-result (the (Result Unit BackendError)
-                                          (append-statement! module
-                                                             buffer
-                                                             expression
-                                                             depth))]
-                (match statement-result
-                  (Result.Success _)
-                    (do
-                      (append-indent! buffer depth)
-                      (StringBuf.append-str buffer "return;
-")
-                      (Result.Success ()))
-                  (Result.Error error) (Result.Error error)))
+            (if (or (unit-type? (Box.peek return-type)) (void-in-c? expression))
+              (append-then-unit! module buffer expression destination depth)
               ; every closure environment is on the heap, so this path gives
               ; the same output as the other
               (match (match-ref expression
