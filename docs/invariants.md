@@ -197,16 +197,22 @@ signature is not concrete", at a distance.
 builtins of the `delete` implementations (`signature-arg0`) and records each
 type they name as owned, a generic one for all its instances. `classify` asks
 those keys first and then the fields: a declared type owns memory if one of its
-fields does. `derive-delete!` attaches a `CoreSignature (Fn [T] Unit)` to the
-deleter of each concrete type. the deleter it derives for a generic type has
-none, because whether an instance owns memory depends on its arguments. that
-deleter takes each constructor apart and binds no field, ownership planning
-deletes the owned fields in each specialization, and specialization creates the
-instances on demand, so no instance needs a deleter of its own. the copy that
-`derive-copy!` generates has the signature `(Fn [(Ref T)] T)` with an inferred
-lifetime. the signature ties the copy to its type, and leaving the lifetime to
-inference avoids a concrete lifetime that the lifetime variable of the `copy`
-interface could not unify with.
+fields does. a deleter that the program writes can lack a signature too, and
+`Resolve.assemble` gives it one before anything is derived
+(`deleter-signatures`), so that it cannot be mistaken for the derived deleter of
+a generic type. it does that for a function `T.delete` of one argument that an
+`(implements delete T.delete)` names, if `T` is a declared type. a deleter with
+another name, or without the `implements`, still needs its `sig`.
+`derive-delete!` attaches a `CoreSignature (Fn [T] Unit)` to the deleter of each
+concrete type. the deleter it derives for a generic type has none, because
+whether an instance owns memory depends on its arguments. that deleter takes
+each constructor apart and binds no field, ownership planning deletes the owned
+fields in each specialization, and specialization creates the instances on
+demand, so no instance needs a deleter of its own. the copy that `derive-copy!`
+generates has the signature `(Fn [(Ref T)] T)` with an inferred lifetime. the
+signature ties the copy to its type, and leaving the lifetime to inference
+avoids a concrete lifetime that the lifetime variable of the `copy` interface
+could not unify with.
 
 **failure mode.** with a signature on the deleter of a generic type, every
 instance classifies as owned, `(Pair Int Bool)` included. with a concrete
@@ -217,13 +223,15 @@ declared deleter's signature: without it the type classifies as unmanaged and
 the program leaks with no diagnostic.
 
 **enforced by.** `carp-llvm-backend/test/memory/generic-instance.carp` for
-instances that only generic code makes. `derives-generic-deftype-copier?`,
-`derives-generic-deftype-deleter?` and `deletes-generically-declared-owners?`
+instances that only generic code makes, and `unsigned-delete.carp` beside it for
+deleters written without a signature. `derives-generic-deftype-copier?`,
+`derives-generic-deftype-deleter?`, `deletes-generically-declared-owners?`,
+`runs-deleters-without-a-signature?` and `leaves-functions-named-delete-alone?`
 for the rest. the leak direction only trips the memory suites.
 
 **before changing.** the sources `signature-arg0` reads (builtins and
-signatures), `owns-through-fields?`, and the signatures `derive-delete!` and
-`derive-copy!` attach.
+signatures), `owns-through-fields?`, and the signatures `deleter-signatures`,
+`derive-delete!` and `derive-copy!` attach.
 
 ### 11. a definition keeps its types only as long as everything its inference depended on is unchanged [implementation]
 
